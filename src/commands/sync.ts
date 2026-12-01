@@ -10,7 +10,7 @@ import type { SyncTarget } from "../targets/types";
 import { loadConfig, configuredSecretRefs } from "../config";
 import type { TargetConfig } from "../config";
 
-const TARGETS: Record<string, SyncTarget> = {
+export const TARGETS: Record<string, SyncTarget> = {
   github: new GitHubTarget(),
   cloudflare: new CloudflareTarget(),
   vas: new VasTarget(),

@@ -235,6 +235,27 @@ Supported targets:
 
 Set `OP_SERVICE_ACCOUNT_TOKEN` to a [1Password service account](https://developer.1password.com/docs/service-accounts/) token and shipkey uses it instead of the desktop app. Grant the service account only the vaults that machine needs; shipkey will not create vaults with it. Keep the token on trusted machines only, never inside an AI agent's container: whoever can read it can read those vaults.
 
+### `shipkey rotate <field> [dir]`
+
+Replace a secret with a fresh one at its provider, save it to your password manager, and sync it to every target that lists it. The new value is never printed.
+
+```bash
+shipkey rotate CLOUDFLARE_API_TOKEN
+```
+
+Configure it under `rotation` in `shipkey.json`:
+
+```json
+"rotation": {
+  "CLOUDFLARE_API_TOKEN": { "rotator": "cloudflare", "options": { "account_id": "…" }, "admin_field": "CLOUDFLARE_ADMIN_TOKEN" }
+}
+```
+
+Order: rotate at the provider → save (3 tries; if all fail the value goes to `~/.shipkey/recovery/`, mode 600) → sync targets → revoke the old value only if every target took the new one.
+
+Rotators:
+- **cloudflare** — rolls an API token in place (same id and permissions). `account_id` for account-owned tokens. Rolling needs API Tokens Write; use `admin_field` to name a separate admin token. Cloudflare invalidates the old value at once.
+
 ### `shipkey list [dir]`
 
 List all stored secrets in your password manager.
