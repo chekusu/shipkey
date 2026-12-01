@@ -1,5 +1,5 @@
 import type { SecretBackend, SecretRef, SecretEntry } from "./types";
-import { exec as execCmd, execShell as execShellCmd } from "../exec";
+import { exec as execCmd, execShell as execShellCmd, execInput as execInputCmd } from "../exec";
 
 /**
  * A 1Password service account (OP_SERVICE_ACCOUNT_TOKEN) lets shipkey run with no
@@ -17,6 +17,63 @@ function opEnv(): Record<string, string | undefined> {
 
 async function exec(args: string[]): Promise<string> {
   return execCmd("op", args, opEnv());
+}
+
+async function execInput(args: string[], input: string): Promise<string> {
+  return execInputCmd("op", args, input, opEnv());
+}
+
+interface OpField {
+  id?: string;
+  label?: string;
+  type?: string;
+  value?: string;
+  section?: { id: string; label?: string };
+  [k: string]: unknown;
+}
+
+interface OpItem {
+  id?: string;
+  title?: string;
+  category?: string;
+  sections?: { id: string; label?: string }[];
+  fields?: OpField[];
+  [k: string]: unknown;
+}
+
+function newId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(13)), (b) => "abcdefghijklmnopqrstuvwxyz234567"[b % 32]).join("");
+}
+
+/**
+ * Put concealed fields into an item's JSON (from `op item get --format json`, or a new item when null).
+ * Fields are matched by section label + field label; existing ones keep their ids.
+ * The result is piped to `op item edit`/`op item create` on stdin, so values never go into argv.
+ */
+export function mergeConcealedFields(
+  item: OpItem | null,
+  title: string,
+  sectionLabel: string,
+  values: { field: string; value: string }[],
+): OpItem {
+  const out: OpItem = item ? structuredClone(item) : { title, category: "API_CREDENTIAL", sections: [], fields: [] };
+  out.sections ??= [];
+  out.fields ??= [];
+  let section = out.sections.find((s) => s.label === sectionLabel);
+  if (!section) {
+    section = { id: newId(), label: sectionLabel };
+    out.sections.push(section);
+  }
+  for (const { field, value } of values) {
+    const existing = out.fields.find((f) => f.label === field && f.section?.label === sectionLabel);
+    if (existing) {
+      existing.value = value;
+      existing.type = "CONCEALED";
+    } else {
+      out.fields.push({ id: newId(), label: field, type: "CONCEALED", value, section: { id: section.id, label: sectionLabel } });
+    }
+  }
+  return out;
 }
 
 async function execShell(command: string): Promise<string> {
@@ -47,21 +104,6 @@ export class OnePasswordBackend implements SecretBackend {
 
   buildInlineRef(ref: SecretRef): string | null {
     return this.buildRef(ref);
-  }
-
-  buildWriteArgs(entry: SecretEntry): string[] {
-    const { ref, value } = entry;
-    const section = this.escapeAssignment(this.sectionName(ref.project, ref.env));
-    const field = this.escapeAssignment(ref.field);
-    const fieldKey = `${section}.${field}`;
-    return [
-      "item",
-      "edit",
-      this.sanitizeRef(ref.provider),
-      "--vault",
-      ref.vault,
-      `${fieldKey}[password]=${value}`,
-    ];
   }
 
   async isAvailable(): Promise<boolean> {
@@ -214,47 +256,25 @@ export class OnePasswordBackend implements SecretBackend {
   }
 
   async write(entry: SecretEntry): Promise<void> {
-    const { ref, value } = entry;
-    const section = this.escapeAssignment(this.sectionName(ref.project, ref.env));
-    const field = this.escapeAssignment(ref.field);
-    const fieldKey = `${section}.${field}`;
+    await this.writeMany([entry]);
+  }
 
-    await this.ensureVault(ref.vault);
-
-    const sanitizedProvider = this.sanitizeRef(ref.provider);
+  private async getItem(title: string, vault: string): Promise<OpItem | null> {
     try {
-      // Try editing existing item first
-      await exec([
-        "item",
-        "edit",
-        sanitizedProvider,
-        "--vault",
-        ref.vault,
-        `${fieldKey}[password]=${value}`,
-      ]);
+      return JSON.parse(await exec(["item", "get", title, "--vault", vault, "--format", "json"]));
     } catch {
-      // Item doesn't exist, create it
-      await exec([
-        "item",
-        "create",
-        "--vault",
-        ref.vault,
-        "--category",
-        "API Credential",
-        "--title",
-        sanitizedProvider,
-        `${fieldKey}[password]=${value}`,
-      ]);
+      return null;
     }
   }
 
   async writeMany(entries: SecretEntry[]): Promise<void> {
     if (entries.length === 0) return;
 
-    // Group by vault + provider
+    // Group by vault + provider + section: one item per provider, one section per project-env.
     const groups = new Map<string, SecretEntry[]>();
     for (const entry of entries) {
-      const key = `${entry.ref.vault}\0${entry.ref.provider}`;
+      const { vault, provider, project, env } = entry.ref;
+      const key = `${vault}\0${provider}\0${project}\0${env}`;
       const group = groups.get(key) ?? [];
       group.push(entry);
       groups.set(key, group);
@@ -262,27 +282,20 @@ export class OnePasswordBackend implements SecretBackend {
 
     for (const group of groups.values()) {
       const { vault, provider, project, env } = group[0].ref;
-      const sanitizedProvider = this.sanitizeRef(provider);
-      const section = this.escapeAssignment(this.sectionName(project, env));
+      const title = this.sanitizeRef(provider);
       await this.ensureVault(vault);
-
-      const fieldArgs = group.map(({ ref, value }) => {
-        const field = this.escapeAssignment(ref.field);
-        const fieldKey = `${section}.${field}`;
-        return `${fieldKey}[password]=${value}`;
-      });
-
-      try {
-        // Edit existing item with all fields at once
-        await exec(["item", "edit", sanitizedProvider, "--vault", vault, ...fieldArgs]);
-      } catch {
-        // Item doesn't exist, create with all fields
-        await exec([
-          "item", "create", "--vault", vault,
-          "--category", "API Credential",
-          "--title", sanitizedProvider,
-          ...fieldArgs,
-        ]);
+      const existing = await this.getItem(title, vault);
+      const item = mergeConcealedFields(
+        existing,
+        title,
+        this.sectionName(project, env),
+        group.map(({ ref, value }) => ({ field: ref.field, value })),
+      );
+      // Values travel on stdin only: argv is visible to other users through `ps`.
+      if (existing?.id) {
+        await execInput(["item", "edit", existing.id, "--vault", vault], JSON.stringify(item));
+      } else {
+        await execInput(["item", "create", "--vault", vault, "-"], JSON.stringify(item));
       }
     }
   }
