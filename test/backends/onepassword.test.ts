@@ -86,7 +86,7 @@ describe("1Password writes", () => {
     const log = join(dir, "log");
     writeFileSync(
       join(dir, "op"),
-      `#!/bin/sh\necho "ARGS $*" >> "${log}"\ncase "$1 $2" in\n  "item get") exit 1;;\n  "item create") echo "STDIN $(cat)" >> "${log}";;\nesac\nexit 0\n`,
+      `#!/bin/sh\necho "ARGS $*" >> "${log}"\n[ -p /dev/stdin ] || echo "STDIN_NOT_PIPE $1 $2" >> "${log}"\ncase "$1 $2" in\n  "item get") exit 1;;\n  "item create") echo "STDIN $(cat)" >> "${log}";;\nesac\nexit 0\n`,
     );
     chmodSync(join(dir, "op"), 0o755);
     const oldPath = process.env.PATH;
@@ -105,5 +105,7 @@ describe("1Password writes", () => {
     expect(stdin.title).toBe("xAI Grok");
     expect(stdin.fields[0]).toMatchObject({ label: "XAI_API_KEY", value: "super-secret-value", type: "CONCEALED" });
     expect(lines.some((l) => l === "ARGS item create --vault v -")).toBe(true);
+    // op ignores stdin unless it is a real pipe.
+    expect(lines.filter((l) => l === "STDIN_NOT_PIPE item create" || l === "STDIN_NOT_PIPE item edit")).toEqual([]);
   });
 });
