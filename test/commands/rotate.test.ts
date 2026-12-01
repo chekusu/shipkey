@@ -9,7 +9,10 @@ const config: ShipkeyConfig = {
   providers: { Cloudflare: { fields: ["CLOUDFLARE_API_TOKEN", "CF_ADMIN"] }, OpenAI: { fields: ["OPENAI_API_KEY"] } },
   targets: {
     vas: { workspace: ["CLOUDFLARE_API_TOKEN", "OPENAI_API_KEY"] },
-    cloudflare: { "my-worker": ["OPENAI_API_KEY"] },
+    cloudflare: {
+      "my-worker": ["OPENAI_API_KEY"],
+      "alias-worker": { CF_TOKEN: "op://chekusu-workspace/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN", OTHER: "op://x/y/z/OPENAI_API_KEY" },
+    },
   },
   rotation: { CLOUDFLARE_API_TOKEN: { rotator: "cloudflare", admin_field: "CF_ADMIN" } },
 };
@@ -24,7 +27,10 @@ async function seeded() {
 
 describe("rotate", () => {
   test("only syncs destinations that carry the field", () => {
-    expect(targetsForField(config, "CLOUDFLARE_API_TOKEN")).toEqual({ vas: { workspace: ["CLOUDFLARE_API_TOKEN"] } });
+    expect(targetsForField(config, "CLOUDFLARE_API_TOKEN")).toEqual({
+      vas: { workspace: ["CLOUDFLARE_API_TOKEN"] },
+      cloudflare: { "alias-worker": { CF_TOKEN: "op://chekusu-workspace/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN" } },
+    });
   });
 
   test("rotates, saves, syncs, then revokes the old value; logs no values", async () => {
@@ -47,7 +53,7 @@ describe("rotate", () => {
     expect(code).toBe(0);
     expect(seen).toEqual({ current: "old", admin_token: "admin" });
     expect(await b.read(ref("CLOUDFLARE_API_TOKEN"))).toBe("brand-new");
-    expect(order).toEqual(["sync:vas", "revoke"]);
+    expect(order).toEqual(["sync:vas,cloudflare", "revoke"]);
     expect(lines.join("\n")).not.toContain("brand-new");
   });
 
@@ -62,6 +68,20 @@ describe("rotate", () => {
     });
     expect(code).toBe(1);
     expect(revoked).toBe(false);
+  });
+
+  test("hides backend errors that may echo the value", async () => {
+    const { b } = await seeded();
+    b.write = async () => { throw new Error("op failed: Command failed: op item edit x section.F[password]=brand-new"); };
+    const lines: string[] = [];
+    const code = await rotateField(config, "CLOUDFLARE_API_TOKEN", "prod", {
+      backend: b,
+      rotator: { name: "fake", async rotate() { return { value: "brand-new", note: "x" }; } },
+      syncAll: async () => 0,
+      log: (l) => lines.push(l),
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).not.toContain("brand-new");
   });
 
   test("refuses a field with no rotation config", async () => {

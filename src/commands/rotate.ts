@@ -11,8 +11,13 @@ import type { Rotator } from "../rotators/types";
 import { TARGETS, syncTarget } from "./sync";
 import { TICK, CROSS } from "../symbols";
 
-/** Keep only the destinations of a target that carry this field. */
-export function targetsForField(config: ShipkeyConfig, field: string): Record<string, TargetConfig> {
+/** True when an inline reference (op://vault/provider/project-env/FIELD) points at this field. */
+function refPointsAt(ref: string, config: ShipkeyConfig, field: string, env: string): boolean {
+  return ref.startsWith(`op://${config.vault}/`) && ref.endsWith(`/${config.project}-${env}/${field}`);
+}
+
+/** Keep only the destinations of a target that carry this field, by name or by inline reference. */
+export function targetsForField(config: ShipkeyConfig, field: string, env = "prod"): Record<string, TargetConfig> {
   const out: Record<string, TargetConfig> = {};
   for (const [name, targetConfig] of Object.entries(config.targets ?? {})) {
     if (!targetConfig) continue;
@@ -20,8 +25,11 @@ export function targetsForField(config: ShipkeyConfig, field: string): Record<st
     for (const [dest, refs] of Object.entries(targetConfig)) {
       if (Array.isArray(refs)) {
         if (refs.includes(field)) picked[dest] = [field];
-      } else if (field in refs) {
-        picked[dest] = { [field]: refs[field] };
+      } else {
+        const entries = Object.entries(refs).filter(
+          ([name, ref]) => name === field || refPointsAt(ref, config, field, env),
+        );
+        if (entries.length) picked[dest] = Object.fromEntries(entries);
       }
     }
     if (Object.keys(picked).length) out[name] = picked;
@@ -72,7 +80,8 @@ export async function rotateField(config: ShipkeyConfig, field: string, env: str
     } catch (err) {
       if (attempt === 3) {
         const file = await saveRecovery(field, result.value);
-        log(`  ${CROSS} could not save the new ${field} to ${deps.backend.name}: ${err instanceof Error ? err.message : err}`);
+        // The backend's error text can echo its command line, which carries the value: never print it.
+        log(`  ${CROSS} could not save the new ${field} to ${deps.backend.name} (error details hidden: they can contain the value)`);
         log(`    The new value is in ${file} (mode 600). Save it, then delete that file.`);
         return 1;
       }
@@ -80,7 +89,7 @@ export async function rotateField(config: ShipkeyConfig, field: string, env: str
   }
   log(`  ${TICK} saved to ${deps.backend.name}`);
 
-  const failed = await deps.syncAll(targetsForField(config, field));
+  const failed = await deps.syncAll(targetsForField(config, field, env));
   if (failed > 0) {
     log(`  ${CROSS} ${failed} target(s) did not get the new ${field}; the old one ${result.revokeOld ? "stays valid" : "may already be revoked"}. Run shipkey sync.`);
     return 1;
