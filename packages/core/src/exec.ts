@@ -35,3 +35,24 @@ export function execShell(
     );
   });
 }
+
+/** Run a command with `input` written to its stdin, so secrets never appear in argv. */
+export function execInput(
+  cmd: string,
+  args: string[],
+  input: string,
+  env?: Record<string, string | undefined>,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      cmd,
+      args,
+      { maxBuffer: 10 * 1024 * 1024, env: env ?? process.env },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error(`${cmd} ${args.slice(0, 2).join(" ")} failed: ${stderr?.trim() || "exit " + (err as any).code}`));
+        else resolve(stdout.trim());
+      },
+    );
+    child.stdin?.end(input);
+  });
+}
