@@ -229,6 +229,11 @@ shipkey sync cloudflare        # Cloudflare Workers only
 Supported targets:
 - **GitHub Actions** — sets repository secrets via `gh secret set`
 - **Cloudflare Workers** — sets secrets via `wrangler secret put`
+- **vas** — writes into a local workspace key store (`PUT /api/services/<service>/keys/<KEY>`). Only a loopback URL is accepted (default `http://127.0.0.1:18111`, override with `SHIPKEY_VAS_URL`); the admin token comes from `SHIPKEY_VAS_ADMIN_TOKEN` or `WORKSPACE_KEY_STORE_ADMIN_TOKEN`. In `shipkey.json`: `"targets": { "vas": { "workspace": ["OPENAI_API_KEY"] } }`.
+
+### Running unattended (servers)
+
+Set `OP_SERVICE_ACCOUNT_TOKEN` to a [1Password service account](https://developer.1password.com/docs/service-accounts/) token and shipkey uses it instead of the desktop app. Grant the service account only the vaults that machine needs; shipkey will not create vaults with it. Keep the token on trusted machines only, never inside an AI agent's container: whoever can read it can read those vaults.
 
 ### `shipkey list [dir]`
 
