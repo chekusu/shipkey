@@ -17,6 +17,15 @@ export interface TargetConfig {
   [destination: string]: string[] | Record<string, string>;
 }
 
+export interface RotationConfig {
+  /** Rotator name, e.g. "cloudflare". */
+  rotator: string;
+  /** Rotator options that are not secret, e.g. { "account_id": "…" }. */
+  options?: Record<string, string>;
+  /** Another configured field whose value is used as the rotator's admin_token. */
+  admin_field?: string;
+}
+
 export interface ShipkeyConfig {
   project: string;
   vault: string;
@@ -28,6 +37,8 @@ export interface ShipkeyConfig {
     /** vas service name → keys, e.g. { "workspace": ["OPENAI_API_KEY"] } */
     vas?: TargetConfig;
   };
+  /** Field name → how to rotate it with `shipkey rotate`. */
+  rotation?: Record<string, RotationConfig>;
 }
 
 export async function loadConfig(dir: string): Promise<ShipkeyConfig> {

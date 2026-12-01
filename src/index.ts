@@ -6,6 +6,7 @@ import { pullCommand } from "./commands/pull";
 import { listCommand } from "./commands/list";
 import { syncCommand } from "./commands/sync";
 import { setupCommand } from "./commands/setup";
+import { rotateCommand } from "./commands/rotate";
 import pkg from "../package.json";
 
 const program = new Command();
@@ -21,5 +22,6 @@ program.addCommand(pullCommand);
 program.addCommand(listCommand);
 program.addCommand(syncCommand);
 program.addCommand(setupCommand);
+program.addCommand(rotateCommand);
 
 program.parse();
