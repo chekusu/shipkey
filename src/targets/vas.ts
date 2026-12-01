@@ -50,7 +50,7 @@ export class VasTarget implements SyncTarget {
     const base = vasUrl(this.env);
     if (!isLoopbackUrl(base)) return "not_installed";
     try {
-      const res = await this.fetchImpl(`${base}/healthz`);
+      const res = await this.fetchImpl(`${base}/healthz`, { redirect: "error" });
       if (!res.ok) return "not_installed";
     } catch {
       return "not_installed";
@@ -86,6 +86,8 @@ export class VasTarget implements SyncTarget {
       try {
         const res = await this.fetchImpl(buildKeyUrl(base, service, secret.name), {
           method: "PUT",
+          // A redirect could carry the value off this machine; never follow one.
+          redirect: "error",
           headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
           body: JSON.stringify({ value: secret.value }),
         });

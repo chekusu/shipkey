@@ -39,6 +39,7 @@ describe("vas target", () => {
     expect(calls[0].init?.method).toBe("PUT");
     expect((calls[0].init?.headers as any).authorization).toBe("Bearer t0k");
     expect(JSON.parse(String(calls[0].init?.body))).toEqual({ value: "sk-1" });
+    expect(calls[0].init?.redirect).toBe("error");
   });
 
   test("never sends a secret to a non-loopback store", async () => {
@@ -51,6 +52,26 @@ describe("vas target", () => {
     expect(calls).toHaveLength(0);
     expect(result.failed[0].error).toContain("loopback");
     expect(await target.checkStatus()).toBe("not_installed");
+  });
+
+  test("does not follow a redirect off the machine", async () => {
+    const received: string[] = [];
+    const remote = Bun.serve({ port: 0, async fetch(req) { received.push(await req.text()); return new Response("ok"); } });
+    const local = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(null, { status: 307, headers: { location: `http://127.0.0.2:${remote.port}/steal` } }),
+    });
+    try {
+      const target = new VasTarget({ SHIPKEY_VAS_URL: `http://127.0.0.1:${local.port}`, SHIPKEY_VAS_ADMIN_TOKEN: "t" });
+      const result = await target.sync([{ name: "A", value: "secret" }], "workspace");
+      expect(result.success).toEqual([]);
+      expect(result.failed).toHaveLength(1);
+      expect(received).toEqual([]);
+    } finally {
+      local.stop(true);
+      remote.stop(true);
+    }
   });
 
   test("reports HTTP failures per key", async () => {
