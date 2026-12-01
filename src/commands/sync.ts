@@ -5,6 +5,7 @@ import type { SecretBackend, SecretRef } from "../backends/types";
 import { GitHubTarget } from "../targets/github";
 import { TICK, CROSS, ARROW } from "../symbols";
 import { CloudflareTarget } from "../targets/cloudflare";
+import { VasTarget } from "../targets/vas";
 import type { SyncTarget } from "../targets/types";
 import { loadConfig, configuredSecretRefs } from "../config";
 import type { TargetConfig } from "../config";
@@ -12,6 +13,7 @@ import type { TargetConfig } from "../config";
 const TARGETS: Record<string, SyncTarget> = {
   github: new GitHubTarget(),
   cloudflare: new CloudflareTarget(),
+  vas: new VasTarget(),
 };
 
 async function resolveSecret(
@@ -110,9 +112,9 @@ export async function syncTarget(
 
 export const syncCommand = new Command("sync")
   .description(
-    "Sync secrets to external platforms (GitHub Actions, Cloudflare)"
+    "Sync secrets to external platforms (GitHub Actions, Cloudflare, vas)"
   )
-  .argument("[target]", "target platform (github, cloudflare)")
+  .argument("[target]", "target platform (github, cloudflare, vas)")
   .argument("[dir]", "project directory", ".")
   .action(async (targetArg: string | undefined, dir: string) => {
     const projectRoot = resolve(dir);

@@ -1,17 +1,26 @@
 import type { SecretBackend, SecretRef, SecretEntry } from "./types";
 import { exec as execCmd, execShell as execShellCmd } from "../exec";
 
-const opEnv = {
-  ...process.env,
-  OP_BIOMETRIC_UNLOCK_ENABLED: "true",
-};
+/**
+ * A 1Password service account (OP_SERVICE_ACCOUNT_TOKEN) lets shipkey run with no
+ * person at the keyboard, e.g. on a server that syncs and rotates keys. It is scoped
+ * to the vaults it was granted, so give it only the vaults that machine needs.
+ */
+export function usesServiceAccount(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(env.OP_SERVICE_ACCOUNT_TOKEN);
+}
+
+function opEnv(): Record<string, string | undefined> {
+  if (usesServiceAccount()) return { ...process.env };
+  return { ...process.env, OP_BIOMETRIC_UNLOCK_ENABLED: "true" };
+}
 
 async function exec(args: string[]): Promise<string> {
-  return execCmd("op", args, opEnv);
+  return execCmd("op", args, opEnv());
 }
 
 async function execShell(command: string): Promise<string> {
-  return execShellCmd(command, opEnv);
+  return execShellCmd(command, opEnv());
 }
 
 export class OnePasswordBackend implements SecretBackend {
@@ -61,6 +70,17 @@ export class OnePasswordBackend implements SecretBackend {
   }
 
   async checkStatus(): Promise<"not_installed" | "not_logged_in" | "ready"> {
+    if (usesServiceAccount()) {
+      // `op account list` is empty for a service account; `op whoami` proves the token works.
+      try {
+        await exec(["whoami", "--format=json"]);
+        return "ready";
+      } catch (e: any) {
+        const msg = e?.message ?? "";
+        if (msg.includes("ENOENT")) return "not_installed";
+        return "not_logged_in";
+      }
+    }
     try {
       const output = await exec(["account", "list", "--format=json"]);
       const accounts = JSON.parse(output);
@@ -181,7 +201,13 @@ export class OnePasswordBackend implements SecretBackend {
     if (this.vaultCache.has(vault)) return;
     try {
       await exec(["vault", "get", vault]);
-    } catch {
+    } catch (e) {
+      if (usesServiceAccount()) {
+        // A service account only sees vaults it was granted; it must not create new ones.
+        throw new Error(
+          `Vault "${vault}" is not shared with this 1Password service account. Grant it in 1Password, then retry.`,
+        );
+      }
       await exec(["vault", "create", vault, "--icon", "vault-door"]);
     }
     this.vaultCache.add(vault);

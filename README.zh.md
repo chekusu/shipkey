@@ -229,6 +229,9 @@ shipkey sync cloudflare        # 仅 Cloudflare Workers
 支持的目标：
 - **GitHub Actions** — 通过 `gh secret set` 设置仓库 secrets
 - **Cloudflare Workers** — 通过 `wrangler secret put` 设置密钥
+- **vas** — 写入本机的 workspace 密钥库（`PUT /api/services/<service>/keys/<KEY>`）。只接受本机地址（默认 `http://127.0.0.1:18111`，可用 `SHIPKEY_VAS_URL` 改），管理 token 取自 `SHIPKEY_VAS_ADMIN_TOKEN` 或 `WORKSPACE_KEY_STORE_ADMIN_TOKEN`。
+
+设置 `OP_SERVICE_ACCOUNT_TOKEN`（1Password 服务账号）后，shipkey 不需要桌面 App，可在服务器上无人值守运行。服务账号只授权该机器需要的保险库；不要把它放进 AI agent 的容器。
 
 ### `shipkey list [dir]`
 

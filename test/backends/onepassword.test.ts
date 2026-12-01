@@ -82,3 +82,11 @@ describe("OnePasswordBackend", () => {
     expect(args).not.toContain("xAI (Grok)");
   });
 });
+
+describe("1Password service account", () => {
+  test("is detected from OP_SERVICE_ACCOUNT_TOKEN", async () => {
+    const { usesServiceAccount } = await import("@shipkey/core");
+    expect(usesServiceAccount({})).toBe(false);
+    expect(usesServiceAccount({ OP_SERVICE_ACCOUNT_TOKEN: "ops_x" })).toBe(true);
+  });
+});
