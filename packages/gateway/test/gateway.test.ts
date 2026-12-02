@@ -49,7 +49,7 @@ const env = (): Env => ({
 });
 
 const claims = (over: Partial<GrantClaims> = {}): GrantClaims => ({
-  v: 1, gid: "cg-test0000000001", env: "codex-chekusu", exp: Math.floor(Date.now() / 1000) + 3600,
+  v: 1, gid: "cg-test0000000001", env: "my-agent", exp: Math.floor(Date.now() / 1000) + 3600,
   p: ["openai", "gemini", "fal", "elevenlabs"], ...over
 });
 

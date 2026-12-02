@@ -1,6 +1,6 @@
 // Grant tokens: sk1.<payload>.<signature>, base64url, Ed25519 over "sk1.<payload>".
-// The issuer (the TYO key store) signs one when Bruce's passkey approval is collected; the gateway checks it with
-// the issuer's public key alone, so a request never waits on a round trip to the issuer.
+// The issuer signs one after the owner approved the request with a passkey; the gateway checks it with the
+// issuer's public key alone, so a request never waits on a round trip to the issuer.
 
 export interface GrantClaims {
   v: 1;

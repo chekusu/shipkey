@@ -4,7 +4,7 @@ A Cloudflare Worker that lets cloud coding agents (Claude Code on the web, Codex
 agents, …) call model and media APIs **without the API keys ever entering the agent's sandbox**.
 
 ```
-agent ──(grant token as its "API key")──▶ gw.shipkey.dev/<provider>/… ──(real key)──▶ provider
+agent ──(grant token as its "API key")──▶ gateway.example.com/<provider>/… ──(real key)──▶ provider
 ```
 
 - The Worker runs at the Cloudflare location nearest the agent, so the extra hop costs milliseconds, not the
@@ -20,22 +20,22 @@ Point the SDK's base URL at the gateway and use the grant token as the API key. 
 
 | Provider | Base URL | Key variable |
 |---|---|---|
-| OpenAI | `https://gw.shipkey.dev/openai/v1` | `OPENAI_API_KEY` |
-| xAI | `https://gw.shipkey.dev/xai/v1` | `XAI_API_KEY` |
-| DeepSeek | `https://gw.shipkey.dev/deepseek` | `DEEPSEEK_API_KEY` |
-| OpenRouter | `https://gw.shipkey.dev/openrouter/v1` | `OPENROUTER_API_KEY` |
-| Gemini | `https://gw.shipkey.dev/gemini` | `GEMINI_API_KEY` (header `x-goog-api-key` or `?key=`) |
-| ElevenLabs | `https://gw.shipkey.dev/elevenlabs` | `ELEVENLABS_API_KEY` (`xi-api-key`) |
-| fal | `https://gw.shipkey.dev/fal`, `/fal-queue`, `/fal-rest` | `FAL_KEY` (`Authorization: Key …`) |
+| OpenAI | `https://gateway.example.com/openai/v1` | `OPENAI_API_KEY` |
+| xAI | `https://gateway.example.com/xai/v1` | `XAI_API_KEY` |
+| DeepSeek | `https://gateway.example.com/deepseek` | `DEEPSEEK_API_KEY` |
+| OpenRouter | `https://gateway.example.com/openrouter/v1` | `OPENROUTER_API_KEY` |
+| Gemini | `https://gateway.example.com/gemini` | `GEMINI_API_KEY` (header `x-goog-api-key` or `?key=`) |
+| ElevenLabs | `https://gateway.example.com/elevenlabs` | `ELEVENLABS_API_KEY` (`xi-api-key`) |
+| fal | `https://gateway.example.com/fal`, `/fal-queue`, `/fal-rest` | `FAL_KEY` (`Authorization: Key …`) |
 
-The full list is `GET /healthz`. `cloud-keys exec` sets these variables itself.
+The full list is `GET /healthz`.
 
 ## Contract with the issuer
 
 The gateway trusts one thing: the issuer's Ed25519 public keys in `GRANT_PUBLIC_KEYS`. The issuer must:
 
 1. **Sign grant tokens** as `sk1.<payload>.<signature>` (base64url, no padding). `payload` is the JSON
-   `{"v":1,"gid":"cg-…","env":"codex-chekusu","exp":<unix seconds>,"p":["openai","gemini",…]}`; `signature` is
+   `{"v":1,"gid":"cg-…","env":"my-agent","exp":<unix seconds>,"p":["openai","gemini",…]}`; `signature` is
    Ed25519 over the ASCII bytes `sk1.<payload>`. `p` lists the provider names from `src/providers.ts` that the
    grant's manifest allows. `exp` is the grant's expiry.
 2. **Publish revocations** at `REVOCATION_URL` as `{"revoked": ["cg-…", …]}`: every revoked grant that has not
@@ -43,9 +43,14 @@ The gateway trusts one thing: the issuer's Ed25519 public keys in `GRANT_PUBLIC_
    request until it can.
 3. **Sync the provider keys** into the Worker's secrets (`PUT /accounts/{id}/workers/scripts/shipkey-gateway/secrets`)
    from the vault, and again after each rotation.
-4. Publish its public key in `wrangler.jsonc` (`GRANT_PUBLIC_KEYS`) before it signs with it.
+4. Publish its public key in the deployment's `GRANT_PUBLIC_KEYS` before it signs with it.
 
 The private signing key stays with the issuer.
+
+## Deploy
+
+Copy `wrangler.jsonc` into your own (private) deployment, set the route, `GRANT_PUBLIC_KEYS` and `REVOCATION_URL`,
+then `npx wrangler@4 deploy`. This repository holds no deployment of its own.
 
 ## Develop
 

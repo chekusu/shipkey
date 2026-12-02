@@ -1,16 +1,16 @@
 {
-  // shipkey gateway (README.md). Deployed from main by .github/workflows/gateway-deploy.yml on the TYO runner.
-  // Provider keys are Worker secrets (OPENAI_API_KEY, ...), synced from the vault by the issuer; never put them here.
+  // Example configuration for the shipkey gateway (README.md). A deployment keeps its own copy with its own route,
+  // issuer keys and revocation URL. Provider keys are Worker secrets (OPENAI_API_KEY, ...); never put them here.
   "name": "shipkey-gateway",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
-  "routes": [{ "pattern": "gw.shipkey.dev", "custom_domain": true }],
+  "routes": [{ "pattern": "gateway.example.com", "custom_domain": true }],
   "observability": { "enabled": true },
   "vars": {
     // The issuer's Ed25519 public keys (base64url, raw 32 bytes). Public by design. Add the new key before the
     // issuer starts signing with it, and drop the old one after its last token has expired.
     "GRANT_PUBLIC_KEYS": "[]",
-    "REVOCATION_URL": "https://stage.sandbank.dev/__keys/cloud/revoked"
+    "REVOCATION_URL": "https://issuer.example.com/revoked"
   }
 }

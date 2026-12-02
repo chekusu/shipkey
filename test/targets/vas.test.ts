@@ -12,7 +12,7 @@ describe("vas target", () => {
   test("only loopback http URLs count as local", () => {
     expect(isLoopbackUrl("http://127.0.0.1:18111")).toBe(true);
     expect(isLoopbackUrl("http://localhost:18111")).toBe(true);
-    expect(isLoopbackUrl("https://stage.sandbank.dev/__keys")).toBe(false);
+    expect(isLoopbackUrl("https://keys.example.com/__keys")).toBe(false);
     expect(isLoopbackUrl("http://10.0.0.5:18111")).toBe(false);
     expect(isLoopbackUrl("not a url")).toBe(false);
   });

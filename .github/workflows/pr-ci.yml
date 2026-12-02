@@ -1,8 +1,8 @@
 name: PR CI
 
-# Checks every pull request before it merges (Bruce 2026-11-26: PRs merge when CI is green).
+# Checks every pull request before it merges.
 # Public repository: runs on GitHub-hosted runners (free for public repos), so outside
-# contributors' fork PRs never run on the sandbank-tyo runners. No secrets needed.
+# contributors' fork PRs never run on self-hosted runners. No secrets needed.
 
 on:
   pull_request:
