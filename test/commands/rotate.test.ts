@@ -5,13 +5,13 @@ import type { ShipkeyConfig } from "../../src/config";
 
 const config: ShipkeyConfig = {
   project: "workspace",
-  vault: "chekusu-workspace",
+  vault: "example-vault",
   providers: { Cloudflare: { fields: ["CLOUDFLARE_API_TOKEN", "CF_ADMIN"] }, OpenAI: { fields: ["OPENAI_API_KEY"] } },
   targets: {
     vas: { workspace: ["CLOUDFLARE_API_TOKEN", "OPENAI_API_KEY"] },
     cloudflare: {
       "my-worker": ["OPENAI_API_KEY"],
-      "alias-worker": { CF_TOKEN: "op://chekusu-workspace/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN", OTHER: "op://x/y/z/OPENAI_API_KEY" },
+      "alias-worker": { CF_TOKEN: "op://example-vault/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN", OTHER: "op://x/y/z/OPENAI_API_KEY" },
     },
   },
   rotation: { CLOUDFLARE_API_TOKEN: { rotator: "cloudflare", admin_field: "CF_ADMIN" } },
@@ -19,7 +19,7 @@ const config: ShipkeyConfig = {
 
 async function seeded() {
   const b = new MockBackend();
-  const ref = (field: string) => ({ vault: "chekusu-workspace", provider: "Cloudflare", project: "workspace", env: "prod", field });
+  const ref = (field: string) => ({ vault: "example-vault", provider: "Cloudflare", project: "workspace", env: "prod", field });
   await b.write({ ref: ref("CLOUDFLARE_API_TOKEN"), value: "old" });
   await b.write({ ref: ref("CF_ADMIN"), value: "admin" });
   return { b, ref };
@@ -29,7 +29,7 @@ describe("rotate", () => {
   test("only syncs destinations that carry the field", () => {
     expect(targetsForField(config, "CLOUDFLARE_API_TOKEN")).toEqual({
       vas: { workspace: ["CLOUDFLARE_API_TOKEN"] },
-      cloudflare: { "alias-worker": { CF_TOKEN: "op://chekusu-workspace/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN" } },
+      cloudflare: { "alias-worker": { CF_TOKEN: "op://example-vault/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN" } },
     });
   });
 

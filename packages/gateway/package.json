@@ -1,0 +1,12 @@
+{
+  "name": "@shipkey/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: cloud agents call model APIs with a short-lived grant token; the real keys stay in the Worker.",
+  "scripts": {
+    "test": "bun test",
+    "dev": "npx wrangler@4 dev",
+    "deploy": "npx wrangler@4 deploy"
+  }
+}
