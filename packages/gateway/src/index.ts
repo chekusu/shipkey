@@ -90,18 +90,18 @@ export function upstreamHeaders(request: Request, provider: Provider, key: strin
   return headers;
 }
 
-async function authorize(request: Request, url: URL, env: Env, provider: string): Promise<GrantClaims | Response> {
+async function authorize(request: Request, url: URL, env: Env, provider: string, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<GrantClaims | Response> {
   const token = findToken(request, url);
   if (!token) return json(401, { error: "grant_token_required", message: "Send your shipkey grant token where the SDK puts its API key" });
   const claims = await verifyGrantToken(token, publicKeys(env));
   if (!claims) return json(401, { error: "grant_token_invalid", message: "The grant token is not valid or has expired; renew it (cloud-keys ensure)" });
   if (!claims.p.includes(provider)) return json(403, { error: "provider_not_granted", provider });
-  if (await isRevoked(claims.gid, env.REVOCATION_URL)) return json(401, { error: "grant_revoked", grant: claims.gid });
+  if (await isRevoked(claims.gid, env.REVOCATION_URL, Date.now(), (p) => ctx?.waitUntil(p))) return json(401, { error: "grant_revoked", grant: claims.gid });
   return claims;
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/healthz") {
       return json(200, { ok: true, service: "shipkey-gateway", providers: Object.keys(PROVIDERS) });
@@ -111,7 +111,7 @@ export default {
     const provider = Object.hasOwn(PROVIDERS, name) ? PROVIDERS[name] : undefined;
     if (!provider) return json(404, { error: "provider_not_found", providers: Object.keys(PROVIDERS) });
 
-    const claims = await authorize(request, url, env, name);
+    const claims = await authorize(request, url, env, name, ctx);
     if (claims instanceof Response) return claims;
 
     const key = env[provider.key];
