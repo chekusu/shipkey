@@ -28,8 +28,9 @@ export const PROVIDERS: Record<string, Provider> = {
   "fal-queue": { base: "https://queue.fal.run", key: "FAL_KEY", inject: [{ type: "prefix", prefix: "Key" }] },
   "fal-rest": { base: "https://rest.alpha.fal.ai", key: "FAL_KEY", inject: [{ type: "prefix", prefix: "Key" }] },
   runpod: { base: "https://api.runpod.ai", key: "RUNPOD_KEY", inject: [{ type: "bearer" }] },
-  "runpod-rest": { base: "https://rest.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }] },
-  "runpod-graphql": { base: "https://api.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }] },
+  // RunPod's REST API is api.runpod.io/v2 (v1 at rest.runpod.io is gone); its GraphQL API reads the key from ?api_key=.
+  "runpod-rest": { base: "https://api.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }] },
+  "runpod-graphql": { base: "https://api.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }, { type: "query", name: "api_key" }] },
   browseruse: {
     base: "https://api.browser-use.com",
     key: "BROWSERUSE_API_KEY",
