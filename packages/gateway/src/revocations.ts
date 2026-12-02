@@ -53,7 +53,8 @@ async function refresh(url: string, now: number): Promise<void> {
 // true: revoked or cannot tell; false: known good. `background` keeps a refresh running after the response
 // (ctx.waitUntil on Workers); without it the refresh is simply not awaited.
 export async function isRevoked(gid: string, url: string, now = Date.now(), background?: (p: Promise<unknown>) => void, staleLimitMs = DEFAULT_STALE_LIMIT_MS): Promise<boolean> {
-  if ((!state || now - state.fetchedAt > FRESH_MS) && (inflight || now >= retryAt)) {
+  // A limit shorter than a minute makes the list due for a refresh that much sooner.
+  if ((!state || now - state.fetchedAt > Math.min(FRESH_MS, staleLimitMs)) && (inflight || now >= retryAt)) {
     inflight ??= refresh(url, now).finally(() => { inflight = null; });
     // Wait only when there is no usable list; otherwise answer from the one we have and refresh behind it.
     if (!state || now - state.fetchedAt > staleLimitMs) await inflight;
