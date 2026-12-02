@@ -46,7 +46,8 @@ const env = (): Env => ({
   GEMINI_API_KEY: "real-gemini",
   FAL_KEY: "real-fal",
   RUNPOD_KEY: "real-runpod",
-  ELEVENLABS_API_KEY: "real-eleven"
+  ELEVENLABS_API_KEY: "real-eleven",
+  ARK_API_KEY: "real-ark"
 });
 
 const claims = (over: Partial<GrantClaims> = {}): GrantClaims => ({
@@ -100,6 +101,13 @@ describe("gateway", () => {
     expect(calls[0].url).toBe("https://api.runpod.io/graphql?api_key=real-runpod");
     expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer real-runpod");
     expect(calls[1].url).toBe("https://api.runpod.io/v2/pods");
+  });
+
+  test("ARK goes to BytePlus ModelArk with the key as Bearer", async () => {
+    const t = await token({ p: ["ark"] });
+    await call("/ark/api/v3/models", { headers: { authorization: `Bearer ${t}` } });
+    expect(calls[0].url).toBe("https://ark.ap-southeast.bytepluses.com/api/v3/models");
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer real-ark");
   });
 
   test("refuses missing, forged, expired and ungranted tokens without calling the provider", async () => {
