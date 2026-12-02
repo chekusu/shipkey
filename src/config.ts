@@ -34,8 +34,6 @@ export interface ShipkeyConfig {
   targets?: {
     github?: TargetConfig;
     cloudflare?: TargetConfig;
-    /** vas service name → keys, e.g. { "workspace": ["OPENAI_API_KEY"] } */
-    vas?: TargetConfig;
   };
   /** Field name → how to rotate it with `shipkey rotate`. */
   rotation?: Record<string, RotationConfig>;
