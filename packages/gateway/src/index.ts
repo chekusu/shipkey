@@ -72,6 +72,8 @@ export function publicKeys(env: Env): string[] {
 
 // The provider URL for /<provider>/<rest>. A path that climbs out of the provider's base is refused.
 export function upstreamUrl(provider: Provider, rest: string, search: URLSearchParams, credentialQuery: string[] = ["key", "api_key"]): URL | null {
+  // One slash between segments, no more: "//v1/x" would be forwarded as "/v1/x" but read by the rules as another path.
+  if (rest.includes("//")) return null;
   const segments = rest.split("/");
   if (segments.some((segment) => {
     let decoded = segment;

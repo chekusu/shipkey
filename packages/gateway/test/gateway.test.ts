@@ -151,6 +151,9 @@ describe("gateway", () => {
     expect((await go("/openai/v1/Organization/admin_api_keys")).status).toBe(403);
     expect((await go("/openai/v1/%6frganization/admin_api_keys")).status).toBe(403);
     expect((await go("/openai/dashboard/billing")).status).toBe(403);
+    // Extra slashes are refused outright: they would reach the provider as the denied path.
+    expect((await go("/openai//v1/organization/admin_api_keys")).status).toBe(400);
+    expect((await go("/openai/v1//organization/admin_api_keys")).status).toBe(400);
     expect(calls).toHaveLength(2);
     expect(ruleAllows(PRESETS.openai, "DELETE", "/anything")).toBe(true);
   });
@@ -256,6 +259,13 @@ describe("gateway", () => {
     // Fifteen minutes without a list read: refused. A deployment may set its own limit.
     expect(await check(t0 + 901_000)).toBe(true);
     expect(await check(t0 + 200_000, 100_000)).toBe(true);
+  });
+
+  test("a limit under a minute refreshes in time instead of refusing a healthy issuer's grants", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    const t0 = 9_000_000;
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0, undefined, 30_000)).toBe(false);
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 31_000, undefined, 30_000)).toBe(false);
   });
 
   test("paths cannot climb out of the provider's base", () => {
