@@ -8,6 +8,7 @@ export interface GrantClaims {
   env: string;      // the cloud environment it was granted to
   exp: number;      // unix seconds
   p: string[];      // providers it may call
+  aud?: string | string[];   // the gateway(s) it is for; checked when the gateway names its audience
 }
 
 const PREFIX = "sk1.";
@@ -43,8 +44,9 @@ function importKey(raw: string): Promise<CryptoKey> {
 }
 
 // Returns the claims of a token signed by one of publicKeys (raw 32-byte Ed25519 keys, base64url) that has not
-// expired, or null. Several keys let the issuer rotate without a gap.
-export async function verifyGrantToken(token: string, publicKeys: string[], now = Date.now()): Promise<GrantClaims | null> {
+// expired, or null. Several keys let the issuer rotate without a gap. With `audience`, the token must name it, so a
+// token issued for another gateway (or another service that trusts the same issuer key) is refused.
+export async function verifyGrantToken(token: string, publicKeys: string[], now = Date.now(), audience?: string): Promise<GrantClaims | null> {
   if (!looksLikeGrantToken(token)) return null;
   const [, payload, signature] = token.split(".");
   let sig: Uint8Array;
@@ -70,6 +72,7 @@ export async function verifyGrantToken(token: string, publicKeys: string[], now 
   if (!ok) return null;
   if (claims?.v !== 1 || typeof claims.gid !== "string" || typeof claims.env !== "string") return null;
   if (!Array.isArray(claims.p) || typeof claims.exp !== "number" || claims.exp * 1000 <= now) return null;
+  if (audience && !(Array.isArray(claims.aud) ? claims.aud.includes(audience) : claims.aud === audience)) return null;
   return claims;
 }
 

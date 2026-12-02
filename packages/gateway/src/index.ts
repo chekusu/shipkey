@@ -5,14 +5,27 @@
 //
 // The grant token is short-lived, signed by the issuer after its owner approved it with a passkey, and lists the
 // providers it may call. The real keys are Worker secrets. See README.md.
-import { CREDENTIAL_HEADERS, CREDENTIAL_QUERY, PROVIDERS, type Provider } from "./providers";
+import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
 import { isRevoked } from "./revocations";
 import { looksLikeGrantToken, verifyGrantToken, type GrantClaims } from "./token";
 
 export interface Env {
   GRANT_PUBLIC_KEYS: string;   // JSON list, or comma separated, of base64url raw Ed25519 public keys
   REVOCATION_URL: string;
+  PROVIDERS?: string;          // which routes this deployment serves (README.md); unset: every preset
+  GRANT_AUDIENCE?: string;     // when set, a token must name this audience ("aud")
+  RENEW_HINT?: string;         // added to the "token invalid" answer: how this deployment's agents renew a token
+  REVOCATION_MAX_STALE_SECONDS?: string;   // how long the last revocation list is trusted when the issuer is unreachable
+  RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };   // optional rate limit binding
   [secret: string]: unknown;   // provider keys, by name (OPENAI_API_KEY, …)
+}
+
+// A deployment's routes, parsed once per isolate and configuration.
+let routesCache: { raw: string; routes: Routes } | null = null;
+export function routesOf(env: Env): Routes {
+  const raw = String(env.PROVIDERS || "");
+  if (!routesCache || routesCache.raw !== raw) routesCache = { raw, routes: configuredRoutes(raw) };
+  return routesCache.routes;
 }
 
 // Request headers never passed on: hop-by-hop, Cloudflare's own, and anything that says who or where the agent is.
@@ -28,15 +41,16 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-// The grant token, wherever the agent's SDK put it.
-export function findToken(request: Request, url: URL): string | null {
-  for (const name of CREDENTIAL_HEADERS) {
+// The grant token, wherever the agent's SDK put it: a credential header, or the query for a provider that allows it.
+export function findToken(request: Request, url: URL, routes: Routes, provider?: Provider): string | null {
+  for (const name of routes.credentialHeaders) {
     const value = request.headers.get(name);
     if (!value) continue;
     const token = value.replace(/^(Bearer|Key|Token)\s+/i, "").trim();
     if (looksLikeGrantToken(token)) return token;
   }
-  for (const name of CREDENTIAL_QUERY) {
+  if (!provider?.queryToken) return null;
+  for (const name of routes.credentialQuery) {
     const value = url.searchParams.get(name);
     if (looksLikeGrantToken(value)) return value;
   }
@@ -57,7 +71,7 @@ export function publicKeys(env: Env): string[] {
 }
 
 // The provider URL for /<provider>/<rest>. A path that climbs out of the provider's base is refused.
-export function upstreamUrl(provider: Provider, rest: string, search: URLSearchParams): URL | null {
+export function upstreamUrl(provider: Provider, rest: string, search: URLSearchParams, credentialQuery: string[] = ["key", "api_key"]): URL | null {
   const segments = rest.split("/");
   if (segments.some((segment) => {
     let decoded = segment;
@@ -68,17 +82,22 @@ export function upstreamUrl(provider: Provider, rest: string, search: URLSearchP
   const basePath = target.pathname.replace(/\/$/, "");
   target.pathname = `${basePath}/${rest.replace(/^\/+/, "")}`;
   const query = new URLSearchParams(search);
-  for (const name of CREDENTIAL_QUERY) query.delete(name);
+  for (const name of credentialQuery) query.delete(name);
   target.search = query.toString();
   return target;
 }
 
-export function upstreamHeaders(request: Request, provider: Provider, key: string, target: URL): Headers {
+// The path after /<provider> with each segment percent-decoded, for the provider's allow and deny rules.
+export function decodedPath(rest: string): string {
+  return rest.split("/").map((segment) => { try { return decodeURIComponent(segment); } catch { return segment; } }).join("/");
+}
+
+export function upstreamHeaders(request: Request, provider: Provider, key: string, target: URL, credentialHeaders: string[]): Headers {
   const headers = new Headers();
   for (const [name, value] of request.headers) {
     const lower = name.toLowerCase();
     if (DROP_HEADERS.has(lower) || lower.startsWith("cf-") || lower.startsWith("x-forwarded-")) continue;
-    if (CREDENTIAL_HEADERS.includes(lower)) continue;
+    if (credentialHeaders.includes(lower)) continue;
     headers.set(name, value);
   }
   for (const inject of provider.inject) {
@@ -90,37 +109,53 @@ export function upstreamHeaders(request: Request, provider: Provider, key: strin
   return headers;
 }
 
-async function authorize(request: Request, url: URL, env: Env, provider: string, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<GrantClaims | Response> {
-  const token = findToken(request, url);
-  if (!token) return json(401, { error: "grant_token_required", message: "Send your shipkey grant token where the SDK puts its API key" });
-  const claims = await verifyGrantToken(token, publicKeys(env));
-  if (!claims) return json(401, { error: "grant_token_invalid", message: "The grant token is not valid or has expired; renew it (cloud-keys ensure)" });
-  if (!claims.p.includes(provider)) return json(403, { error: "provider_not_granted", provider });
-  if (await isRevoked(claims.gid, env.REVOCATION_URL, Date.now(), (p) => ctx?.waitUntil(p))) return json(401, { error: "grant_revoked", grant: claims.gid });
+async function authorize(request: Request, url: URL, env: Env, routes: Routes, name: string, provider: Provider, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<GrantClaims | Response> {
+  const token = findToken(request, url, routes, provider);
+  if (!token) return json(401, { error: "grant_token_required", message: "Send your grant token where the SDK puts its API key" });
+  const claims = await verifyGrantToken(token, publicKeys(env), Date.now(), env.GRANT_AUDIENCE || undefined);
+  if (!claims) {
+    const hint = String(env.RENEW_HINT || "").slice(0, 200);
+    return json(401, { error: "grant_token_invalid", message: `The grant token is not valid or has expired; get a new one from your issuer${hint ? ` (${hint})` : ""}` });
+  }
+  if (!claims.p.includes(name)) return json(403, { error: "provider_not_granted", provider: name });
+  const maxStale = Number(env.REVOCATION_MAX_STALE_SECONDS);
+  if (await isRevoked(claims.gid, env.REVOCATION_URL, Date.now(), (p) => ctx?.waitUntil(p), maxStale > 0 ? maxStale * 1000 : undefined)) return json(401, { error: "grant_revoked", grant: claims.gid });
   return claims;
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/" || url.pathname === "/healthz") {
-      return json(200, { ok: true, service: "shipkey-gateway", providers: Object.keys(PROVIDERS) });
+    // Says only that the gateway is up: which providers a deployment serves is not for anonymous callers.
+    if (url.pathname === "/" || url.pathname === "/healthz") return json(200, { ok: true, service: "shipkey-gateway" });
+    let routes: Routes;
+    try {
+      routes = routesOf(env);
+    } catch (err) {
+      console.error(`gateway misconfigured: ${(err as Error).message}`);
+      return json(503, { error: "gateway_misconfigured" });
     }
     const match = url.pathname.match(/^\/([a-z0-9-]+)(\/.*)?$/);
     const name = match?.[1] || "";
-    const provider = Object.hasOwn(PROVIDERS, name) ? PROVIDERS[name] : undefined;
-    if (!provider) return json(404, { error: "provider_not_found", providers: Object.keys(PROVIDERS) });
+    const provider = Object.hasOwn(routes.providers, name) ? routes.providers[name] : undefined;
+    if (!provider) return json(404, { error: "provider_not_found" });
 
-    const claims = await authorize(request, url, env, name, ctx);
+    const claims = await authorize(request, url, env, routes, name, provider, ctx);
     if (claims instanceof Response) return claims;
 
     const key = env[provider.key];
     if (typeof key !== "string" || !key) return json(503, { error: "key_not_configured", provider: name });
-    const target = upstreamUrl(provider, match?.[2] || "/", url.searchParams);
+    const rest = match?.[2] || "/";
+    const target = upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery);
     if (!target) return json(400, { error: "bad_path" });
+    if (!ruleAllows(provider, request.method, decodedPath(rest))) return json(403, { error: "request_not_allowed", provider: name });
+    if (env.RATE_LIMITER) {
+      const { success } = await env.RATE_LIMITER.limit({ key: `${claims.gid}:${name}` });
+      if (!success) return json(429, { error: "rate_limited", provider: name });
+    }
 
     const started = Date.now();
-    const headers = upstreamHeaders(request, provider, key, target);
+    const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
     const upstream = await fetch(target.toString(), {
       method: request.method,
@@ -134,6 +169,8 @@ export default {
     console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: upstream.status, ms: Date.now() - started }));
     if ((upstream as Response & { webSocket?: unknown }).webSocket) return upstream;
     const out = new Response(upstream.body, upstream);
+    // The provider's cookies are for the gateway's own account session, if anything: never the agent's business.
+    out.headers.delete("set-cookie");
     out.headers.set("x-shipkey-grant", claims.gid);
     out.headers.set("cache-control", "no-store");
     return out;
