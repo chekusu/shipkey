@@ -12,7 +12,7 @@ import { looksLikeGrantToken, verifyGrantToken, type GrantClaims } from "./token
 export interface Env {
   GRANT_PUBLIC_KEYS: string;   // JSON list, or comma separated, of base64url raw Ed25519 public keys
   REVOCATION_URL: string;
-  PROVIDERS?: string;          // which routes this deployment serves (README.md); unset: every preset
+  PROVIDERS?: string | Record<string, unknown>;   // which routes this deployment serves (README.md), as JSON text or a JSON var; unset: every preset
   GRANT_AUDIENCE?: string;     // when set, a token must name this audience ("aud")
   RENEW_HINT?: string;         // added to the "token invalid" answer: how this deployment's agents renew a token
   REVOCATION_MAX_STALE_SECONDS?: string;   // how long the last revocation list is trusted when the issuer is unreachable
@@ -23,7 +23,7 @@ export interface Env {
 // A deployment's routes, parsed once per isolate and configuration.
 let routesCache: { raw: string; routes: Routes } | null = null;
 export function routesOf(env: Env): Routes {
-  const raw = String(env.PROVIDERS || "");
+  const raw = typeof env.PROVIDERS === "string" ? env.PROVIDERS : env.PROVIDERS ? JSON.stringify(env.PROVIDERS) : "";
   if (!routesCache || routesCache.raw !== raw) routesCache = { raw, routes: configuredRoutes(raw) };
   return routesCache.routes;
 }

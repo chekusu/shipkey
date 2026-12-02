@@ -48,7 +48,7 @@ All of it is the deployment's own (`wrangler.jsonc` vars and Worker secrets); no
 | `RENEW_HINT` | A short text added to the "token invalid" answer, e.g. the command your agents renew with. |
 | `RATE_LIMITER` | Optional [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/); counted per grant and provider. |
 
-`PROVIDERS` is a JSON object, provider name → `true` (the preset), `false` (off) or an object: a preset with
+`PROVIDERS` is a JSON object (a JSON var in `wrangler.jsonc`, or the same as text), provider name → `true` (the preset), `false` (off) or an object: a preset with
 changes, or a provider of your own.
 
 ```jsonc

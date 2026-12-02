@@ -122,6 +122,9 @@ describe("gateway", () => {
     expect((await call("/xai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS })).status).toBe(404);
     expect((await call("/gemini/v1beta/models", { headers: { "x-goog-api-key": t } }, { PROVIDERS })).status).toBe(404);
     expect(calls).toHaveLength(2);
+    // A JSON variable (an object, as wrangler passes one) reads the same as JSON text.
+    await call("/ark/api/v3/models", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS: JSON.parse(PROVIDERS) });
+    expect(calls[2].url).toBe("https://ark.example-region.test/api/v3/models");
     // Without PROVIDERS every preset is served, at its preset address.
     expect(Object.keys(configuredRoutes("").providers)).toEqual(Object.keys(PRESETS));
   });

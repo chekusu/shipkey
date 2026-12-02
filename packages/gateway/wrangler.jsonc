@@ -13,6 +13,6 @@
     "GRANT_PUBLIC_KEYS": "[]",
     "REVOCATION_URL": "https://issuer.example.com/revoked",
     // Which providers this deployment serves, and its changes to the presets (README.md). Unset: every preset.
-    "PROVIDERS": "{\"openai\":true,\"gemini\":true}"
+    "PROVIDERS": { "openai": true, "gemini": true }
   }
 }
