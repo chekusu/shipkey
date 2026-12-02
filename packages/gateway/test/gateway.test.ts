@@ -120,6 +120,24 @@ describe("gateway", () => {
     expect(calls).toHaveLength(0);
   });
 
+  test("a stale list answers at once and refreshes in the background", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    const t0 = 1_000_000;
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0)).toBe(false);
+    revoked = ["cg-a"];
+    revocationUp = false;
+    const pending: Promise<unknown>[] = [];
+    // Two minutes later the issuer is down: the old list answers without waiting, and the refresh runs behind it.
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 120_000, (p) => pending.push(p))).toBe(false);
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+    revocationUp = true;
+    pending.length = 0;
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 180_000, (p) => pending.push(p))).toBe(false);
+    await Promise.all(pending);
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 181_000)).toBe(true);
+  });
+
   test("paths cannot climb out of the provider's base", () => {
     const q = new URLSearchParams();
     expect(upstreamUrl(PROVIDERS.openrouter, "/v1/../../x", q)).toBeNull();
