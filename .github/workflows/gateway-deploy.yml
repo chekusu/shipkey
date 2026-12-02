@@ -1,0 +1,34 @@
+name: Deploy gateway
+
+# Merging to main deploys the shipkey gateway Worker (packages/gateway). Runs on the TYO deploy runner, whose key
+# store holds the deploy token (vas service deploy.shipkey-gateway); this repository has no GitHub secrets.
+# Pull requests never reach this runner: they are checked by pr-ci.yml on GitHub-hosted runners.
+
+on:
+  push:
+    branches: [main]
+    paths: ["packages/gateway/**", ".github/workflows/gateway-deploy.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, tyo-deploy]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test
+        working-directory: packages/gateway
+      - run: vas-ci-env deploy.shipkey-gateway
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ env.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: packages/gateway
+          command: deploy
