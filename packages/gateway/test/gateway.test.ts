@@ -45,6 +45,7 @@ const env = (): Env => ({
   OPENAI_API_KEY: "sk-real-openai",
   GEMINI_API_KEY: "real-gemini",
   FAL_KEY: "real-fal",
+  RUNPOD_KEY: "real-runpod",
   ELEVENLABS_API_KEY: "real-eleven"
 });
 
@@ -90,6 +91,15 @@ describe("gateway", () => {
     expect(new Headers(calls[2].init.headers).get("authorization")).toBe("Key real-fal");
     expect(new Headers(calls[3].init.headers).get("xi-api-key")).toBe("real-eleven");
     for (const c of calls) expect(c.url).not.toContain("sk1.");
+  });
+
+  test("RunPod GraphQL gets the key in the query too; REST goes to api.runpod.io/v2", async () => {
+    const t = await token({ p: ["runpod-graphql", "runpod-rest"] });
+    await call("/runpod-graphql/graphql?api_key=" + t, { method: "POST", body: "{}" });
+    await call("/runpod-rest/v2/pods", { headers: { authorization: `Bearer ${t}` } });
+    expect(calls[0].url).toBe("https://api.runpod.io/graphql?api_key=real-runpod");
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer real-runpod");
+    expect(calls[1].url).toBe("https://api.runpod.io/v2/pods");
   });
 
   test("refuses missing, forged, expired and ungranted tokens without calling the provider", async () => {
