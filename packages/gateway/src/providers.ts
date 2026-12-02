@@ -20,7 +20,9 @@ export const PROVIDERS: Record<string, Provider> = {
   xai: { base: "https://api.x.ai", key: "XAI_API_KEY", inject: [{ type: "bearer" }] },
   deepseek: { base: "https://api.deepseek.com", key: "DEEPSEEK_API_KEY", inject: [{ type: "bearer" }] },
   openrouter: { base: "https://openrouter.ai/api", key: "OPENROUTER_API_KEY", inject: [{ type: "bearer" }] },
-  ark: { base: "https://ark.cn-beijing.volces.com", key: "ARK_API_KEY", inject: [{ type: "bearer" }] },
+  // Our ARK key is BytePlus ModelArk (international), not Volcano Engine China (ark.cn-beijing.volces.com), whose
+  // API answers "The API key doesn't exist" for it. Same /api/v3 paths.
+  ark: { base: "https://ark.ap-southeast.bytepluses.com", key: "ARK_API_KEY", inject: [{ type: "bearer" }] },
   gemini: { base: "https://generativelanguage.googleapis.com", key: "GEMINI_API_KEY", inject: [{ type: "header", name: "x-goog-api-key" }] },
   elevenlabs: { base: "https://api.elevenlabs.io", key: "ELEVENLABS_API_KEY", inject: [{ type: "header", name: "xi-api-key" }] },
   fish: { base: "https://api.fish.audio", key: "FISH_AUDIO_KEY", inject: [{ type: "bearer" }] },
