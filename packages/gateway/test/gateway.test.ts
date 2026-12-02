@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import worker, { type Env, upstreamUrl } from "../src/index";
-import { PROVIDERS } from "../src/providers";
+import { configuredRoutes, PRESETS, ruleAllows } from "../src/providers";
 import { resetRevocations } from "../src/revocations";
 import { b64urlEncode, signGrantToken, verifyGrantToken, type GrantClaims } from "../src/token";
 
@@ -57,7 +57,7 @@ const claims = (over: Partial<GrantClaims> = {}): GrantClaims => ({
 
 const token = (over: Partial<GrantClaims> = {}, key = privateKey) => signGrantToken(claims(over), key);
 
-const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request(`https://gw.test${path}`, init), env());
+const call = (path: string, init: RequestInit = {}, over: Partial<Env> = {}) => worker.fetch(new Request(`https://gw.test${path}`, init), { ...env(), ...over });
 
 describe("gateway", () => {
   test("swaps the grant token for the real key and streams the answer back", async () => {
@@ -103,11 +103,83 @@ describe("gateway", () => {
     expect(calls[1].url).toBe("https://api.runpod.io/v2/pods");
   });
 
-  test("ARK goes to BytePlus ModelArk with the key as Bearer", async () => {
-    const t = await token({ p: ["ark"] });
-    await call("/ark/api/v3/models", { headers: { authorization: `Bearer ${t}` } });
-    expect(calls[0].url).toBe("https://ark.ap-southeast.bytepluses.com/api/v3/models");
+  test("a deployment chooses its routes: presets as they are, changed, switched off, or its own", async () => {
+    const PROVIDERS = JSON.stringify({
+      openai: true,
+      ark: { base: "https://ark.example-region.test" },
+      mine: { base: "https://api.mine.test/v2", key: "MINE_KEY", inject: [{ type: "header", name: "x-mine-key" }] },
+      gemini: false
+    });
+    const t = await token({ p: ["ark", "mine", "gemini", "xai", "openai"] });
+    await call("/ark/api/v3/models", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS });
+    expect(calls[0].url).toBe("https://ark.example-region.test/api/v3/models");
     expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer real-ark");
+    // The deployment's own provider: its header carries the token in, and the real key out.
+    await call("/mine/things", { headers: { "x-mine-key": t } }, { PROVIDERS, MINE_KEY: "real-mine" });
+    expect(calls[1].url).toBe("https://api.mine.test/v2/things");
+    expect(new Headers(calls[1].init.headers).get("x-mine-key")).toBe("real-mine");
+    // Not listed, or switched off: no such route, whatever the token says.
+    expect((await call("/xai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS })).status).toBe(404);
+    expect((await call("/gemini/v1beta/models", { headers: { "x-goog-api-key": t } }, { PROVIDERS })).status).toBe(404);
+    expect(calls).toHaveLength(2);
+    // A JSON variable (an object, as wrangler passes one) reads the same as JSON text.
+    await call("/ark/api/v3/models", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS: JSON.parse(PROVIDERS) });
+    expect(calls[2].url).toBe("https://ark.example-region.test/api/v3/models");
+    // Without PROVIDERS every preset is served, at its preset address.
+    expect(Object.keys(configuredRoutes("").providers)).toEqual(Object.keys(PRESETS));
+  });
+
+  test("a configuration it does not understand stops the gateway instead of guessing", async () => {
+    for (const bad of ["{not json", "[]", '{"x":{"base":"http://plain.test","key":"K","inject":[{"type":"bearer"}]}}', '{"nope":true}', '{"openai":{"key":"lower"}}', '{"openai":{"inject":[{"type":"cookie"}]}}', '{"openai":{"allow":[{"path":"v1"}]}}']) {
+      expect(() => configuredRoutes(bad)).toThrow();
+    }
+    const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } }, { PROVIDERS: "{not json" });
+    expect(res.status).toBe(503);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("allow and deny rules decide which requests of a provider go through", async () => {
+    const PROVIDERS = JSON.stringify({
+      openai: { allow: [{ path: "/v1/" }], deny: [{ path: "/v1/organization" }, { methods: ["DELETE"], path: "/v1/files" }] }
+    });
+    const t = await token();
+    const go = (path: string, method = "GET") => call(path, { method, headers: { authorization: `Bearer ${t}` } }, { PROVIDERS });
+    expect((await go("/openai/v1/models")).status).toBe(200);
+    expect((await go("/openai/v1/files")).status).toBe(200);
+    expect((await go("/openai/v1/files/f1", "DELETE")).status).toBe(403);
+    expect((await go("/openai/v1/organization/admin_api_keys")).status).toBe(403);
+    expect((await go("/openai/v1/Organization/admin_api_keys")).status).toBe(403);
+    expect((await go("/openai/v1/%6frganization/admin_api_keys")).status).toBe(403);
+    expect((await go("/openai/dashboard/billing")).status).toBe(403);
+    expect(calls).toHaveLength(2);
+    expect(ruleAllows(PRESETS.openai, "DELETE", "/anything")).toBe(true);
+  });
+
+  test("the token is read from the query only where the provider's SDKs need it", async () => {
+    const t = await token({ p: ["openai", "gemini"] });
+    expect((await call("/openai/v1/models?api_key=" + t)).status).toBe(401);
+    expect((await call("/gemini/v1beta/models?key=" + t)).status).toBe(200);
+    expect(calls).toHaveLength(1);
+  });
+
+  test("with an audience set, only tokens issued for this gateway pass", async () => {
+    const go = async (over: Partial<GrantClaims>) => (await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token(over)}` } }, { GRANT_AUDIENCE: "gw.test" })).status;
+    expect(await go({})).toBe(401);
+    expect(await go({ aud: "other.test" })).toBe(401);
+    expect(await go({ aud: "gw.test" })).toBe(200);
+    expect(await go({ aud: ["npm.test", "gw.test"] })).toBe(200);
+    // No audience configured: tokens with or without one pass, so an issuer can start sending it first.
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token({ aud: "other.test" })}` } })).status).toBe(200);
+  });
+
+  test("an optional rate limiter counts per grant and provider", async () => {
+    const seen: string[] = [];
+    const RATE_LIMITER = { limit: async ({ key }: { key: string }) => { seen.push(key); return { success: seen.length < 2 }; } };
+    const t = await token();
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { RATE_LIMITER })).status).toBe(200);
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { RATE_LIMITER })).status).toBe(429);
+    expect(seen).toEqual(["cg-test0000000001:openai", "cg-test0000000001:openai"]);
+    expect(calls).toHaveLength(1);
   });
 
   test("refuses missing, forged, expired and ungranted tokens without calling the provider", async () => {
@@ -117,7 +189,11 @@ describe("gateway", () => {
     expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token({ exp: 1 })}` } })).status).toBe(401);
     const ungranted = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token({ p: ["gemini"] })}` } });
     expect(ungranted.status).toBe(403);
-    expect((await call("/nope/x", { headers: { authorization: `Bearer ${await token()}` } })).status).toBe(404);
+    const unknown = await call("/nope/x", { headers: { authorization: `Bearer ${await token()}` } });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toEqual({ error: "provider_not_found" });
+    const invalid = await call("/openai/v1/models", { headers: { authorization: "Bearer sk1.a.b" } }, { RENEW_HINT: "run renew-my-token" });
+    expect((await invalid.json()).message).toContain("(run renew-my-token)");
     expect(calls).toHaveLength(0);
   });
 
@@ -127,7 +203,7 @@ describe("gateway", () => {
     expect(await verifyGrantToken(forged, [publicKey])).toBeNull();
   });
 
-  test("revoked grants stop at once; an unreachable issuer fails closed after an hour", async () => {
+  test("revoked grants stop at once; with no list and an unreachable issuer every request is refused", async () => {
     revoked = ["cg-test0000000001"];
     const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } });
     expect(res.status).toBe(401);
@@ -156,12 +232,38 @@ describe("gateway", () => {
     expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 181_000)).toBe(true);
   });
 
+  test("a failed refresh backs off, and a list too old to trust refuses everything", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    let reads = 0;
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => { if (String(input) === "https://issuer.test/revoked") reads += 1; return inner(input, init); }) as typeof fetch;
+    const t0 = 5_000_000;
+    const check = async (at: number, limit?: number) => {
+      const pending: Promise<unknown>[] = [];
+      const answer = await isRevoked("cg-a", "https://issuer.test/revoked", at, (p) => pending.push(p), limit);
+      await Promise.all(pending);
+      return answer;
+    };
+    expect(await check(t0)).toBe(false);
+    revocationUp = false;
+    expect(await check(t0 + 61_000)).toBe(false);      // tries, fails: next try no sooner than 5 s later
+    expect(await check(t0 + 62_000)).toBe(false);
+    expect(await check(t0 + 65_000)).toBe(false);
+    expect(reads).toBe(2);
+    expect(await check(t0 + 66_500)).toBe(false);      // tries again, fails: now 10 s
+    expect(await check(t0 + 70_000)).toBe(false);
+    expect(reads).toBe(3);
+    // Fifteen minutes without a list read: refused. A deployment may set its own limit.
+    expect(await check(t0 + 901_000)).toBe(true);
+    expect(await check(t0 + 200_000, 100_000)).toBe(true);
+  });
+
   test("paths cannot climb out of the provider's base", () => {
     const q = new URLSearchParams();
-    expect(upstreamUrl(PROVIDERS.openrouter, "/v1/../../x", q)).toBeNull();
-    expect(upstreamUrl(PROVIDERS.openrouter, "/v1/%2e%2e/x", q)).toBeNull();
-    expect(upstreamUrl(PROVIDERS.openrouter, "/v1/a%2fb", q)).toBeNull();
-    expect(upstreamUrl(PROVIDERS.openrouter, "/v1/chat/completions", q)?.toString()).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(upstreamUrl(PRESETS.openrouter, "/v1/../../x", q)).toBeNull();
+    expect(upstreamUrl(PRESETS.openrouter, "/v1/%2e%2e/x", q)).toBeNull();
+    expect(upstreamUrl(PRESETS.openrouter, "/v1/a%2fb", q)).toBeNull();
+    expect(upstreamUrl(PRESETS.openrouter, "/v1/chat/completions", q)?.toString()).toBe("https://openrouter.ai/api/v1/chat/completions");
   });
 
   test("a provider whose key is not set answers 503", async () => {
@@ -169,9 +271,15 @@ describe("gateway", () => {
     expect(res.status).toBe(503);
   });
 
-  test("healthz lists providers and needs no token", async () => {
+  test("healthz needs no token and says nothing about the deployment's providers", async () => {
     const res = await call("/healthz");
     expect(res.status).toBe(200);
-    expect((await res.json()).providers).toContain("openai");
+    expect(await res.json()).toEqual({ ok: true, service: "shipkey-gateway" });
+  });
+
+  test("the provider's cookies are not passed back", async () => {
+    const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } });
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("x-shipkey-grant")).toBe("cg-test0000000001");
   });
 });

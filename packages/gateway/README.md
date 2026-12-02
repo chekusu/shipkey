@@ -7,12 +7,14 @@ agents, …) call model and media APIs **without the API keys ever entering the 
 agent ──(grant token as its "API key")──▶ gateway.example.com/<provider>/… ──(real key)──▶ provider
 ```
 
+This is a component you deploy yourself, in your own Cloudflare account, with your own issuer and your own provider
+keys. The shipkey project runs no gateway for others and hands out no tokens.
+
 - The Worker runs at the Cloudflare location nearest the agent, so the extra hop costs milliseconds, not the
   ~200–350 ms of a round trip to a central server across an ocean.
-- The real keys are Worker secrets, named as in `src/providers.ts` (`OPENAI_API_KEY`, …). Only test keys belong
-  here; production keys stay on the issuer.
-- An agent only ever holds a **grant token**: short-lived, signed by the issuer after the owner approved the
-  request with a passkey, and limited to a list of providers. Revoking a grant stops it everywhere within a minute.
+- The real keys are Worker secrets, named as in `src/providers.ts` (`OPENAI_API_KEY`, …).
+- An agent only ever holds a **grant token**: short-lived, signed by your issuer however it approves requests, and
+  limited to a list of providers. Revoking a grant stops it everywhere within about two minutes.
 
 ## Using it from an agent
 
@@ -28,29 +30,72 @@ Point the SDK's base URL at the gateway and use the grant token as the API key. 
 | ElevenLabs | `https://gateway.example.com/elevenlabs` | `ELEVENLABS_API_KEY` (`xi-api-key`) |
 | fal | `https://gateway.example.com/fal`, `/fal-queue`, `/fal-rest` | `FAL_KEY` (`Authorization: Key …`) |
 
-The full list is `GET /healthz`.
+`src/providers.ts` has the presets. `GET /healthz` only says the gateway is up; it does not list what a deployment
+serves. The token goes where the SDK puts its key (a header); in the query string it is read only for providers
+whose SDKs send it there (`queryToken`: Gemini's `?key=`, RunPod GraphQL's `?api_key=`).
+
+## Configuration
+
+All of it is the deployment's own (`wrangler.jsonc` vars and Worker secrets); none of it belongs in this repository.
+
+| Variable | |
+|---|---|
+| `GRANT_PUBLIC_KEYS` | The issuer's Ed25519 public keys: JSON list (or comma separated) of raw 32-byte keys, base64url. |
+| `REVOCATION_URL` | Where the issuer publishes revoked grant ids. |
+| `PROVIDERS` | Which routes this deployment serves. Unset: every preset. |
+| `GRANT_AUDIENCE` | When set, a token must carry this value in `aud`. |
+| `REVOCATION_MAX_STALE_SECONDS` | How long the last revocation list is trusted while the issuer is unreachable (default 900). |
+| `RENEW_HINT` | A short text added to the "token invalid" answer, e.g. the command your agents renew with. |
+| `RATE_LIMITER` | Optional [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/); counted per grant and provider. |
+
+`PROVIDERS` is a JSON object (a JSON var in `wrangler.jsonc`, or the same as text), provider name → `true` (the preset), `false` (off) or an object: a preset with
+changes, or a provider of your own.
+
+```jsonc
+{
+  "openai": true,
+  // a preset on another host, limited to some requests
+  "ark": { "base": "https://ark.example-region.com" },
+  "elevenlabs": { "deny": [{ "path": "/v1/workspace" }], "allow": [{ "path": "/v1/" }] },
+  // your own
+  "internal": { "base": "https://api.internal.example.com", "key": "INTERNAL_API_KEY", "inject": [{ "type": "bearer" }] }
+}
+```
+
+- `base`: an `https` URL; requests go to `<base>/<the path after /<provider>>` and cannot leave it.
+- `key`: the name of the Worker secret that holds the real key.
+- `inject`: how the provider takes the key: `{"type":"bearer"}`, `{"type":"prefix","prefix":"Key"}`,
+  `{"type":"header","name":"x-api-key"}`, `{"type":"query","name":"api_key"}`.
+- `allow` / `deny`: lists of `{ "methods"?: ["GET", …], "path": "/prefix" }`. `deny` wins and ignores case; with
+  `allow`, anything it does not list is refused. Use them to keep grant tokens away from key management, billing
+  and deletion endpoints.
+
+A configuration the gateway cannot read answers `503 gateway_misconfigured` on every route rather than guess.
 
 ## Contract with the issuer
 
 The gateway trusts one thing: the issuer's Ed25519 public keys in `GRANT_PUBLIC_KEYS`. The issuer must:
 
 1. **Sign grant tokens** as `sk1.<payload>.<signature>` (base64url, no padding). `payload` is the JSON
-   `{"v":1,"gid":"cg-…","env":"my-agent","exp":<unix seconds>,"p":["openai","gemini",…]}`; `signature` is
-   Ed25519 over the ASCII bytes `sk1.<payload>`. `p` lists the provider names from `src/providers.ts` that the
-   grant's manifest allows. `exp` is the grant's expiry.
+   `{"v":1,"gid":"cg-…","env":"my-agent","exp":<unix seconds>,"p":["openai","gemini",…],"aud":"gateway.example.com"}`;
+   `signature` is Ed25519 over the ASCII bytes `sk1.<payload>`. `p` lists the provider names the grant may call.
+   `exp` is the grant's expiry. `aud` is optional (a string or a list); set `GRANT_AUDIENCE` once your issuer
+   sends it, so a token is only good at the gateway it was issued for.
 2. **Publish revocations** at `REVOCATION_URL` as `{"revoked": ["cg-…", …]}`: every revoked grant that has not
-   expired yet. Each Worker isolate reads it at most once a minute; if it cannot for an hour, it refuses every
-   request until it can.
-3. **Sync the provider keys** into the Worker's secrets (`PUT /accounts/{id}/workers/scripts/shipkey-gateway/secrets`)
-   from the vault, and again after each rotation.
+   expired yet. Each Worker isolate reads it at most once a minute; if it cannot for 15 minutes
+   (`REVOCATION_MAX_STALE_SECONDS`), it refuses every request until it can.
+3. **Put the provider keys** into the Worker's secrets (`wrangler secret put`, or the Workers API), and again after
+   each rotation. Give the gateway keys with the least permissions your agents need.
 4. Publish its public key in the deployment's `GRANT_PUBLIC_KEYS` before it signs with it.
 
 The private signing key stays with the issuer.
 
 ## Deploy
 
-Copy `wrangler.jsonc` into your own (private) deployment, set the route, `GRANT_PUBLIC_KEYS` and `REVOCATION_URL`,
-then `npx wrangler@4 deploy`. This repository holds no deployment of its own.
+Copy `wrangler.jsonc` into your own (private) deployment, set the route, `GRANT_PUBLIC_KEYS`, `REVOCATION_URL` and
+`PROVIDERS`, then `npx wrangler@4 deploy`. This repository holds no deployment of its own.
+
+Known limit: a WebSocket, once open, is not checked again; it outlives the token's expiry and a revocation.
 
 ## Develop
 

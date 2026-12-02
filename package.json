@@ -10,6 +10,7 @@
   "bin": {
     "shipkey": "./dist/index.js"
   },
+  "files": ["dist"],
   "scripts": {
     "dev": "bun run src/index.ts",
     "build": "bun build src/index.ts --outdir dist --target node",
