@@ -229,7 +229,6 @@ shipkey sync cloudflare        # Cloudflare Workers only
 Supported targets:
 - **GitHub Actions** — sets repository secrets via `gh secret set`
 - **Cloudflare Workers** — sets secrets via `wrangler secret put`
-- **vas** — writes into a local workspace key store (`PUT /api/services/<service>/keys/<KEY>`). Only a loopback URL is accepted (default `http://127.0.0.1:18111`, override with `SHIPKEY_VAS_URL`); the admin token comes from `SHIPKEY_VAS_ADMIN_TOKEN` or `WORKSPACE_KEY_STORE_ADMIN_TOKEN`. In `shipkey.json`: `"targets": { "vas": { "workspace": ["OPENAI_API_KEY"] } }`.
 
 ### Running unattended (servers)
 

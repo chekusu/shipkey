@@ -8,7 +8,7 @@ const config: ShipkeyConfig = {
   vault: "example-vault",
   providers: { Cloudflare: { fields: ["CLOUDFLARE_API_TOKEN", "CF_ADMIN"] }, OpenAI: { fields: ["OPENAI_API_KEY"] } },
   targets: {
-    vas: { workspace: ["CLOUDFLARE_API_TOKEN", "OPENAI_API_KEY"] },
+    github: { "acme/app": ["CLOUDFLARE_API_TOKEN", "OPENAI_API_KEY"] },
     cloudflare: {
       "my-worker": ["OPENAI_API_KEY"],
       "alias-worker": { CF_TOKEN: "op://example-vault/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN", OTHER: "op://x/y/z/OPENAI_API_KEY" },
@@ -28,7 +28,7 @@ async function seeded() {
 describe("rotate", () => {
   test("only syncs destinations that carry the field", () => {
     expect(targetsForField(config, "CLOUDFLARE_API_TOKEN")).toEqual({
-      vas: { workspace: ["CLOUDFLARE_API_TOKEN"] },
+      github: { "acme/app": ["CLOUDFLARE_API_TOKEN"] },
       cloudflare: { "alias-worker": { CF_TOKEN: "op://example-vault/Cloudflare/workspace-prod/CLOUDFLARE_API_TOKEN" } },
     });
   });
@@ -53,7 +53,7 @@ describe("rotate", () => {
     expect(code).toBe(0);
     expect(seen).toEqual({ current: "old", admin_token: "admin" });
     expect(await b.read(ref("CLOUDFLARE_API_TOKEN"))).toBe("brand-new");
-    expect(order).toEqual(["sync:vas,cloudflare", "revoke"]);
+    expect(order).toEqual(["sync:github,cloudflare", "revoke"]);
     expect(lines.join("\n")).not.toContain("brand-new");
   });
 
