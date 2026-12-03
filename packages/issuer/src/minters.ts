@@ -23,9 +23,11 @@ async function cloudflareCall(f: Fetch, cf: CloudflareIssuer, method: string, pa
     method,
     headers: { authorization: `Bearer ${cf.token}`, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
+  // Redirects are never followed (requests carry credentials). Workers have no "error" redirect mode without a flag.
+  if (res.status >= 300 && res.status < 400) throw new Error(`Cloudflare ${method} answered a redirect (HTTP ${res.status})`);
   let data: any = null;
   try { data = await res.json(); } catch { /* not JSON */ }
   if (!res.ok || data?.success === false) {
@@ -89,29 +91,48 @@ export async function r2Credentials(accountId: string, token: { id: string; valu
 
 // A Tailscale auth key: reusable within the grant (a container may start several nodes), ephemeral (nodes go away
 // with the container), pre-approved and tagged, so the tailnet policy for those tags decides what they reach.
+async function tailscaleAccess(f: Fetch, ts: TailscaleIssuer): Promise<string> {
+  const tokenRes = await f(`${ts.api}/api/v2/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: ts.clientId, client_secret: ts.clientSecret, grant_type: "client_credentials" }).toString(),
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000)
+  });
+  const tokenData: any = await tokenRes.json().catch(() => null);
+  if (!tokenRes.ok || !tokenData?.access_token) throw new Error(`Tailscale OAuth failed: HTTP ${tokenRes.status}`);
+  return tokenData.access_token;
+}
+
+// Note: deleting an auth key stops new enrolments only. Nodes already enrolled with it stay until they go offline
+// (they are ephemeral) or are removed in Tailscale; see the README, "Tailscale".
+export async function deleteTailscaleKey(args: { ts: TailscaleIssuer; keyId: string; fetchImpl?: Fetch }): Promise<void> {
+  const f = args.fetchImpl ?? fetch;
+  const access = await tailscaleAccess(f, args.ts);
+  const res = await f(`${args.ts.api}/api/v2/tailnet/-/keys/${encodeURIComponent(args.keyId)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${access}` },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000)
+  });
+  if (!res.ok && res.status !== 404) throw new Error(`Tailscale key delete failed: HTTP ${res.status}`);
+}
+
 export async function mintTailscaleKey(args: {
   ts: TailscaleIssuer; tags: string[]; expiresAt: number; description: string; now: number; fetchImpl?: Fetch;
 }): Promise<{ id: string; value: string }> {
   const { ts, tags, expiresAt, description, now } = args;
   const f = args.fetchImpl ?? fetch;
-  const tokenRes = await f(`${ts.api}/api/v2/oauth/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ client_id: ts.clientId, client_secret: ts.clientSecret, grant_type: "client_credentials" }).toString(),
-    redirect: "error",
-    signal: AbortSignal.timeout(20_000)
-  });
-  const tokenData: any = await tokenRes.json().catch(() => null);
-  if (!tokenRes.ok || !tokenData?.access_token) throw new Error(`Tailscale OAuth failed: HTTP ${tokenRes.status}`);
+  const access = await tailscaleAccess(f, ts);
   const keyRes = await f(`${ts.api}/api/v2/tailnet/-/keys`, {
     method: "POST",
-    headers: { authorization: `Bearer ${tokenData.access_token}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${access}`, "content-type": "application/json" },
     body: JSON.stringify({
       capabilities: { devices: { create: { reusable: true, ephemeral: true, preauthorized: true, tags } } },
       expirySeconds: Math.max(300, Math.floor((expiresAt - now) / 1000)),
       description: description.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 50)
     }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
   const key: any = await keyRes.json().catch(() => null);

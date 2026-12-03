@@ -238,7 +238,7 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
-    const { cloudflarePending } = await (await issuerFor(env)).sweep();
-    if (cloudflarePending.length) console.error(`issuer: Cloudflare tokens still to delete: ${cloudflarePending.join(", ")}`);
+    const pending = await (await issuerFor(env)).sweep();
+    for (const [what, ids] of Object.entries(pending)) if (ids.length) console.error(`issuer: ${what}: ${ids.join(", ")}`);
   }
 };

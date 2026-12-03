@@ -26,6 +26,8 @@ let calls: { method: string; url: string; body: any }[];
 let cloudflareDown: boolean;
 let tailscaleDown: boolean;
 let minted: number;
+let onMint: (() => void) | null;
+let deleteDown: boolean;
 const realNow = Date.now;
 const realFetch = globalThis.fetch;
 
@@ -44,6 +46,8 @@ beforeEach(() => {
   cloudflareDown = false;
   tailscaleDown = false;
   minted = 0;
+  onMint = null;
+  deleteDown = false;
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
     const method = init.method ?? "GET";
@@ -58,15 +62,20 @@ beforeEach(() => {
       }
       if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") {
         minted += 1;
+        onMint?.();
         return ok({ id: `cf-token-${minted}`, value: `cf-value-${minted}` });
       }
-      if (/\/tokens\/cf-token-\d+$/.test(url) && method === "DELETE") return ok({ id: url.split("/").pop() });
+      if (/\/tokens\/[a-z0-9-]+$/.test(url) && method === "DELETE") {
+        if (deleteDown) return new Response(JSON.stringify({ success: false, errors: [{ message: "down" }] }), { status: 503 });
+        return ok({ id: url.split("/").pop() });
+      }
       if (url.endsWith("/email/sending/send")) return ok({});
     }
     if (url.startsWith("https://ts.test/")) {
       if (tailscaleDown) return new Response("{}", { status: 500 });
       if (url.endsWith("/oauth/token")) return new Response(JSON.stringify({ access_token: "ts-access" }));
       if (url.endsWith("/tailnet/-/keys")) return new Response(JSON.stringify({ id: "ts-key-1", key: "tskey-auth-test" }));
+      if (url.includes("/tailnet/-/keys/") && method === "DELETE") return new Response(null, { status: deleteDown ? 503 : 200 });
     }
     return new Response("unexpected", { status: 599 });
   }) as typeof fetch;
@@ -201,6 +210,94 @@ describe("minted credentials", () => {
     await worker.scheduled({}, env());
     await worker.scheduled({}, env());
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("review fixes", () => {
+  test("revoking deletes the environment's Tailscale auth key too", async () => {
+    const { asked } = await approved();
+    await collect(asked);
+    const res = await revoke(asked.data.id);
+    expect(res.data).toMatchObject({ cloudflarePending: [], tailscalePending: [] });
+    expect(calls.some((c) => c.method === "DELETE" && c.url === "https://ts.test/api/v2/tailnet/-/keys/ts-key-1")).toBe(true);
+  });
+
+  test("revoking drains every Cloudflare token of the environment, not just the first batch", async () => {
+    const { asked } = await approved("bulk-env");
+    await collect(asked);
+    const now0 = now;
+    for (let i = 0; i < 120; i++) {
+      db.sqlite.query(
+        `INSERT INTO grants (id, env, status, manifest_hash, claim_hash, code, created_at, issued_at, expires_at, renew_until, cf_token_id, cf_account_id)
+         VALUES (?, 'bulk-env', 'issued', 'h', 'c', 'AAAA-AAAA', ?, ?, ?, ?, ?, ?)`
+      ).run(`cg-bulk${String(i).padStart(8, "0")}`, now0, now0, now0 + 3600_000, now0 + 86400_000, `bulk-${i}`, ACCOUNT);
+    }
+    const res = await revoke(asked.data.id);
+    expect(res.data.revoked).toHaveLength(121);
+    expect(res.data.cloudflarePending).toEqual([]);
+    expect(calls.filter((c) => c.method === "DELETE" && c.url.includes("/tokens/")).length).toBe(121);
+  });
+
+  test("a token minted for a claim that lost a race is recorded and deleted, retried by the sweep if needed", async () => {
+    const { asked } = await approved("race-env");
+    // The environment is revoked while its token is being minted; Cloudflare refuses the first delete.
+    onMint = () => {
+      db.sqlite.query("UPDATE grants SET status = 'revoked' WHERE id = ?").run(asked.data.id);
+      deleteDown = true;
+    };
+    const got = await collect(asked);
+    expect(got.data.status).toBe("revoked");
+    expect(got.data.cloudflareToken).toBeUndefined();
+    expect(db.sqlite.query("SELECT kind, id FROM orphans ORDER BY kind").all()).toEqual([
+      { kind: "cloudflare", id: "cf-token-1" }, { kind: "tailscale", id: "ts-key-1" }
+    ]);
+    deleteDown = false;
+    await worker.scheduled({}, env());
+    expect(db.sqlite.query("SELECT * FROM orphans").all()).toEqual([]);
+    expect(calls.filter((c) => c.method === "DELETE" && c.url.endsWith("/tokens/cf-token-1")).length).toBe(2);
+  });
+});
+
+describe("second review", () => {
+  test("revoking drains every Tailscale key of the environment", async () => {
+    const { asked } = await approved("ts-bulk");
+    await collect(asked);
+    for (let i = 0; i < 120; i++) {
+      db.sqlite.query(
+        `INSERT INTO grants (id, env, status, manifest_hash, claim_hash, code, created_at, issued_at, expires_at, renew_until, ts_key_id)
+         VALUES (?, 'ts-bulk', 'issued', 'h', 'c', 'AAAA-AAAA', ?, ?, ?, ?, ?)`
+      ).run(`cg-tsbulk${String(i).padStart(8, "0")}`, now, now, now + 3600_000, now + 86400_000, `tskey-${i}`);
+    }
+    const res = await revoke(asked.data.id);
+    expect(res.data.tailscalePending).toEqual([]);
+    expect(calls.filter((c) => c.method === "DELETE" && c.url.includes("/tailnet/-/keys/")).length).toBe(121);
+  });
+
+  test("orphans that keep failing do not hold up the others", async () => {
+    // 150 old Cloudflare orphans that cannot be deleted (no Cloudflare issuer), then one Tailscale orphan.
+    for (let i = 0; i < 150; i++) db.sqlite.query("INSERT INTO orphans (kind, id, account_id, created_at) VALUES ('cloudflare', ?, ?, ?)").run(`old-${i}`, ACCOUNT, now - 1000 + i);
+    db.sqlite.query("INSERT INTO orphans (kind, id, account_id, created_at) VALUES ('tailscale', 'ts-late', NULL, ?)").run(now);
+    await worker.scheduled({}, env({ CLOUDFLARE_ISSUER_TOKEN: "" }));
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM orphans WHERE kind = 'cloudflare'").get()).toEqual({ n: 150 });
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM orphans WHERE kind = 'tailscale'").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("runs on Workers", () => {
+  test("no fetch uses redirect: \"error\" (Workers reject it without a compatibility flag)", async () => {
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const dir = new URL("../src/", import.meta.url);
+    for (const name of readdirSync(dir)) expect(readFileSync(new URL(name, dir), "utf8")).not.toContain('redirect: "error"');
+  });
+
+  test("a redirect from Cloudflare is not followed and fails the claim", async () => {
+    const { asked } = await approved("redirect-env");
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).startsWith("https://cf.test/") ? new Response(null, { status: 302, headers: { location: "https://evil.test/" } }) : real(input, init)) as typeof fetch;
+    const got = await collect(asked);
+    expect(got.status).toBe(502);
+    expect(calls.some((c) => c.url.startsWith("https://evil.test"))).toBe(false);
   });
 });
 
