@@ -60,7 +60,7 @@ export function rawToDer(raw: Uint8Array): Uint8Array {
 export interface Passkey {
   id: string;
   publicKey: string;
-  sign(challenge: string, opts?: { rpId?: string; origin?: string; flags?: number; type?: string }): Promise<any>;
+  sign(challenge: string, opts?: { rpId?: string; origin?: string; flags?: number; type?: string; crossOrigin?: boolean }): Promise<any>;
 }
 
 // A passkey as a browser would use it: navigator.credentials.get() for `challenge`, JSON-encoded for the server.
@@ -73,7 +73,7 @@ export async function passkey(kind: "ES256" | "Ed25519", rpId: string, origin: s
     id,
     publicKey,
     async sign(challenge, opts = {}) {
-      const clientDataJSON = utf8(JSON.stringify({ type: opts.type ?? "webauthn.get", challenge, origin: opts.origin ?? origin, crossOrigin: false }));
+      const clientDataJSON = utf8(JSON.stringify({ type: opts.type ?? "webauthn.get", challenge, origin: opts.origin ?? origin, crossOrigin: opts.crossOrigin ?? false }));
       const authenticatorData = concat(await sha256(opts.rpId ?? rpId), new Uint8Array([opts.flags ?? 0x05, 0, 0, 0, 1]));
       const signed = concat(authenticatorData, await sha256(clientDataJSON));
       let signature = new Uint8Array(await crypto.subtle.sign(kind === "ES256" ? { name: "ECDSA", hash: "SHA-256" } : { name: "Ed25519" }, pair.privateKey, signed));

@@ -18,8 +18,9 @@ environment                         issuer                                owner 
   POST /grants (x-cloud-grant-token)▶ renewed without the owner for renewDays (7 days)
 ```
 
-- **Check code.** The requester prints an 8-character code; it is on no page and in no email, so approving means
-  typing the code your own session shows. Five wrong codes close the request.
+- **Check code.** The requester prints an 8-character code (and a link that carries it); the approval page never lists
+  it, so approving means opening the code your own session shows. Five wrong codes close the request. Only a request
+  that proves its environment (environment key, grant token) gets it mailed.
 - **Passkey.** The challenge an approver signs is a hash of the action, the grant, its environment, the manifest's
   hash and a one-time nonce, so a signature cannot approve another request or another manifest, and is good once.
 - **Renewal.** Inside the approved window and while the manifest is unchanged, a request carrying the current grant's
@@ -27,9 +28,11 @@ environment                         issuer                                owner 
   environment) is approved at once. Anything else waits for the owner again.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
   queue (per client IP and per hour) and lapses after 30 minutes.
-- **Revocation.** Revoking ends every live grant of the environment and drops its environment key. Grant tokens stop
-  at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses their gateway tokens
-  within about two minutes.
+- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key.
+  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses
+  their gateway tokens within about two minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
+  already handed out cannot be recalled: services that accept it check only the signature and `exp`, so it lives
+  until the grant's expiry. Keep `tokenHours` short when the manifest has `jwt`.
 
 ## API
 
@@ -44,7 +47,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
 | `GET /jwks.json` | The issuer's public keys (EdDSA). |
 | `POST /approvals/find` | `{"code"}` → the waiting request with that check code. |
-| `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). |
+| `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). Only the approve options, which need the check code, describe the request. |
 | `POST /grants/<id>/<approve\|reject\|revoke>` | `{"code", "credential"}`: the assertion. Approving returns `envKeyValue` once. |
 | `GET /` | The approval page: type a check code, approve or reject with a passkey; list grants and revoke. |
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
@@ -111,8 +114,10 @@ an ACL that reaches only what a grant may reach anyway.
 ### Notices
 
 When an environment that was approved before has to be approved again (its window is over, or the manifest changed),
-the owner gets an email naming it, with a link to the approval page. It never carries the check code. A stranger's
-request mails nobody: anyone can ask, and the session that asked shows its owner the code.
+the owner gets an email with a link straight to the request (`<APPROVE_URL>#<check code>`): the page opens it, and
+approving is one passkey touch. Such a request proves which environment asks (its environment key or grant token). A
+stranger's request mails nobody: anyone can ask under any name, so only the asking session shows its code, as a link
+to the same page.
 
 ### Values
 

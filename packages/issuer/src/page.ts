@@ -180,8 +180,13 @@ const show = (tab) => {
 };
 $("tab-approve").onclick = () => show("approve");
 $("tab-list").onclick = () => show("list");
+// A link with the check code (the session prints one; a notice for a known environment mails one) opens the request.
 const fromHash = decodeURIComponent(location.hash.slice(1));
-if (/^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$/.test(fromHash)) $("code").value = fromHash;
+if (/^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$/.test(fromHash)) {
+  $("code").value = fromHash;
+  history.replaceState(null, "", location.pathname);
+  $("find").requestSubmit();
+}
 </script>
 </body>
 </html>

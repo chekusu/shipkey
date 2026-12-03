@@ -328,7 +328,7 @@ describe("revocation upstreams", () => {
 });
 
 describe("notices", () => {
-  test("an environment approved before mails the owner, without the check code; a stranger does not", async () => {
+  test("an environment approved before mails the owner a link to its request; a stranger does not", async () => {
     const { envKey } = await approved("known-env");
     expect(calls.filter((c) => c.url.endsWith("/email/sending/send"))).toHaveLength(0);
     manifest = { ...MANIFEST, tokenHours: 6 };
@@ -337,15 +337,24 @@ describe("notices", () => {
     const mail = calls.find((c) => c.url.endsWith("/email/sending/send"))!;
     expect(mail.url).toBe(`https://cf.test/client/v4/accounts/${ACCOUNT}/email/sending/send`);
     expect(mail.body).toMatchObject({ from: { address: "keys@example.com" }, to: ["owner@example.com"], subject: "Grant request from known-env" });
-    expect(mail.body.text).toContain("https://keys.test/");
     expect(mail.body.text).toContain("session 1234");
+    // A known environment's notice links straight to its request: one passkey touch.
     const code = again.data.code as string;
-    expect(mail.body.text).not.toContain(code);
-    expect(mail.body.html).not.toContain(code);
+    expect(mail.body.text).toContain(`https://keys.test/#${code}`);
+    expect(mail.body.html).toContain(`href="https://keys.test/#${code}"`);
 
     const stranger = await call("POST", "/grants", { body: { env: "new-env" } });
     expect(stranger.data.notified).toBe("not_sent_anonymous");
     expect(calls.filter((c) => c.url.endsWith("/email/sending/send"))).toHaveLength(1);
+  });
+});
+
+describe("approval links", () => {
+  test("the code replaces any fragment of the configured page", async () => {
+    const { approvalLink } = await import("../src/notify");
+    expect(approvalLink("https://keys.test/#approve", "ABCD-EFGH")).toBe("https://keys.test/#ABCD-EFGH");
+    expect(approvalLink("https://keys.test/", "ABCD-EFGH")).toBe("https://keys.test/#ABCD-EFGH");
+    expect(approvalLink("https://keys.test/base", "ABCD-EFGH")).toBe("https://keys.test/base#ABCD-EFGH");
   });
 });
 
@@ -388,6 +397,7 @@ describe("pages", () => {
     expect(csp).toContain("connect-src 'self'");
     expect(csp).toContain("frame-ancestors 'none'");
     expect(res.data).toContain("navigator.credentials.get");
+    expect(res.data).toContain('$("find").requestSubmit()');
     expect((await call("GET", "/healthz")).data).toEqual({ ok: true, service: "shipkey-issuer" });
   });
 });

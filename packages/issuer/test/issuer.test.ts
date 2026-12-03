@@ -130,6 +130,7 @@ describe("passkey assertions", () => {
       await bad(await key.sign("abc", { rpId: "evil.test" }));
       await bad(await key.sign("abc", { flags: 0x01 }));         // no user verification
       await bad(await key.sign("abc", { type: "webauthn.create" }));
+      await bad(await key.sign("abc", { crossOrigin: true }));   // made inside another site's frame
       const forged = await key.sign("abc");
       forged.response.clientDataJSON = (await key.sign("abd")).response.clientDataJSON;
       await bad(forged, "abd");
@@ -233,6 +234,15 @@ describe("grants", () => {
     expect((await call("GET", "/services/workspace/env", { headers: auth })).status).toBe(401);
   });
 
+  test("a service name that is a property of every object reads nothing", async () => {
+    const { grant } = await issued();
+    for (const service of ["__proto__", "constructor", "toString"]) {
+      const res = await call("GET", `/services/${service}/env`, { headers: { "x-cloud-grant-token": grant.token } });
+      expect(res.status).toBe(403);
+      expect(res.data.error).toBe("service_not_allowed");
+    }
+  });
+
   test("renews with the grant token, inside the window, without an approval", async () => {
     const { grant } = await issued();
     now += 11 * 3600_000;
@@ -301,6 +311,26 @@ describe("grants", () => {
     expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("rejected");
   });
 
+  test("wrong codes sent at the same moment each count", async () => {
+    const asked = await request();
+    const wrong = await Promise.all(Array.from({ length: 5 }, () => call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: "AAAA-AAAA" } })));
+    expect(wrong.map((res) => res.status)).toEqual([403, 403, 403, 403, 403]);
+    expect((db.sqlite.query("SELECT code_failures, status FROM grants WHERE id = ?").get(asked.data.id) as any)).toEqual({ code_failures: 5, status: "rejected" });
+    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } })).status).toBe(409);
+  });
+
+  test("only the check code shows a request's details: reject and revoke options name nothing", async () => {
+    const asked = await request();
+    const approveOptions = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
+    expect(approveOptions.data.grant).toMatchObject({ id: asked.data.id, env: "claude-dev" });
+    for (const action of ["reject", "revoke"]) {
+      const options = await call("POST", `/grants/${asked.data.id}/${action}/options`, { body: {} });
+      expect(options.status).toBe(200);
+      expect(Object.keys(options.data)).toEqual(["publicKey"]);
+      expect(JSON.stringify(options.data)).not.toContain("claude-dev");
+    }
+  });
+
   test("a challenge is good once, for its own action and grant, and only from an approver", async () => {
     const a = await request("env-a");
     const b = await request("env-b");
@@ -350,6 +380,19 @@ describe("grants", () => {
 
     now += 12 * 3600_000 + 1;
     expect((await call("GET", "/revoked")).data.revoked).toEqual([]);
+  });
+
+  test("revoking also ends the environment's waiting requests", async () => {
+    const { grant, envKey } = await issued();
+    now += 8 * 86_400_000;
+    // Past the window, whoever holds the environment key asks as a known environment.
+    const waiting = await request("claude-dev", { "x-cloud-env-key": envKey });
+    expect(waiting.data).toMatchObject({ status: "pending", anonymous: false, env: "claude-dev" });
+    const elsewhere = await request("other-env");
+    expect((await revoke(grant.id)).status).toBe(200);
+    expect((await call("GET", `/grants/${waiting.data.id}`, { headers: { "x-grant-claim": waiting.data.claim } })).data).toMatchObject({ status: "rejected", endedBy: "passkey:owner" });
+    expect((await call("POST", `/grants/${waiting.data.id}/approve/options`, { body: { code: waiting.data.code } })).status).toBe(409);
+    expect((await call("GET", `/grants/${elsewhere.data.id}`, { headers: { "x-grant-claim": elsewhere.data.claim } })).data.status).toBe("pending");
   });
 
   test("an anonymous request takes a free name, waits silently and lapses", async () => {

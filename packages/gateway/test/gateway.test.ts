@@ -292,4 +292,53 @@ describe("gateway", () => {
     expect(res.headers.get("set-cookie")).toBeNull();
     expect(res.headers.get("x-shipkey-grant")).toBe("cg-test0000000001");
   });
+
+  test("a provider answer that echoes the real key in a header does not hand it to the agent", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "https://issuer.test/revoked") return new Response(JSON.stringify({ revoked: [] }));
+      // A redirect that repeats the request's URL, key and all (trailing slash, another host, ...).
+      return new Response(null, { status: 307, headers: { location: `${url.replace("/graphql", "/graphql/")}`, link: `<https://x.test/?k=${encodeURIComponent("real/run pod")}>; rel=next`, "x-request-id": "r1" } });
+    }) as typeof fetch;
+    const res = await call("/runpod-graphql/graphql", { method: "POST", headers: { authorization: `Bearer ${await token({ p: ["runpod-graphql"] })}` }, body: "{}" }, { RUNPOD_KEY: "real/run pod" });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("link")).toBeNull();
+    expect(res.headers.get("x-request-id")).toBe("r1");
+  });
+
+  test("headers that would change the method at the provider are not passed on", async () => {
+    const providers = JSON.stringify({ gemini: { deny: [{ methods: ["DELETE"], path: "/v1beta/files" }] } });
+    const res = await call("/gemini/v1beta/files/abc", {
+      method: "POST",
+      headers: { "x-goog-api-key": await token(), "x-http-method-override": "DELETE", "x-http-method": "DELETE", "x-method-override": "DELETE", "x-keep": "1" }
+    }, { PROVIDERS: providers });
+    expect(res.status).toBe(200);
+    const sent = new Headers(calls[0].init.headers);
+    expect(sent.get("x-http-method-override")).toBeNull();
+    expect(sent.get("x-http-method")).toBeNull();
+    expect(sent.get("x-method-override")).toBeNull();
+    expect(sent.get("x-keep")).toBe("1");
+  });
+
+  test("a provider that cannot be reached answers 502, and the log line never quotes the error", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "https://issuer.test/revoked") return new Response(JSON.stringify({ revoked: [] }));
+      throw new TypeError(`fetch failed: ${url}`);
+    }) as typeof fetch;
+    const lines: string[] = [];
+    const realLog = console.log;
+    console.log = (line: string) => { lines.push(String(line)); };
+    try {
+      const res = await call("/runpod-graphql/graphql", { method: "POST", headers: { authorization: `Bearer ${await token({ p: ["runpod-graphql"] })}` }, body: "{}" });
+      expect(res.status).toBe(502);
+      expect((await res.json() as any).error).toBe("provider_unreachable");
+    } finally {
+      console.log = realLog;
+    }
+    expect(lines.length).toBe(1);
+    expect(lines[0]).not.toContain("real-runpod");
+    expect(JSON.parse(lines[0]).error).toBe("TypeError");
+  });
 });

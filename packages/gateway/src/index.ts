@@ -31,8 +31,21 @@ export function routesOf(env: Env): Routes {
 // Request headers never passed on: hop-by-hop, Cloudflare's own, and anything that says who or where the agent is.
 const DROP_HEADERS = new Set([
   "host", "connection", "keep-alive", "proxy-authorization", "proxy-authenticate", "te", "trailer",
-  "transfer-encoding", "cookie", "forwarded", "x-real-ip", "true-client-ip"
+  "transfer-encoding", "cookie", "forwarded", "x-real-ip", "true-client-ip",
+  // Some APIs let these replace the request's method: a POST that a rule allows would run as a DELETE that it denies.
+  "x-http-method-override", "x-http-method", "x-method-override"
 ]);
+
+// Whether a header value the provider sent carries the real key, as it is or percent-encoded. A provider that takes its
+// key in the query can echo the whole URL back (a redirect's Location, a Link header); that must not reach the agent.
+export function carriesKey(value: string, key: string): boolean {
+  // "+" is a space in a query string, so both readings are tried.
+  for (const text of [value, value.replace(/\+/g, " ")]) {
+    if (text.includes(key)) return true;
+    try { if (decodeURIComponent(text).includes(key)) return true; } catch { /* not percent-encoded */ }
+  }
+  return false;
+}
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -159,20 +172,28 @@ export default {
     const started = Date.now();
     const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
-    const upstream = await fetch(target.toString(), {
-      method: request.method,
-      headers,
-      body: hasBody ? request.body : undefined,
-      redirect: "manual",
-      // Node and Bun need this to stream a request body; Workers ignore it.
-      duplex: "half"
-    } as RequestInit);
+    let upstream: Response;
+    try {
+      upstream = await fetch(target.toString(), {
+        method: request.method,
+        headers,
+        body: hasBody ? request.body : undefined,
+        redirect: "manual",
+        // Node and Bun need this to stream a request body; Workers ignore it.
+        duplex: "half"
+      } as RequestInit);
+    } catch (err) {
+      // Never the error's message: it can quote the URL, and for some providers the URL carries the key.
+      console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: 502, error: (err as Error)?.name || "Error", ms: Date.now() - started }));
+      return json(502, { error: "provider_unreachable", provider: name });
+    }
     // One line per call: who, what, how it went. Never the key or the token.
     console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: upstream.status, ms: Date.now() - started }));
     if ((upstream as Response & { webSocket?: unknown }).webSocket) return upstream;
     const out = new Response(upstream.body, upstream);
     // The provider's cookies are for the gateway's own account session, if anything: never the agent's business.
     out.headers.delete("set-cookie");
+    for (const [header, value] of [...out.headers]) if (carriesKey(value, key)) out.headers.delete(header);
     out.headers.set("x-shipkey-grant", claims.gid);
     out.headers.set("cache-control", "no-store");
     return out;
