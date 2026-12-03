@@ -66,6 +66,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
+| `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 

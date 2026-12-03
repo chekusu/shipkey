@@ -301,6 +301,32 @@ describe("runs on Workers", () => {
   });
 });
 
+describe("revocation upstreams", () => {
+  test("publishes another issuer's revocations with its own; an unreadable one fails the list", async () => {
+    const { asked } = await approved("own-env");
+    await collect(asked);
+    await revoke(asked.data.id);
+    const real = globalThis.fetch;
+    let up = true;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://old.test/revoked") {
+        return up ? new Response(JSON.stringify({ revoked: ["cg-old000000000001"] })) : new Response("down", { status: 502 });
+      }
+      return real(input, init);
+    }) as typeof fetch;
+    const res = await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: '["https://old.test/revoked"]' } });
+    expect(res.data.revoked).toEqual([asked.data.id, "cg-old000000000001"].sort());
+    up = false;
+    const down = await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: "https://old.test/revoked" } });
+    expect(down.status).toBe(503);
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([asked.data.id]);
+    for (const broken of ['["https://old.test/revoked",]', "ftp://old.test/revoked", "not a url", '{"a":1}']) {
+      expect((await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: broken } })).status).toBe(503);
+    }
+    expect((await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: "" } })).status).toBe(200);
+  });
+});
+
 describe("notices", () => {
   test("an environment approved before mails the owner, without the check code; a stranger does not", async () => {
     const { envKey } = await approved("known-env");
