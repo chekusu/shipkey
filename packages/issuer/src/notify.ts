@@ -1,6 +1,7 @@
 // Approval notices by email, through Cloudflare Email Sending. Only requests from environments approved before are
-// mailed (a stranger's request is not: anyone can ask, and the owner would be mailed by anyone). A notice names the
-// environment and links to the approval page; it never carries the check code, so it cannot be used to approve.
+// mailed: they prove which environment asks (its environment key or grant token), so the notice links straight to the
+// request (the approval page with its check code), and approving is one passkey touch. A stranger's request is never
+// mailed: anyone can ask under any name, and only the asking session shows its code.
 
 export interface Mailer {
   api: string;
@@ -13,6 +14,7 @@ export interface Mailer {
 
 export interface Notice {
   id: string;
+  code: string;
   env: string;
   note: string;
   requestedFrom: string;
@@ -23,18 +25,19 @@ const escape = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCode
 
 export function noticeMessage(notice: Notice, approveUrl: string | null) {
   const subject = `Grant request from ${notice.env}`;
+  const link = approveUrl ? `${approveUrl}#${notice.code}` : null;
   const lines = [
     `The environment ${notice.env} asks for a grant again (${notice.reason}).`,
     notice.note ? `Note: ${notice.note}` : "",
     notice.requestedFrom ? `From: ${notice.requestedFrom}` : "",
     "",
-    "To approve, type the check code its session shows on the approval page.",
-    approveUrl ?? "",
+    link ? "Open this link and approve with your passkey:" : `Check code: ${notice.code}`,
+    link ?? "",
     "",
     `Request ${notice.id}`
   ].filter((line, i, all) => line || (i > 0 && all[i - 1]));
   const text = lines.join("\n");
-  const html = `<p>${lines.map((line) => (line === approveUrl && approveUrl ? `<a href="${escape(approveUrl)}">${escape(approveUrl)}</a>` : escape(line))).join("<br>")}</p>`;
+  const html = `<p>${lines.map((line) => (link && line === link ? `<a href="${escape(link)}">${escape(link)}</a>` : escape(line))).join("<br>")}</p>`;
   return { subject, text, html };
 }
 

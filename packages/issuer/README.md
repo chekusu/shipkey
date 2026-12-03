@@ -18,8 +18,9 @@ environment                         issuer                                owner 
   POST /grants (x-cloud-grant-token)▶ renewed without the owner for renewDays (7 days)
 ```
 
-- **Check code.** The requester prints an 8-character code; it is on no page and in no email, so approving means
-  typing the code your own session shows. Five wrong codes close the request.
+- **Check code.** The requester prints an 8-character code (and a link that carries it); the approval page never lists
+  it, so approving means opening the code your own session shows. Five wrong codes close the request. Only a request
+  that proves its environment (environment key, grant token) gets it mailed.
 - **Passkey.** The challenge an approver signs is a hash of the action, the grant, its environment, the manifest's
   hash and a one-time nonce, so a signature cannot approve another request or another manifest, and is good once.
 - **Renewal.** Inside the approved window and while the manifest is unchanged, a request carrying the current grant's
@@ -111,24 +112,10 @@ an ACL that reaches only what a grant may reach anyway.
 ### Notices
 
 When an environment that was approved before has to be approved again (its window is over, or the manifest changed),
-the owner gets an email naming it, with a link to the approval page. It never carries the check code. A stranger's
-request mails nobody: anyone can ask, and the session that asked shows its owner the code.
-
-### Values
-
-The issuer does not talk to a secret manager at request time. Values grants may read are Worker secrets, written by
-your deployment job from wherever you keep them (for example a 1Password service account in CI). A grant reads a
-value only while both the manifest it was issued under and the current manifest list it.
-
-### The signing key
-
-Generate it where it is used and nowhere else, for example
-`openssl genpkey -algorithm ed25519 | npx wrangler secret put GRANT_SIGNING_KEY`. It is never shown and needs no
-backup: losing it only means rotating.
-
-To rotate: add the new public key to the gateway's `GRANT_PUBLIC_KEYS` and deploy it; put the old public key in
-`GRANT_PREVIOUS_PUBLIC_KEYS` and the new private key in `GRANT_SIGNING_KEY`; after `tokenHours`, remove the old key
-from both. The public key of the current one is `x` in `/jwks.json`.
+the owner gets an email with a link straight to the request (`<APPROVE_URL>#<check code>`): the page opens it, and
+approving is one passkey touch. Such a request proves which environment asks (its environment key or grant token). A
+stranger's request mails nobody: anyone can ask under any name, so only the asking session shows its code, as a link
+to the same page.
 
 ## Planned
 
