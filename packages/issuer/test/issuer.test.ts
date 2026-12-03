@@ -1,0 +1,407 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { verifyGrantToken } from "../../gateway/src/token";
+import { b64urlDecode, importSigningKey } from "../src/crypto";
+import { grantCode } from "../src/grants";
+import worker, { type Env, valueBinding } from "../src/index";
+import { manifestHash, normalizeManifest } from "../src/manifest";
+import { derToRaw, verifyAssertion } from "../src/webauthn";
+import { ed25519Pkcs8, type Passkey, passkey, rawToDer, sqliteD1 } from "./helpers";
+
+const RP = "keys.test";
+const ORIGIN = "https://keys.test";
+const MANIFEST = {
+  tokenHours: 12,
+  renewDays: 7,
+  read: { keys: { workspace: ["SHARED_TOKEN", "BASE_URL"] } },
+  gateway: { providers: ["openai", "gemini"] },
+  jwt: { audiences: ["registry.test"] }
+};
+
+let signing: { pem: string; x: string };
+let approver: Passkey;
+let stranger: Passkey;
+let db: ReturnType<typeof sqliteD1>;
+let manifest: unknown;
+let now: number;
+const realNow = Date.now;
+
+beforeAll(async () => {
+  signing = await ed25519Pkcs8();
+  approver = await passkey("ES256", RP, ORIGIN);
+  stranger = await passkey("ES256", RP, ORIGIN);
+});
+
+beforeEach(() => {
+  db = sqliteD1();
+  manifest = MANIFEST;
+  now = realNow();
+  Date.now = () => now;
+});
+
+afterEach(() => {
+  Date.now = realNow;
+});
+
+const env = (over: Partial<Env> = {}): Env => ({
+  DB: db,
+  GRANT_MANIFEST: manifest,
+  APPROVERS: JSON.stringify([{ id: approver.id, name: "owner", publicKey: approver.publicKey }]),
+  RP_ID: RP,
+  ISSUER_URL: "https://keys.test/cloud",
+  BASE_PATH: "/cloud",
+  APPROVE_URL: "https://keys.test/#approve",
+  GATEWAY_AUDIENCE: "gw.test",
+  GRANT_SIGNING_KEY: signing.pem,
+  [valueBinding("workspace", "SHARED_TOKEN")]: "shared-secret-value",
+  [valueBinding("workspace", "BASE_URL")]: "https://api.test/it's",
+  [valueBinding("workspace", "NOT_GRANTED")]: "nope",
+  ...over
+});
+
+async function call(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; env?: Partial<Env> } = {}) {
+  const res = await worker.fetch(new Request(`https://keys.test/cloud${path}`, {
+    method,
+    headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.7", ...(opts.headers ?? {}) },
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
+  }), env(opts.env));
+  const text = await res.text();
+  let data: any = text;
+  try { data = JSON.parse(text); } catch { /* text */ }
+  return { status: res.status, data, headers: res.headers };
+}
+
+async function request(envName = "claude-dev", headers: Record<string, string> = {}) {
+  const res = await call("POST", "/grants", { body: { env: envName, note: "session abc" }, headers });
+  return res;
+}
+
+async function approve(id: string, code: string, key: Passkey = approver) {
+  const options = await call("POST", `/grants/${id}/approve/options`, { body: { code } });
+  expect(options.status).toBe(200);
+  const credential = await key.sign(options.data.publicKey.challenge);
+  return call("POST", `/grants/${id}/approve`, { body: { code, credential } });
+}
+
+async function revoke(id: string) {
+  const options = await call("POST", `/grants/${id}/revoke/options`, { body: {} });
+  expect(options.status).toBe(200);
+  return call("POST", `/grants/${id}/revoke`, { body: { credential: await approver.sign(options.data.publicKey.challenge) } });
+}
+
+async function issued(envName = "claude-dev") {
+  const asked = await request(envName);
+  expect(asked.status).toBe(201);
+  const approved = await approve(asked.data.id, asked.data.code);
+  expect(approved.status).toBe(200);
+  const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+  expect(got.status).toBe(200);
+  expect(got.data.status).toBe("issued");
+  return { grant: got.data, envKey: approved.data.envKeyValue as string };
+}
+
+describe("manifest", () => {
+  test("normalizes and hashes independent of order", async () => {
+    const a = normalizeManifest({ read: { keys: { workspace: ["B", "A", "A"] } }, gateway: { providers: ["x", "a"] } });
+    const b = normalizeManifest(JSON.stringify({ gateway: { providers: ["a", "x"] }, read: { keys: { workspace: ["A", "B"] } } }));
+    expect(a.read.keys.workspace).toEqual(["A", "B"]);
+    expect(await manifestHash(a)).toBe(await manifestHash(b));
+  });
+
+  test("refuses what it cannot honour", () => {
+    expect(() => normalizeManifest({ tokenHours: 0 })).toThrow("tokenHours");
+    expect(() => normalizeManifest({ read: { services: ["x"] } })).toThrow("read.services");
+    expect(() => normalizeManifest({ read: { keys: { workspace: ["bad-name"] } } })).toThrow("variable names");
+    expect(() => normalizeManifest({ jwt: {} })).toThrow("audience");
+    expect(() => normalizeManifest({ tailscale: { tags: ["nope"] } })).toThrow("tag:name");
+  });
+});
+
+describe("passkey assertions", () => {
+  test("ES256 and Ed25519 passkeys verify; anything off does not", async () => {
+    for (const kind of ["ES256", "Ed25519"] as const) {
+      const key = await passkey(kind, RP, ORIGIN);
+      const approvers = [{ id: key.id, publicKey: key.publicKey }];
+      const ok = await verifyAssertion({ credential: await key.sign("abc"), challenge: "abc", rpId: RP, origin: ORIGIN, approvers });
+      expect(ok.id).toBe(key.id);
+      const bad = async (credential: any, challenge = "abc") =>
+        expect(verifyAssertion({ credential, challenge, rpId: RP, origin: ORIGIN, approvers })).rejects.toThrow();
+      await bad(await key.sign("abc"), "other");
+      await bad(await key.sign("abc", { origin: "https://evil.test" }));
+      await bad(await key.sign("abc", { rpId: "evil.test" }));
+      await bad(await key.sign("abc", { flags: 0x01 }));         // no user verification
+      await bad(await key.sign("abc", { type: "webauthn.create" }));
+      const forged = await key.sign("abc");
+      forged.response.clientDataJSON = (await key.sign("abd")).response.clientDataJSON;
+      await bad(forged, "abd");
+    }
+  });
+
+  test("an unknown passkey is not an approver", async () => {
+    await expect(verifyAssertion({
+      credential: await stranger.sign("abc"), challenge: "abc", rpId: RP, origin: ORIGIN,
+      approvers: [{ id: approver.id, publicKey: approver.publicKey }]
+    })).rejects.toThrow("not an approver");
+  });
+
+  test("DER signatures round-trip, short integers included", () => {
+    const raw = new Uint8Array(64);
+    raw[31] = 5;
+    raw[32] = 0x80;
+    raw[63] = 1;
+    expect([...derToRaw(rawToDer(raw))]).toEqual([...raw]);
+  });
+});
+
+describe("check codes", () => {
+  test("eight unambiguous characters", () => {
+    for (let i = 0; i < 50; i++) expect(grantCode()).toMatch(/^[A-HJKMNP-Z2-9]{4}-[A-HJKMNP-Z2-9]{4}$/);
+  });
+});
+
+describe("grants", () => {
+  test("request, approve with code and passkey, collect once", async () => {
+    const asked = await request();
+    expect(asked.status).toBe(201);
+    expect(asked.data).toMatchObject({ env: "claude-dev", status: "pending", anonymous: true, approveUrl: "https://keys.test/#approve" });
+    expect(asked.data.claim).toBeString();
+    expect(asked.data.code).toMatch(/^.{4}-.{4}$/);
+
+    const pending = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+    expect(pending.data.status).toBe("pending");
+
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code.toLowerCase().replace("-", " ") } });
+    expect(found.status).toBe(200);
+    expect(found.data.id).toBe(asked.data.id);
+    expect(found.data.code).toBeUndefined();
+
+    const approved = await approve(asked.data.id, asked.data.code);
+    expect(approved.status).toBe(200);
+    expect(approved.data.status).toBe("approved");
+    expect(approved.data.approvedBy).toBe("passkey:owner");
+    expect(approved.data.envKeyValue).toStartWith("cek_");
+
+    const wrongClaim = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": "nope" } });
+    expect(wrongClaim.status).toBe(403);
+
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+    expect(got.status).toBe(200);
+    expect(got.data).toMatchObject({ status: "issued", env: "claude-dev", gatewayProviders: ["gemini", "openai"] });
+    expect(got.data.token).toStartWith("cg_");
+    expect(Date.parse(got.data.expiresAt) - now).toBe(12 * 3600_000);
+    expect(Date.parse(got.data.renewUntil) - now).toBe(7 * 86400_000);
+
+    // The gateway accepts the token as it is, for its audience only.
+    const claims = await verifyGrantToken(got.data.gatewayToken, [signing.x], now, "gw.test");
+    expect(claims).toMatchObject({ v: 1, gid: asked.data.id, env: "claude-dev", p: ["gemini", "openai"], aud: "gw.test" });
+    expect(await verifyGrantToken(got.data.gatewayToken, [signing.x], now, "other.test")).toBeNull();
+
+    // The JWT verifies against the published JWKS.
+    const [head, body, sig] = got.data.npmToken.split(".");
+    const header = JSON.parse(new TextDecoder().decode(b64urlDecode(head)));
+    const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
+    expect(payload).toMatchObject({ iss: "https://keys.test/cloud", sub: "cloud:claude-dev", aud: ["registry.test"], grant: asked.data.id });
+    const jwks = await call("GET", "/jwks.json");
+    const jwk = jwks.data.keys.find((item: any) => item.kid === header.kid);
+    expect(jwk).toMatchObject({ kty: "OKP", crv: "Ed25519", x: signing.x, alg: "EdDSA" });
+    const key = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x }, { name: "Ed25519" }, false, ["verify"]);
+    expect(await crypto.subtle.verify({ name: "Ed25519" }, key, b64urlDecode(sig), new TextEncoder().encode(`${head}.${body}`))).toBe(true);
+
+    const again = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+    expect(again.status).toBe(409);
+    expect(again.data.error).toBe("already_issued");
+  });
+
+  test("reads only the manifest's keys, shell-quoted or as JSON", async () => {
+    const { grant } = await issued();
+    const auth = { "x-cloud-grant-token": grant.token };
+    const text = await call("GET", "/services/workspace/env", { headers: auth });
+    expect(text.status).toBe(200);
+    expect(text.data).toBe("BASE_URL='https://api.test/it'\\''s'\nSHARED_TOKEN='shared-secret-value'\n");
+    const asJson = await call("GET", "/services/workspace/env?format=json", { headers: { authorization: `Bearer ${grant.token}` } });
+    expect(asJson.data).toEqual({ SHARED_TOKEN: "shared-secret-value", BASE_URL: "https://api.test/it's" });
+    expect((await call("GET", "/services/workspace/keys/SHARED_TOKEN", { headers: auth })).data).toBe("shared-secret-value");
+    expect((await call("GET", "/services/workspace/keys/NOT_GRANTED", { headers: auth })).status).toBe(403);
+    expect((await call("GET", "/services/other/env", { headers: auth })).status).toBe(403);
+    expect((await call("GET", "/services/workspace/env")).status).toBe(401);
+    expect((await call("GET", "/services/workspace/env", { headers: { "x-cloud-grant-token": "cg_wrong" } })).status).toBe(401);
+
+    // A key taken out of the manifest stops being readable at once.
+    manifest = { ...MANIFEST, read: { keys: { workspace: ["BASE_URL"] } } };
+    expect((await call("GET", "/services/workspace/env?format=json", { headers: auth })).data).toEqual({ BASE_URL: "https://api.test/it's" });
+
+    now += 12 * 3600_000;
+    expect((await call("GET", "/services/workspace/env", { headers: auth })).status).toBe(401);
+  });
+
+  test("renews with the grant token, inside the window, without an approval", async () => {
+    const { grant } = await issued();
+    now += 11 * 3600_000;
+    const renewed = await request("claude-dev", { "x-cloud-grant-token": grant.token });
+    expect(renewed.status).toBe(201);
+    expect(renewed.data).toMatchObject({ status: "approved", renewedFrom: grant.id, anonymous: false, approvedBy: "passkey:owner", renewUntil: grant.renewUntil });
+    const got = await call("GET", `/grants/${renewed.data.id}`, { headers: { "x-grant-claim": renewed.data.claim } });
+    expect(got.data.status).toBe("issued");
+    expect(got.data.token).not.toBe(grant.token);
+  });
+
+  test("a grant token of another environment does not renew this one", async () => {
+    const { grant } = await issued("env-a");
+    const asked = await request("env-b", { "x-cloud-grant-token": grant.token });
+    expect(asked.data).toMatchObject({ status: "pending", anonymous: true, env: "env-b" });
+  });
+
+  test("a new container renews with the environment key; the key names the environment", async () => {
+    const { envKey } = await issued();
+    const renewed = await request("some-other-name", { "x-cloud-env-key": envKey });
+    expect(renewed.data).toMatchObject({ status: "approved", env: "claude-dev", renewedFrom: "env-key", envKey: "presented" });
+    expect((await call("GET", `/grants/${renewed.data.id}`, { headers: { "x-grant-claim": renewed.data.claim } })).data.status).toBe("issued");
+    const wrongKey = await request("claude-dev", { "x-cloud-env-key": "cek_wrong" });
+    expect(wrongKey.data).toMatchObject({ status: "pending", anonymous: true, env: "claude-dev-2", requestedEnv: "claude-dev" });
+  });
+
+  test("past the window, or with a changed manifest, the environment key asks again but keeps the key", async () => {
+    const { envKey } = await issued();
+    manifest = { ...MANIFEST, gateway: { providers: ["openai"] } };
+    const asked = await request("claude-dev", { "x-cloud-env-key": envKey });
+    expect(asked.data).toMatchObject({ status: "pending", anonymous: false, env: "claude-dev", envKey: "presented" });
+    const approved = await approve(asked.data.id, asked.data.code);
+    expect(approved.data.envKeyValue).toBeUndefined();
+    now += 8 * 86400_000;
+    const late = await request("claude-dev", { "x-cloud-env-key": envKey });
+    expect(late.data.status).toBe("pending");
+  });
+
+  test("a changed manifest ends approvals made for the old one", async () => {
+    const asked = await request();
+    const approved = await approve(asked.data.id, asked.data.code);
+    expect(approved.status).toBe(200);
+    manifest = { ...MANIFEST, tokenHours: 1 };
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+    expect(got.status).toBe(409);
+    expect(got.data.error).toBe("manifest_changed");
+    manifest = MANIFEST;
+    const asked2 = await request("other");
+    const options = await call("POST", `/grants/${asked2.data.id}/approve/options`, { body: { code: asked2.data.code } });
+    expect(options.status).toBe(200);
+    manifest = { ...MANIFEST, tokenHours: 2 };
+    const done = await call("POST", `/grants/${asked2.data.id}/approve`, { body: { code: asked2.data.code, credential: await approver.sign(options.data.publicKey.challenge) } });
+    expect(done.status).toBe(409);
+  });
+
+  test("approving needs the check code; five wrong codes close the request", async () => {
+    const asked = await request();
+    for (let i = 0; i < 4; i++) {
+      const res = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: "AAAA-AAAA" } });
+      expect(res.status).toBe(403);
+    }
+    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } })).status).toBe(200);
+    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: {} })).status).toBe(403);
+    const closed = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
+    expect(closed.status).toBe(409);
+    expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("rejected");
+  });
+
+  test("a challenge is good once, for its own action and grant, and only from an approver", async () => {
+    const a = await request("env-a");
+    const b = await request("env-b");
+    const options = await call("POST", `/grants/${a.data.id}/approve/options`, { body: { code: a.data.code } });
+    const challenge = options.data.publicKey.challenge;
+    expect(options.data.publicKey).toMatchObject({ rpId: RP, userVerification: "required" });
+    expect(options.data.publicKey.allowCredentials[0].id).toBe(approver.id);
+
+    // Not for another grant, and not for another action.
+    expect((await call("POST", `/grants/${b.data.id}/approve`, { body: { code: b.data.code, credential: await approver.sign(challenge) } })).status).toBe(400);
+    expect((await call("POST", `/grants/${a.data.id}/reject`, { body: { credential: await approver.sign(challenge) } })).status).toBe(400);
+    // A stranger's passkey uses the challenge up and fails.
+    expect((await call("POST", `/grants/${a.data.id}/approve`, { body: { code: a.data.code, credential: await stranger.sign(challenge) } })).status).toBe(401);
+    expect((await call("POST", `/grants/${a.data.id}/approve`, { body: { code: a.data.code, credential: await approver.sign(challenge) } })).status).toBe(400);
+    // Expired challenges are refused.
+    const late = await call("POST", `/grants/${a.data.id}/approve/options`, { body: { code: a.data.code } });
+    now += 6 * 60_000;
+    expect((await call("POST", `/grants/${a.data.id}/approve`, { body: { code: a.data.code, credential: await approver.sign(late.data.publicKey.challenge) } })).status).toBe(400);
+  });
+
+  test("reject", async () => {
+    const asked = await request();
+    const options = await call("POST", `/grants/${asked.data.id}/reject/options`, { body: {} });
+    const res = await call("POST", `/grants/${asked.data.id}/reject`, { body: { credential: await approver.sign(options.data.publicKey.challenge) } });
+    expect(res.data.status).toBe("rejected");
+    expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("rejected");
+  });
+
+  test("revoking ends the environment's grants, renewals and key, and publishes the ids until they expire", async () => {
+    const { grant, envKey } = await issued();
+    const renewed = await request("claude-dev", { "x-cloud-grant-token": grant.token });
+    expect(renewed.data.status).toBe("approved");
+    const other = await issued("other-env");
+
+    const res = await revoke(grant.id);
+    expect(res.status).toBe(200);
+    expect(res.data.revoked).toEqual([grant.id, renewed.data.id].sort());
+
+    const list = await call("GET", "/revoked");
+    expect(list.data.revoked).toEqual([grant.id]);
+    expect(list.headers.get("cache-control")).toContain("max-age=30");
+    expect((await call("GET", "/services/workspace/env", { headers: { "x-cloud-grant-token": grant.token } })).status).toBe(401);
+    expect((await call("GET", "/services/workspace/env", { headers: { "x-cloud-grant-token": other.grant.token } })).status).toBe(200);
+    expect((await call("GET", `/grants/${renewed.data.id}`, { headers: { "x-grant-claim": renewed.data.claim } })).data.status).toBe("revoked");
+    expect((await request("claude-dev", { "x-cloud-grant-token": grant.token })).data.status).toBe("pending");
+    expect((await request("claude-dev", { "x-cloud-env-key": envKey })).data).toMatchObject({ status: "pending", anonymous: true });
+
+    now += 12 * 3600_000 + 1;
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([]);
+  });
+
+  test("an anonymous request takes a free name, waits silently and lapses", async () => {
+    await issued("claude-dev");
+    const asked = await request("claude-dev");
+    expect(asked.data).toMatchObject({ env: "claude-dev-2", requestedEnv: "claude-dev", anonymous: true });
+    now += 31 * 60_000;
+    expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("lapsed");
+    expect((await call("POST", "/approvals/find", { body: { code: asked.data.code } })).status).toBe(404);
+  });
+
+  test("strangers are limited per origin", async () => {
+    for (let i = 0; i < 5; i++) expect((await request(`env-${i}`)).status).toBe(201);
+    const res = await request("env-9");
+    expect(res.status).toBe(429);
+    const elsewhere = await call("POST", "/grants", { body: { env: "env-9" }, headers: { "cf-connecting-ip": "198.51.100.1" } });
+    expect(elsewhere.status).toBe(201);
+  });
+
+  test("the register page creates a passkey for the configured relying party", async () => {
+    const res = await worker.fetch(new Request("https://keys.test/cloud/register"), env());
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await res.text()).toContain('"rpId":"keys.test"');
+  });
+
+  test("bad input", async () => {
+    expect((await call("POST", "/grants", { body: { env: "Not OK!" } })).status).toBe(400);
+    expect((await call("GET", "/grants/nope", { headers: { "x-grant-claim": "x" } })).status).toBe(404);
+    expect((await call("POST", "/approvals/find", { body: { code: "abc" } })).status).toBe(400);
+    expect((await call("GET", "/elsewhere")).status).toBe(404);
+    const outside = await worker.fetch(new Request("https://keys.test/revoked"), env());
+    expect(outside.status).toBe(404);
+    const broken = await call("POST", "/grants", { body: { env: "x" }, env: { GRANT_MANIFEST: "{" } });
+    expect(broken.status).toBe(503);
+    expect(broken.data.error).toBe("manifest_invalid");
+  });
+
+  test("without a signing key the grant says what it lacks; with no approvers nothing is approved", async () => {
+    const asked = await call("POST", "/grants", { body: { env: "x" }, env: { GRANT_SIGNING_KEY: "" } });
+    await approve(asked.data.id, asked.data.code);
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: { GRANT_SIGNING_KEY: "" } });
+    expect(got.data).toMatchObject({ status: "issued", gatewayToken: null, npmToken: null, gateway: "not_configured", jwt: "not_configured" });
+    expect((await call("GET", "/jwks.json", { env: { GRANT_SIGNING_KEY: "" } })).data.keys).toEqual([]);
+    const other = await request("y");
+    expect((await call("POST", `/grants/${other.data.id}/approve/options`, { body: { code: other.data.code }, env: { APPROVERS: "[]" } })).status).toBe(503);
+  });
+
+  test("the JWKS also lists retired keys during a rotation", async () => {
+    const old = await ed25519Pkcs8();
+    const res = await call("GET", "/jwks.json", { env: { GRANT_PREVIOUS_PUBLIC_KEYS: JSON.stringify([old.x]) } });
+    expect(res.data.keys.map((k: any) => k.x)).toEqual([signing.x, old.x]);
+    expect((await importSigningKey(signing.pem)).x).toBe(signing.x);
+  });
+});

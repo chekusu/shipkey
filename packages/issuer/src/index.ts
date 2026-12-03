@@ -1,0 +1,207 @@
+// shipkey issuer: a Cloudflare Worker that hands cloud coding environments short-lived, revocable credentials after
+// their owner approves them with a passkey. See README.md.
+//
+//   POST {base}/grants                          ask for a grant (or renew with x-cloud-grant-token / x-cloud-env-key)
+//   GET  {base}/grants/<id>                     collect it once approved (x-grant-claim: <claim>)
+//   GET  {base}/services/<service>/env          the values the grant reads, KEY='value' lines (?format=json)
+//   GET  {base}/services/<service>/keys/<KEY>   one value
+//   GET  {base}/revoked                         {"revoked": [grant ids]}: for the gateway's REVOCATION_URL
+//   GET  {base}/jwks.json                       the issuer's public keys
+//   POST {base}/approvals/find                  {"code"}: the waiting request with that check code
+//   POST {base}/grants/<id>/<action>/options    WebAuthn options for approve | reject | revoke ({"code"} to approve)
+//   POST {base}/grants/<id>/<action>            {"code", "credential"}: the passkey assertion
+//   GET  {base}/register                        a page that creates an approver passkey (adds nothing by itself)
+
+import { importSigningKey, type SigningKey } from "./crypto";
+import type { D1Database } from "./db";
+import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
+import { normalizeManifest } from "./manifest";
+import { registerPage } from "./register";
+import { parseApprovers } from "./webauthn";
+
+export interface Env {
+  DB: D1Database;
+  GRANT_MANIFEST: unknown;
+  APPROVERS?: unknown;
+  RP_ID: string;
+  RP_ORIGIN?: string;
+  RP_NAME?: string;
+  ISSUER_URL: string;
+  BASE_PATH?: string;
+  APPROVE_URL?: string;
+  GATEWAY_AUDIENCE?: string;
+  GRANT_SIGNING_KEY?: string;
+  GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
+  ANONYMOUS_TTL_MINUTES?: string;
+  RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+  [binding: string]: unknown;
+}
+
+const MAX_BODY = 64 * 1024;
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }
+  });
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+// A value the grant may read is the Worker secret <SERVICE>__<KEY>: the service name upper-cased, "-" as "_".
+export function valueBinding(service: string, key: string): string {
+  return `${service.toUpperCase().replace(/[^A-Z0-9]/g, "_")}__${key}`;
+}
+
+function list(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+  const text = String(value ?? "").trim();
+  if (!text) return [];
+  if (text.startsWith("[")) {
+    try { return list(JSON.parse(text)); } catch { return []; }
+  }
+  return text.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+const signingKeys = new Map<string, Promise<SigningKey | null>>();
+
+function signingKey(text: string | undefined): Promise<SigningKey | null> {
+  if (!text) return Promise.resolve(null);
+  let key = signingKeys.get(text);
+  if (!key) {
+    key = importSigningKey(text).catch((err) => {
+      console.error(`issuer: GRANT_SIGNING_KEY unusable: ${(err as Error).message}`);
+      return null;
+    });
+    signingKeys.set(text, key);
+  }
+  return key;
+}
+
+export async function issuerFor(env: Env): Promise<Issuer> {
+  const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
+  return new Issuer({
+    db: env.DB,
+    manifest: () => normalizeManifest(env.GRANT_MANIFEST),
+    approvers: parseApprovers(env.APPROVERS),
+    rpId: env.RP_ID,
+    origin,
+    issuer: String(env.ISSUER_URL || "").replace(/\/$/, ""),
+    signingKey: await signingKey(env.GRANT_SIGNING_KEY),
+    previousPublicKeys: list(env.GRANT_PREVIOUS_PUBLIC_KEYS),
+    gatewayAudience: env.GATEWAY_AUDIENCE || undefined,
+    approveUrl: env.APPROVE_URL || undefined,
+    anonymousTtlMs: Number(env.ANONYMOUS_TTL_MINUTES) > 0 ? Number(env.ANONYMOUS_TTL_MINUTES) * 60_000 : undefined,
+    value: (service, key) => {
+      const value = env[valueBinding(service, key)];
+      return typeof value === "string" ? value : null;
+    }
+  });
+}
+
+async function body(request: Request): Promise<any> {
+  const text = await request.text();
+  if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body is not JSON");
+  }
+}
+
+async function limited(env: Env, request: Request, bucket: string): Promise<boolean> {
+  if (!env.RATE_LIMITER) return false;
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const { success } = await env.RATE_LIMITER.limit({ key: `${bucket}:${ip}` });
+  return !success;
+}
+
+function decode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new HttpError(400, "bad_path", "Malformed path");
+  }
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const base = String(env.BASE_PATH || "").replace(/\/$/, "");
+  if (base && url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return json(404, { error: "not_found" });
+  const path = url.pathname.slice(base.length) || "/";
+  const method = request.method;
+
+  if (path === "/" || path === "/healthz") return json(200, { ok: true, service: "shipkey-issuer" });
+  if (path === "/register" && method === "GET") {
+    return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+      }
+    });
+  }
+  const issuer = await issuerFor(env);
+
+  if (path === "/revoked" && method === "GET") {
+    return json(200, { revoked: await issuer.revokedIds() }, { "cache-control": "public, max-age=30" });
+  }
+  if (path === "/jwks.json" && method === "GET") {
+    return json(200, await issuer.jwks(), { "cache-control": "public, max-age=300" });
+  }
+  if (path === "/grants" && method === "POST") {
+    if (await limited(env, request, "grants")) return json(429, { error: "rate_limited" });
+    const { grant, claim } = await issuer.create(request, await body(request));
+    return json(201, { ...grant, claim });
+  }
+  if (path === "/approvals/find" && method === "POST") {
+    // The check code is the only thing standing between a stranger and a request's details: guessing is throttled.
+    if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.findByCode((await body(request)).code));
+  }
+  let match = path.match(/^\/grants\/([^/]+)$/);
+  if (match && method === "GET") {
+    return json(200, await issuer.claim(decode(match[1]), request.headers.get("x-grant-claim") ?? ""));
+  }
+  match = path.match(/^\/grants\/([^/]+)\/(approve|reject|revoke)(\/options)?$/);
+  if (match && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    const id = decode(match[1]);
+    const action = match[2] as Action;
+    if (!ACTIONS.includes(action)) return json(404, { error: "not_found" });
+    const input = await body(request);
+    return json(200, match[3] ? await issuer.actionOptions(id, action, input) : await issuer.act(id, action, input));
+  }
+  match = path.match(/^\/services\/([^/]+)\/env$/);
+  if (match && method === "GET") {
+    const values = await issuer.readEnv(request, decode(match[1]));
+    if (url.searchParams.get("format") === "json") return json(200, values);
+    const text = Object.entries(values).map(([key, value]) => `${key}=${shellQuote(value)}`).join("\n");
+    return new Response(`${text}\n`, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+  }
+  match = path.match(/^\/services\/([^/]+)\/keys\/([^/]+)$/);
+  if (match && method === "GET") {
+    const value = await issuer.readKey(request, decode(match[1]), decode(match[2]));
+    return new Response(value, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+  }
+  return json(404, { error: "not_found" });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      if (err instanceof HttpError) return json(err.status, { error: err.code, message: err.message });
+      console.error(`issuer: ${(err as Error).stack || err}`);
+      return json(500, { error: "internal_error" });
+    }
+  },
+
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    await (await issuerFor(env)).sweep();
+  }
+};
