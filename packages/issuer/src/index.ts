@@ -21,6 +21,7 @@ import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { normalizeManifest } from "./manifest";
+import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { registerPage } from "./register";
 import { parseApprovers } from "./webauthn";
@@ -61,7 +62,7 @@ const MAX_BODY = 64 * 1024;
 const PAGE_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-store",
-  "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  "content-security-policy": PAGE_CSP,
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff"
 };

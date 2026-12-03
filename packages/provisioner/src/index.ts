@@ -11,6 +11,7 @@
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
 
+import { PAGE_CSP } from "../../issuer/src/brand";
 import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
 import type { D1Database } from "../../issuer/src/db";
 import { parseApprovers } from "../../issuer/src/webauthn";
@@ -133,7 +134,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     return new Response(approvalPage({ base, title: "Product tokens" }), {
       headers: {
         "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer",
-        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        "content-security-policy": PAGE_CSP
       }
     });
   }

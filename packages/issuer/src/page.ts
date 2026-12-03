@@ -1,60 +1,72 @@
-// GET {base}/: the approval page. Type the check code a session shows, see what it asks for, approve or reject with
-// a passkey; approving shows the environment key once. "Grants" lists every grant (behind a passkey too) and revokes
-// an environment. The page holds no session: every action is its own passkey assertion.
+// GET {base}/: the approval page. Open the link a session or a notice gives (the check code is the URL fragment), see
+// what the environment asks for, approve or reject with a passkey; approving shows the environment key once. "Grants"
+// lists every grant (behind a passkey too) and revokes an environment. The page holds no session: every action is its
+// own passkey assertion.
+
+import { PAGE_FOOTER, pageHead, topBar } from "./brand";
 
 export function approvalPage(base: string, title: string): string {
   const config = JSON.stringify({ base, title }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Grants</title>
-<style>
-  :root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2563eb; --bad: #dc2626; font-family: system-ui, sans-serif; }
-  body { max-width: 44rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
-  nav button { margin-right: .5rem; }
-  section { border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; margin: 1rem 0; }
-  input, button { font: inherit; padding: .5rem .75rem; border-radius: .5rem; border: 1px solid var(--line); }
-  input { width: 12rem; letter-spacing: .1em; text-transform: uppercase; }
-  button { cursor: pointer; background: transparent; }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  button.danger { color: var(--bad); border-color: var(--bad); }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: .5rem 0 1rem; }
-  dt { color: var(--muted); } dd { margin: 0; word-break: break-word; }
-  pre { white-space: pre-wrap; word-break: break-all; padding: .75rem; border: 1px solid var(--line); border-radius: .5rem; }
-  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
-  td, th { text-align: left; padding: .35rem .25rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  .muted { color: var(--muted); } .error { color: var(--bad); }
-</style>
+${pageHead("Grants")}
 </head>
 <body>
-<h1 id="title"></h1>
-<nav><button id="tab-approve" class="primary">Approve a request</button><button id="tab-list">Grants</button></nav>
+<main>
+${topBar("grant issuer")}
+
+<div class="tabs" role="tablist">
+  <button id="tab-approve" role="tab" aria-selected="true">Approve</button>
+  <button id="tab-list" role="tab" aria-selected="false">Grants</button>
+</div>
 
 <section id="approve">
-  <p>Type the check code the requesting session shows.</p>
-  <form id="find"><input id="code" autocomplete="off" placeholder="XXXX-XXXX" maxlength="12"> <button>Look up</button></form>
-  <div id="request" hidden>
-    <dl id="details"></dl>
-    <button id="yes" class="primary">Approve with passkey</button> <button id="no" class="danger">Reject</button>
+  <div id="lookup">
+    <p class="prompt">cloud-keys ensure</p>
+    <h1>Approve a request</h1>
+    <p class="lead">Open the link the session or the notice gives you, or type the check code the session shows.</p>
+    <div class="card">
+      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button>Look up</button></form>
+    </div>
   </div>
+
+  <div id="request" class="card" hidden>
+    <div class="head-row">
+      <span class="prompt">grant request</span><span id="known" class="badge"></span>
+    </div>
+    <p class="subject" id="env"></p>
+    <dl class="kv" id="details"></dl>
+    <div class="actions">
+      <button id="yes" class="go">Approve with passkey</button>
+      <button id="no" class="danger">Reject</button>
+    </div>
+    <p class="hint">Your passkey signs this request and exactly these permissions; it cannot approve anything else.</p>
+  </div>
+
   <div id="result"></div>
 </section>
 
 <section id="list" hidden>
-  <p><button id="load">Show grants (passkey)</button></p>
-  <div id="grants"></div>
+  <p class="prompt">grants --all</p>
+  <h1>Grants</h1>
+  <p class="lead">Every environment and what it holds. Revoking ends its grants and its environment key at once.</p>
+  <div class="card">
+    <button id="load" class="go">Show grants with passkey</button>
+    <div id="grants"></div>
+  </div>
 </section>
+${PAGE_FOOTER}
+</main>
 
 <script>
 const CONFIG = ${config};
 const $ = (id) => document.getElementById(id);
-$("title").textContent = CONFIG.title;
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const text = (el, value, cls) => { el.textContent = value; el.className = cls || ""; };
+const notice = (box, text, kind) => { box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
+const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -80,103 +92,136 @@ async function sign(options) {
   };
 }
 
+function chips(items) {
+  const box = el("div", "chips");
+  for (const item of items) box.append(el("span", "chip", item));
+  return box;
+}
+
+// What the grant gives: one group per kind of credential, the items as chips.
+function grantsOf(m) {
+  if (!m) return el("span", "muted", "(the manifest is unavailable)");
+  const box = el("div", "groups");
+  const group = (label, items) => { const row = el("div"); row.append(el("div", "group-label", label), chips(items)); box.append(row); };
+  box.append(el("div", "", m.tokenHours + " h at a time, renewing without you for " + m.renewDays + " days"));
+  if (m.gateway) group("Model gateway", m.gateway.providers);
+  if (m.jwt) group("JWT for", m.jwt.audiences);
+  for (const p of m.cloudflare || []) group("Cloudflare " + p.scope + (p.bucket ? " " + p.bucket : ""), p.permissions);
+  if (m.tailscale) group("Tailscale", m.tailscale.tags);
+  for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group("Reads " + svc, keys);
+  return box;
+}
+
 function rows(dl, pairs) {
   dl.replaceChildren();
   for (const [k, v] of pairs) {
     if (v === null || v === undefined || v === "") continue;
-    const dt = document.createElement("dt"); dt.textContent = k;
-    const dd = document.createElement("dd"); dd.textContent = String(v);
-    dl.append(dt, dd);
+    dl.append(el("dt", "", k));
+    const dd = el("dd");
+    if (v instanceof Node) dd.append(v); else dd.textContent = String(v);
+    dl.append(dd);
   }
-}
-
-function summary(m) {
-  if (!m) return "(manifest unavailable)";
-  const out = ["credentials for " + m.tokenHours + " h, renewing without approval for " + m.renewDays + " days"];
-  if (m.gateway) out.push("gateway: " + m.gateway.providers.join(", "));
-  if (m.jwt) out.push("JWT for: " + m.jwt.audiences.join(", "));
-  for (const p of m.cloudflare || []) out.push("Cloudflare " + p.scope + (p.bucket ? " " + p.bucket : "") + ": " + p.permissions.join(", "));
-  if (m.tailscale) out.push("Tailscale: " + m.tailscale.tags.join(", "));
-  for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) out.push("reads " + svc + ": " + keys.join(", "));
-  return out.join("\\n");
 }
 
 let current = null;
 $("find").onsubmit = async (event) => {
   event.preventDefault();
-  $("request").hidden = true; text($("result"), "");
+  $("request").hidden = true; $("result").replaceChildren();
   try {
     current = await api("/approvals/find", { code: $("code").value });
+    $("env").textContent = current.env;
+    const known = $("known");
+    known.textContent = current.anonymous ? "new environment" : "approved before";
+    known.className = "badge " + (current.anonymous ? "warn" : "ok");
     rows($("details"), [
-      ["Environment", current.env + (current.requestedEnv ? " (asked for " + current.requestedEnv + ")" : "")],
-      ["Known", current.anonymous ? "no: a new environment" : "yes: approved before"],
-      ["Note", current.note], ["From", current.requestedFrom], ["Asked", current.createdAt],
-      ["Grants", summary(current.manifest)],
+      ["Asked for", current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
+      ["Note", current.note],
+      ["From", current.requestedFrom],
+      ["Asked", when(current.createdAt)],
+      ["Check code", el("span", "mono", $("code").value.toUpperCase())],
+      ["Grants", grantsOf(current.manifest)],
       ["Manifest", current.manifestCurrent ? null : "changed since this request: it must ask again"]
     ]);
+    $("yes").disabled = $("no").disabled = !current.manifestCurrent;
+    $("lookup").hidden = true;
     $("request").hidden = false;
-  } catch (err) { text($("result"), err.message, "error"); }
+  } catch (err) { notice($("result"), err.message, "bad"); }
 };
 
 async function act(action) {
   const code = $("code").value;
+  $("yes").disabled = $("no").disabled = true;
   try {
     const options = await api("/grants/" + current.id + "/" + action + "/options", { code });
     const done = await api("/grants/" + current.id + "/" + action, { code, credential: await sign(options) });
     $("request").hidden = true;
     const box = $("result"); box.replaceChildren();
-    const p = document.createElement("p"); p.textContent = current.env + ": " + done.status + ".";
-    box.append(p);
+    const ok = done.status === "approved" || done.status === "issued";
+    box.append(el("div", "notice " + (ok ? "ok" : ""), current.env + ": " + done.status + (ok ? ". The session picks it up by itself." : ".")));
     if (done.envKeyValue) {
-      const note = document.createElement("p");
-      note.textContent = "Environment key, shown only now. Store it as this environment's secret (header x-cloud-env-key); new containers renew with it:";
-      const pre = document.createElement("pre"); pre.textContent = done.envKeyValue;
-      const copy = document.createElement("button"); copy.textContent = "Copy";
+      const secret = el("div", "secret");
+      secret.append(el("p", "", "Environment key — shown only now."));
+      secret.append(el("pre", "", done.envKeyValue));
+      const copy = el("button", "small", "Copy");
       copy.onclick = () => navigator.clipboard.writeText(done.envKeyValue).then(() => { copy.textContent = "Copied"; });
-      box.append(note, pre, copy);
+      secret.append(copy);
+      const how = el("p", "hint");
+      how.append("Store it as this environment's network secret for ", el("code", "", location.host), " with header ", el("code", "", "x-cloud-env-key"), ". New containers renew with it.");
+      secret.append(how);
+      box.append(secret);
     }
-  } catch (err) { text($("result"), err.message, "error"); }
+  } catch (err) {
+    $("yes").disabled = $("no").disabled = false;
+    notice($("result"), err.message, "bad");
+  }
 }
 $("yes").onclick = () => act("approve");
 $("no").onclick = () => act("reject");
+
+const statusBadge = (s) => el("span", "badge " + ({ issued: "ok", approved: "ok", pending: "warn", revoked: "bad", rejected: "bad" }[s] || ""), s);
 
 $("load").onclick = async () => {
   const box = $("grants");
   try {
     const options = await api("/admin/list/options");
     const data = await api("/admin/list", { credential: await sign(options) });
-    const table = document.createElement("table");
-    table.innerHTML = "<tr><th>Environment</th><th>Status</th><th>Asked</th><th>Until</th><th></th></tr>";
+    $("load").hidden = true;
+    const wrap = el("div", "table-wrap");
+    const table = el("table");
+    table.innerHTML = "<tr><th>Environment</th><th>Status</th><th>Until</th><th></th></tr>";
     for (const g of data.grants) {
-      const tr = document.createElement("tr");
-      for (const v of [g.env, g.status, (g.createdAt || "").slice(0, 16), (g.expiresAt || g.renewUntil || "").slice(0, 16)]) {
-        const td = document.createElement("td"); td.textContent = v; tr.append(td);
-      }
-      const td = document.createElement("td");
+      const tr = el("tr");
+      const name = el("td"); name.append(el("div", "mono", g.env), el("div", "muted mono tiny", g.id));
+      const status = el("td"); status.append(statusBadge(g.status));
+      tr.append(name, status, el("td", "muted", when(g.expiresAt || g.renewUntil)));
+      const td = el("td");
       if (g.status === "issued" || g.status === "approved") {
-        const b = document.createElement("button"); b.className = "danger"; b.textContent = "Revoke";
+        const b = el("button", "danger small", "Revoke");
         b.onclick = async () => {
           if (!confirm("Revoke every grant of " + g.env + " and its environment key?")) return;
           try {
             const options = await api("/grants/" + g.id + "/revoke/options");
             const done = await api("/grants/" + g.id + "/revoke", { credential: await sign(options) });
-            b.replaceWith(document.createTextNode("revoked " + done.revoked.length + (done.cloudflarePending.length ? ", Cloudflare token pending" : "")));
+            b.replaceWith(statusBadge("revoked"));
+            if (done.cloudflarePending && done.cloudflarePending.length) td.append(el("div", "muted", "Cloudflare token pending"));
           } catch (err) { alert(err.message); }
         };
         td.append(b);
       }
       tr.append(td); table.append(tr);
     }
-    const info = document.createElement("p"); info.className = "muted";
-    info.textContent = "Manifest " + (data.manifestHash || "missing").slice(0, 12) + " · signing key " + (data.signingPublicKey ? data.signingPublicKey.slice(0, 12) + "…" : "missing")
-      + " · Cloudflare " + (data.cloudflare ? "on" : "off") + " · Tailscale " + (data.tailscale ? "on" : "off") + " · mail " + (data.mail ? "on" : "off");
-    box.replaceChildren(table, info);
-  } catch (err) { text(box, err.message, "error"); }
+    wrap.append(table);
+    const info = el("p", "hint mono");
+    info.textContent = "manifest " + (data.manifestHash || "missing").slice(0, 12) + " · key " + (data.signingPublicKey ? data.signingPublicKey.slice(0, 12) + "…" : "missing")
+      + " · cloudflare " + (data.cloudflare ? "on" : "off") + " · tailscale " + (data.tailscale ? "on" : "off") + " · mail " + (data.mail ? "on" : "off");
+    box.replaceChildren(wrap, info);
+  } catch (err) { notice(box, err.message, "bad"); }
 };
 
 const show = (tab) => {
   $("approve").hidden = tab !== "approve"; $("list").hidden = tab !== "list";
-  $("tab-approve").className = tab === "approve" ? "primary" : ""; $("tab-list").className = tab === "list" ? "primary" : "";
+  $("tab-approve").setAttribute("aria-selected", String(tab === "approve"));
+  $("tab-list").setAttribute("aria-selected", String(tab === "list"));
 };
 $("tab-approve").onclick = () => show("approve");
 $("tab-list").onclick = () => show("list");

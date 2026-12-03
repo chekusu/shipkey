@@ -3,6 +3,8 @@
 // request (the approval page with its check code), and approving is one passkey touch. A stranger's request is never
 // mailed: anyone can ask under any name, and only the asking session shows its code.
 
+import { type MailParts, mailHtml, mailText } from "./brand";
+
 export interface Mailer {
   api: string;
   accountId: string;
@@ -21,7 +23,6 @@ export interface Notice {
   reason: string;           // why it waits (window over, manifest changed, ...)
 }
 
-const escape = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 // The approval page with the check code as its fragment, replacing any fragment the configured URL has.
 export function approvalLink(approveUrl: string, code: string): string {
@@ -37,19 +38,18 @@ export function approvalLink(approveUrl: string, code: string): string {
 export function noticeMessage(notice: Notice, approveUrl: string | null) {
   const subject = `Grant request from ${notice.env}`;
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
-  const lines = [
-    `The environment ${notice.env} asks for a grant again (${notice.reason}).`,
-    notice.note ? `Note: ${notice.note}` : "",
-    notice.requestedFrom ? `From: ${notice.requestedFrom}` : "",
-    "",
-    link ? "Open this link and approve with your passkey:" : `Check code: ${notice.code}`,
-    link ?? "",
-    "",
-    `Request ${notice.id}`
-  ].filter((line, i, all) => line || (i > 0 && all[i - 1]));
-  const text = lines.join("\n");
-  const html = `<p>${lines.map((line) => (link && line === link ? `<a href="${escape(link)}">${escape(link)}</a>` : escape(line))).join("<br>")}</p>`;
-  return { subject, text, html };
+  const parts: MailParts = {
+    preheader: `${notice.env} asks for a grant again (${notice.reason}). One passkey touch to approve.`,
+    eyebrow: "grant request",
+    title: `${notice.env} asks for a grant`,
+    intro: `An environment you approved before asks again: ${notice.reason}. Open the request and approve it with your passkey.`,
+    rows: [["Environment", notice.env], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
+    ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
+    code: notice.code,
+    outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",
+    footer: "shipkey grant issuer · this mail holds no key"
+  };
+  return { subject, text: mailText(parts), html: mailHtml(parts) };
 }
 
 // "sent", "off" (no mailer configured) or "failed_<status>". Never throws: a notice is a courtesy, not a step.
