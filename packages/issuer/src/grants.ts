@@ -26,6 +26,8 @@ import {
 } from "./crypto";
 import type { D1Database } from "./db";
 import { type Manifest, ManifestError, manifestHash } from "./manifest";
+import { type CloudflareIssuer, deleteCloudflareToken, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
+import { type Mailer, sendNotice } from "./notify";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
 export class HttpError extends Error {
@@ -47,6 +49,10 @@ export interface IssuerConfig {
   approveUrl?: string;                 // where the owner approves, shown to requesters
   anonymousTtlMs?: number;
   value: (service: string, key: string) => string | null;
+  cloudflare?: CloudflareIssuer | null; // mints the manifest's Cloudflare token when set
+  tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
+  mailer?: Mailer | null;               // approval notices
+  fetchImpl?: typeof fetch;
   now?: () => number;
 }
 
@@ -61,8 +67,10 @@ const CODE_TRIES = 5;
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
-export type Action = "approve" | "reject" | "revoke";
+export type Action = "approve" | "reject" | "revoke" | "list";
 export const ACTIONS: Action[] = ["approve", "reject", "revoke"];
+// The list of grants is behind a passkey too: it names every environment. Its challenge is bound to no grant.
+const LIST = { id: "*", env: "*" };
 
 interface GrantRow {
   id: string;
@@ -89,6 +97,10 @@ interface GrantRow {
   parts: string | null;
   ended_at: number | null;
   ended_by: string | null;
+  cf_token_id: string | null;
+  cf_account_id: string | null;
+  cf_deleted_at: number | null;
+  notified: string | null;
 }
 
 export function normalizeEnvName(value: unknown): string {
@@ -136,7 +148,10 @@ export class Issuer {
     this.db = config.db;
     this.now = config.now ?? Date.now;
     this.anonymousTtlMs = config.anonymousTtlMs ?? 30 * 60_000;
+    this.fetchImpl = config.fetchImpl ?? (((...args: Parameters<typeof fetch>) => fetch(...args)) as typeof fetch);
   }
+
+  private readonly fetchImpl: typeof fetch;
 
   private manifest(): Manifest {
     try {
@@ -171,6 +186,9 @@ export class Issuer {
       cloudflare: parts.cloudflare ?? null,
       tailscale: parts.tailscale ?? null,
       envKey: row.env_key,
+      notified: row.notified,
+      endedAt: iso(row.ended_at),
+      endedBy: row.ended_by,
       approveUrl: this.config.approveUrl ?? null
     };
   }
@@ -288,7 +306,14 @@ export class Issuer {
       `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key)
        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv ? "presented" : null).run();
-    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous }));
+    // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
+    // owner the check code).
+    const notified = anonymous ? "not_sent_anonymous" : await sendNotice(this.config.mailer ?? null, {
+      id, env, note, requestedFrom: from,
+      reason: keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
+    }, this.config.approveUrl ?? null, this.fetchImpl);
+    await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
+    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, notified }));
     return done();
   }
 
@@ -329,21 +354,49 @@ export class Issuer {
         parts.jwt = { audiences: manifest.jwt.audiences };
       } else parts.jwt = "not_configured";
     }
-    // Minted credentials (Cloudflare API tokens, Tailscale auth keys) are not issued by this version yet.
-    if (manifest.cloudflare.length) parts.cloudflare = "not_configured";
-    if (manifest.tailscale) parts.tailscale = "not_configured";
+    // Minted at the provider. A Cloudflare failure fails the claim (the grant stays approved, so the client tries
+    // again); a Tailscale failure only leaves the key out.
+    const cf = this.config.cloudflare ?? null;
+    let cloudflare: { id: string; value: string; missing: string[] } | null = null;
+    if (manifest.cloudflare.length) {
+      if (cf) {
+        try {
+          cloudflare = await mintCloudflareToken({ cf, name: `grant ${row.env} ${id}`, policies: manifest.cloudflare, expiresAt, fetchImpl: this.fetchImpl });
+        } catch (err) {
+          console.error(`grant ${id}: Cloudflare token failed: ${(err as Error).message}`);
+          throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token; try again");
+        }
+        parts.cloudflare = { tokenId: cloudflare.id, accountId: cf.accountId, missing: cloudflare.missing };
+      } else parts.cloudflare = "not_configured";
+    }
+    let tailscale: { id: string; value: string } | null = null;
+    if (manifest.tailscale) {
+      const ts = this.config.tailscale ?? null;
+      if (ts) {
+        try {
+          tailscale = await mintTailscaleKey({ ts, tags: manifest.tailscale.tags, expiresAt, now, description: `grant ${row.env}`, fetchImpl: this.fetchImpl });
+          parts.tailscale = { keyId: tailscale.id };
+        } catch (err) {
+          console.error(`grant ${id}: Tailscale key failed: ${(err as Error).message}`);
+          parts.tailscale = "failed";
+        }
+      } else parts.tailscale = "not_configured";
+    }
     const token = `cg_${randomB64(32)}`;
     const { meta } = await this.db.prepare(
-      `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?
+      `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?
        WHERE id = ? AND status = 'approved' AND renew_until > ?`
-    ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts), id, now).run();
+    ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts),
+      cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, id, now).run();
     row = await this.row(id);
     if (meta.changes !== 1) {
-      // Lost a race: collected or revoked meanwhile.
+      // Lost a race: collected or revoked meanwhile. What was minted for this answer is not handed out.
+      if (cloudflare) await deleteCloudflareToken({ cf: cf!, tokenId: cloudflare.id, fetchImpl: this.fetchImpl }).catch(() => {});
       if (row.status === "issued") throw new HttpError(409, "already_issued", "This grant was already collected; ask for a new one");
       return this.requesterView(row);
     }
-    console.log(JSON.stringify({ event: "grant_issued", grant: id, env: row.env, until: iso(expiresAt), gateway: Boolean(gatewayToken), jwt: Boolean(jwt) }));
+    console.log(JSON.stringify({ event: "grant_issued", grant: id, env: row.env, until: iso(expiresAt), gateway: Boolean(gatewayToken), jwt: Boolean(jwt), cloudflare: Boolean(cloudflare), tailscale: Boolean(tailscale) }));
+    const buckets = manifest.cloudflare.filter((policy) => policy.scope === "r2-bucket").map((policy) => policy.bucket!);
     return {
       ...this.requesterView(row),
       token,
@@ -353,10 +406,10 @@ export class Issuer {
       jwtToken: jwt,
       // The name existing clients read the JWT under (they hand it to a package registry).
       npmToken: jwt,
-      cloudflareToken: null,
-      cloudflareAccountId: null,
-      tailscaleAuthKey: null,
-      r2: null
+      cloudflareToken: cloudflare?.value ?? null,
+      cloudflareAccountId: cloudflare ? cf!.accountId : null,
+      tailscaleAuthKey: tailscale?.value ?? null,
+      r2: cloudflare && buckets.length ? await r2Credentials(cf!.accountId, cloudflare, buckets) : null
     };
   }
 
@@ -388,7 +441,9 @@ export class Issuer {
     const { results } = await this.db.prepare("SELECT * FROM grants WHERE status = 'pending' ORDER BY created_at DESC LIMIT 200").all<GrantRow>();
     const row = results.find((item) => sameString(normalizeCode(item.code), given));
     if (!row) throw new HttpError(404, "check_code_unknown", "No waiting request has this check code");
-    return this.view(row);
+    let manifest: Manifest | null = null;
+    try { manifest = this.manifest(); } catch { /* shown as missing */ }
+    return { ...this.view(row), manifest, manifestCurrent: manifest ? (await manifestHash(manifest)) === row.manifest_hash : false };
   }
 
   private pendingOnly(row: GrantRow): void {
@@ -414,16 +469,7 @@ export class Issuer {
       this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, ?, ?, ?)")
         .bind(challenge, nonce, action, id, now + CHALLENGE_TTL_MS)
     ]);
-    return {
-      grant: this.view(row),
-      publicKey: {
-        challenge,
-        rpId: this.config.rpId,
-        timeout: 120_000,
-        userVerification: "required",
-        allowCredentials: this.config.approvers.map((item) => ({ type: "public-key", id: item.id, transports: ["internal", "hybrid"] }))
-      }
-    };
+    return { grant: this.view(row), publicKey: this.assertionOptions(challenge) };
   }
 
   // Step 2: the signed assertion. The challenge is used up whether or not the signature verifies.
@@ -432,30 +478,8 @@ export class Issuer {
     if (action !== "revoke") this.pendingOnly(row);
     if (action === "approve") await this.requireCode(row, body?.code);
     const credential = body?.credential ?? (body as AssertionCredential);
-    let signed: string;
-    try {
-      signed = String(clientDataOf(credential).challenge ?? "");
-    } catch (err) {
-      throw new HttpError(400, "passkey_invalid", (err as Error).message);
-    }
-    const now = this.now();
-    const pending = await this.db.prepare(
-      "DELETE FROM challenges WHERE challenge = ? AND action = ? AND grant_id = ? AND expires_at > ? RETURNING nonce"
-    ).bind(signed, action, id, now).first<{ nonce: string }>();
-    if (!pending) throw new HttpError(400, "challenge_invalid", "Ask for a new passkey challenge");
-    let approver: Approver;
-    try {
-      approver = await verifyAssertion({
-        credential,
-        challenge: await actionChallenge(action, row, pending.nonce),
-        rpId: this.config.rpId,
-        origin: this.config.origin,
-        approvers: this.config.approvers
-      });
-    } catch (err) {
-      if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
-      throw err;
-    }
+    const nonce = await this.takeChallenge(credential, action, id);
+    const approver = await this.verify(credential, await actionChallenge(action, row, nonce));
     const by = `passkey:${approver.name || approver.id.slice(0, 12)}`;
     if (action === "reject") {
       await this.end(id, "pending", "rejected", by);
@@ -504,7 +528,9 @@ export class Issuer {
     ]);
     const revoked = updated.results.map((item) => item.id).sort();
     console.log(JSON.stringify({ event: "grants_revoked", env, by, grants: revoked }));
-    return { env, revoked };
+    // Their Cloudflare tokens go now; one that cannot be deleted stays pending and the sweep retries it.
+    const pending = await this.deleteMinted(`env = ? AND status = 'revoked'`, [env]);
+    return { env, revoked, cloudflarePending: pending };
   }
 
   // Values the grant may read. Its scope is the manifest's read.keys when it was issued; a name taken out of the
@@ -549,9 +575,105 @@ export class Issuer {
     return { keys: await Promise.all([...new Set(xs)].map(jwkOf)) };
   }
 
-  // Periodic upkeep: lapse stale requests, drop used-up challenges.
-  async sweep(): Promise<void> {
+  // Deletes the Cloudflare tokens of grants matching `where` that are not deleted yet; returns the ids that failed.
+  private async deleteMinted(where: string, params: unknown[]): Promise<string[]> {
+    const cf = this.config.cloudflare;
+    const { results } = await this.db.prepare(
+      `SELECT id, cf_token_id, cf_account_id FROM grants WHERE cf_token_id IS NOT NULL AND cf_deleted_at IS NULL AND (${where}) LIMIT 50`
+    ).bind(...params).all<{ id: string; cf_token_id: string; cf_account_id: string }>();
+    const failed: string[] = [];
+    for (const row of results) {
+      try {
+        if (!cf) throw new Error("no Cloudflare issuer token");
+        await deleteCloudflareToken({ cf: { ...cf, accountId: row.cf_account_id }, tokenId: row.cf_token_id, fetchImpl: this.fetchImpl });
+        await this.db.prepare("UPDATE grants SET cf_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
+      } catch (err) {
+        failed.push(row.id);
+        console.error(`grant ${row.id}: deleting its Cloudflare token failed: ${(err as Error).message}`);
+      }
+    }
+    return failed;
+  }
+
+  // Periodic upkeep: lapse stale requests, drop used-up challenges, delete the Cloudflare tokens of expired and
+  // revoked grants.
+  async sweep(): Promise<{ cloudflarePending: string[] }> {
     await this.lapse();
     await this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(this.now()).run();
+    return { cloudflarePending: await this.deleteMinted("status = 'revoked' OR expires_at <= ?", [this.now()]) };
+  }
+
+  // The grant list for the approval page, behind a passkey: step 1, the options.
+  async listOptions() {
+    if (!this.config.approvers.length) throw new HttpError(503, "no_approvers", "No approvers are configured");
+    const now = this.now();
+    const nonce = randomB64(32);
+    const challenge = await actionChallenge("list", { ...LIST, manifest_hash: "-" }, nonce);
+    await this.db.batch([
+      this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),
+      this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, 'list', '*', ?)")
+        .bind(challenge, nonce, now + CHALLENGE_TTL_MS)
+    ]);
+    return { publicKey: this.assertionOptions(challenge) };
+  }
+
+  // Step 2: the assertion; answers the grants of the last 30 days and the live ones, newest first.
+  async list(body: { credential?: AssertionCredential }) {
+    const credential = body?.credential ?? (body as AssertionCredential);
+    const nonce = await this.takeChallenge(credential, "list", "*");
+    await this.verify(credential, await actionChallenge("list", { ...LIST, manifest_hash: "-" }, nonce));
+    await this.lapse();
+    const now = this.now();
+    const { results } = await this.db.prepare(
+      "SELECT * FROM grants WHERE created_at > ? OR (status = 'issued' AND expires_at > ?) OR status IN ('pending', 'approved') ORDER BY created_at DESC LIMIT 200"
+    ).bind(now - 30 * DAY, now).all<GrantRow>();
+    let manifest: Manifest | null = null;
+    let hash: string | null = null;
+    try {
+      manifest = this.manifest();
+      hash = await manifestHash(manifest);
+    } catch { /* shown as missing */ }
+    return {
+      grants: results.map((row) => this.view(row)),
+      manifest,
+      manifestHash: hash,
+      signingPublicKey: this.config.signingKey?.x ?? null,
+      cloudflare: Boolean(this.config.cloudflare),
+      tailscale: Boolean(this.config.tailscale),
+      mail: Boolean(this.config.mailer?.to.length)
+    };
+  }
+
+  private assertionOptions(challenge: string) {
+    return {
+      challenge,
+      rpId: this.config.rpId,
+      timeout: 120_000,
+      userVerification: "required",
+      allowCredentials: this.config.approvers.map((item) => ({ type: "public-key", id: item.id, transports: ["internal", "hybrid"] }))
+    };
+  }
+
+  private async takeChallenge(credential: AssertionCredential, action: Action, grantId: string): Promise<string> {
+    let signed: string;
+    try {
+      signed = String(clientDataOf(credential).challenge ?? "");
+    } catch (err) {
+      throw new HttpError(400, "passkey_invalid", (err as Error).message);
+    }
+    const pending = await this.db.prepare(
+      "DELETE FROM challenges WHERE challenge = ? AND action = ? AND grant_id = ? AND expires_at > ? RETURNING nonce"
+    ).bind(signed, action, grantId, this.now()).first<{ nonce: string }>();
+    if (!pending) throw new HttpError(400, "challenge_invalid", "Ask for a new passkey challenge");
+    return pending.nonce;
+  }
+
+  private async verify(credential: AssertionCredential, challenge: string): Promise<Approver> {
+    try {
+      return await verifyAssertion({ credential, challenge, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
+    } catch (err) {
+      if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
+      throw err;
+    }
   }
 }

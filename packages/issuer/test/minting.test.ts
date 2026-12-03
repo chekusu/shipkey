@@ -1,0 +1,270 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import worker, { type Env } from "../src/index";
+import { ed25519Pkcs8, type Passkey, passkey, sqliteD1 } from "./helpers";
+
+const RP = "keys.test";
+const ORIGIN = "https://keys.test";
+const ACCOUNT = "0123456789abcdef0123456789abcdef";
+const MANIFEST = {
+  tokenHours: 12,
+  renewDays: 7,
+  gateway: { providers: ["openai"] },
+  cloudflare: [
+    { scope: "account", permissions: ["Workers Scripts Read", "Renamed Group"] },
+    { scope: "r2-bucket", bucket: "browser-profiles", permissions: ["Workers R2 Storage Bucket Item Read"] }
+  ],
+  tailscale: { tags: ["tag:agents"] }
+};
+
+let signing: { pem: string; x: string };
+let owner: Passkey;
+let stranger: Passkey;
+let db: ReturnType<typeof sqliteD1>;
+let manifest: unknown;
+let now: number;
+let calls: { method: string; url: string; body: any }[];
+let cloudflareDown: boolean;
+let tailscaleDown: boolean;
+let minted: number;
+const realNow = Date.now;
+const realFetch = globalThis.fetch;
+
+beforeAll(async () => {
+  signing = await ed25519Pkcs8();
+  owner = await passkey("ES256", RP, ORIGIN);
+  stranger = await passkey("Ed25519", RP, ORIGIN);
+});
+
+beforeEach(() => {
+  db = sqliteD1();
+  manifest = MANIFEST;
+  now = realNow();
+  Date.now = () => now;
+  calls = [];
+  cloudflareDown = false;
+  tailscaleDown = false;
+  minted = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    const method = init.method ?? "GET";
+    let body: any = init.body;
+    try { body = JSON.parse(String(init.body)); } catch { /* form or none */ }
+    calls.push({ method, url, body });
+    const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }), { headers: { "content-type": "application/json" } });
+    if (url.startsWith("https://cf.test/")) {
+      if (cloudflareDown) return new Response(JSON.stringify({ success: false, errors: [{ message: "down" }] }), { status: 503 });
+      if (url.endsWith("/tokens/permission_groups")) {
+        return ok([{ id: "pg-scripts", name: "Workers Scripts Read" }, { id: "pg-r2", name: "Workers R2 Storage Bucket Item Read" }]);
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") {
+        minted += 1;
+        return ok({ id: `cf-token-${minted}`, value: `cf-value-${minted}` });
+      }
+      if (/\/tokens\/cf-token-\d+$/.test(url) && method === "DELETE") return ok({ id: url.split("/").pop() });
+      if (url.endsWith("/email/sending/send")) return ok({});
+    }
+    if (url.startsWith("https://ts.test/")) {
+      if (tailscaleDown) return new Response("{}", { status: 500 });
+      if (url.endsWith("/oauth/token")) return new Response(JSON.stringify({ access_token: "ts-access" }));
+      if (url.endsWith("/tailnet/-/keys")) return new Response(JSON.stringify({ id: "ts-key-1", key: "tskey-auth-test" }));
+    }
+    return new Response("unexpected", { status: 599 });
+  }) as typeof fetch;
+});
+
+afterEach(() => {
+  Date.now = realNow;
+  globalThis.fetch = realFetch;
+});
+
+const env = (over: Partial<Env> = {}): Env => ({
+  DB: db,
+  GRANT_MANIFEST: manifest,
+  APPROVERS: [{ id: owner.id, name: "owner", publicKey: owner.publicKey }],
+  RP_ID: RP,
+  ISSUER_URL: "https://keys.test",
+  APPROVE_URL: "https://keys.test/",
+  GRANT_SIGNING_KEY: signing.pem,
+  CLOUDFLARE_API: "https://cf.test/client/v4",
+  CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+  CLOUDFLARE_ISSUER_TOKEN: "test-issuer-token",
+  TAILSCALE_API: "https://ts.test",
+  TAILSCALE_OAUTH_CLIENT_ID: "test-client",
+  TAILSCALE_OAUTH_CLIENT_SECRET: "test-secret",
+  NOTIFY_TO: "owner@example.com",
+  NOTIFY_FROM: "keys@example.com",
+  NOTIFY_EMAIL_TOKEN: "test-mail-token",
+  ...over
+});
+
+async function call(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; env?: Partial<Env> } = {}) {
+  const res = await worker.fetch(new Request(`https://keys.test${path}`, {
+    method,
+    headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.9", ...(opts.headers ?? {}) },
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
+  }), env(opts.env));
+  const text = await res.text();
+  let data: any = text;
+  try { data = JSON.parse(text); } catch { /* text */ }
+  return { status: res.status, data, headers: res.headers };
+}
+
+async function approved(name = "dev-env", headers: Record<string, string> = {}) {
+  const asked = await call("POST", "/grants", { body: { env: name }, headers });
+  const options = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
+  const done = await call("POST", `/grants/${asked.data.id}/approve`, { body: { code: asked.data.code, credential: await owner.sign(options.data.publicKey.challenge) } });
+  expect(done.status).toBe(200);
+  return { asked, envKey: done.data.envKeyValue as string };
+}
+
+const collect = (asked: { data: any }) => call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+
+async function revoke(id: string) {
+  const options = await call("POST", `/grants/${id}/revoke/options`, { body: {} });
+  return call("POST", `/grants/${id}/revoke`, { body: { credential: await owner.sign(options.data.publicKey.challenge) } });
+}
+
+describe("minted credentials", () => {
+  test("a grant carries a Cloudflare token, its R2 credentials and a Tailscale key, expiring with it", async () => {
+    const { asked } = await approved();
+    const got = await collect(asked);
+    expect(got.status).toBe(200);
+    expect(got.data).toMatchObject({
+      status: "issued",
+      cloudflareToken: "cf-value-1",
+      cloudflareAccountId: ACCOUNT,
+      tailscaleAuthKey: "tskey-auth-test",
+      cloudflare: { tokenId: "cf-token-1", accountId: ACCOUNT, missing: ["Renamed Group"] },
+      tailscale: { keyId: "ts-key-1" }
+    });
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cf-value-1")));
+    expect(got.data.r2).toEqual({
+      endpoint: `https://${ACCOUNT}.r2.cloudflarestorage.com`,
+      buckets: ["browser-profiles"],
+      accessKeyId: "cf-token-1",
+      secretAccessKey: [...digest].map((b) => b.toString(16).padStart(2, "0")).join("")
+    });
+
+    const create = calls.find((c) => c.method === "POST" && c.url.endsWith(`/accounts/${ACCOUNT}/tokens`))!;
+    expect(create.body.name).toBe(`grant dev-env ${asked.data.id}`);
+    expect(create.body.expires_on).toBe(new Date(now + 12 * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    expect(create.body.policies).toEqual([
+      { effect: "allow", permission_groups: [{ id: "pg-scripts" }], resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: "*" } },
+      { effect: "allow", permission_groups: [{ id: "pg-r2" }], resources: { [`com.cloudflare.edge.r2.bucket.${ACCOUNT}_default_browser-profiles`]: "*" } }
+    ]);
+    const tsKey = calls.find((c) => c.url.endsWith("/tailnet/-/keys"))!;
+    expect(tsKey.body.capabilities.devices.create).toEqual({ reusable: true, ephemeral: true, preauthorized: true, tags: ["tag:agents"] });
+    expect(tsKey.body.expirySeconds).toBe(12 * 3600);
+  });
+
+  test("Cloudflare down: the claim fails and can be retried; Tailscale down: the key is left out", async () => {
+    const { asked } = await approved();
+    cloudflareDown = true;
+    const failed = await collect(asked);
+    expect(failed.status).toBe(502);
+    expect(failed.data.error).toBe("cloudflare_failed");
+    cloudflareDown = false;
+    tailscaleDown = true;
+    const got = await collect(asked);
+    expect(got.data).toMatchObject({ status: "issued", cloudflareToken: "cf-value-1", tailscaleAuthKey: null, tailscale: "failed" });
+  });
+
+  test("without the issuer secrets the grant says what it lacks", async () => {
+    const { asked } = await approved();
+    const got = await call("GET", `/grants/${asked.data.id}`, {
+      headers: { "x-grant-claim": asked.data.claim },
+      env: { CLOUDFLARE_ISSUER_TOKEN: "", TAILSCALE_OAUTH_CLIENT_SECRET: "" }
+    });
+    expect(got.data).toMatchObject({ status: "issued", cloudflareToken: null, r2: null, cloudflare: "not_configured", tailscale: "not_configured" });
+  });
+
+  test("revoking deletes the Cloudflare token; a failed delete is retried by the sweep", async () => {
+    const { asked } = await approved();
+    await collect(asked);
+    cloudflareDown = true;
+    const res = await revoke(asked.data.id);
+    expect(res.data).toMatchObject({ revoked: [asked.data.id], cloudflarePending: [asked.data.id] });
+    cloudflareDown = false;
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url.split("/").pop())).toContain("cf-token-1");
+    const deletes = calls.filter((c) => c.method === "DELETE").length;
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE").length).toBe(deletes);
+  });
+
+  test("the sweep deletes the tokens of expired grants, once", async () => {
+    const { asked } = await approved();
+    await collect(asked);
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(0);
+    now += 12 * 3600_000;
+    await worker.scheduled({}, env());
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("notices", () => {
+  test("an environment approved before mails the owner, without the check code; a stranger does not", async () => {
+    const { envKey } = await approved("known-env");
+    expect(calls.filter((c) => c.url.endsWith("/email/sending/send"))).toHaveLength(0);
+    manifest = { ...MANIFEST, tokenHours: 6 };
+    const again = await call("POST", "/grants", { body: { env: "known-env", note: "session 1234" }, headers: { "x-cloud-env-key": envKey } });
+    expect(again.data).toMatchObject({ status: "pending", anonymous: false, notified: "sent" });
+    const mail = calls.find((c) => c.url.endsWith("/email/sending/send"))!;
+    expect(mail.url).toBe(`https://cf.test/client/v4/accounts/${ACCOUNT}/email/sending/send`);
+    expect(mail.body).toMatchObject({ from: { address: "keys@example.com" }, to: ["owner@example.com"], subject: "Grant request from known-env" });
+    expect(mail.body.text).toContain("https://keys.test/");
+    expect(mail.body.text).toContain("session 1234");
+    const code = again.data.code as string;
+    expect(mail.body.text).not.toContain(code);
+    expect(mail.body.html).not.toContain(code);
+
+    const stranger = await call("POST", "/grants", { body: { env: "new-env" } });
+    expect(stranger.data.notified).toBe("not_sent_anonymous");
+    expect(calls.filter((c) => c.url.endsWith("/email/sending/send"))).toHaveLength(1);
+  });
+});
+
+describe("the grant list", () => {
+  test("needs an approver's passkey, once per challenge", async () => {
+    const { asked } = await approved("listed-env");
+    const options = await call("POST", "/admin/list/options");
+    expect(options.status).toBe(200);
+    const bad = await call("POST", "/admin/list", { body: { credential: await stranger.sign(options.data.publicKey.challenge) } });
+    expect(bad.status).toBe(401);
+    const used = await call("POST", "/admin/list", { body: { credential: await owner.sign(options.data.publicKey.challenge) } });
+    expect(used.status).toBe(400);
+    const fresh = await call("POST", "/admin/list/options");
+    const list = await call("POST", "/admin/list", { body: { credential: await owner.sign(fresh.data.publicKey.challenge) } });
+    expect(list.status).toBe(200);
+    expect(list.data.grants.map((g: any) => g.id)).toEqual([asked.data.id]);
+    expect(list.data).toMatchObject({ signingPublicKey: signing.x, cloudflare: true, tailscale: true, mail: true });
+    expect(list.data.grants[0].code).toBeUndefined();
+    // A list challenge does not approve anything.
+    const other = await call("POST", "/grants", { body: { env: "other" } });
+    const listChallenge = (await call("POST", "/admin/list/options")).data.publicKey.challenge;
+    const misuse = await call("POST", `/grants/${other.data.id}/approve`, { body: { code: other.data.code, credential: await owner.sign(listChallenge) } });
+    expect(misuse.status).toBe(400);
+  });
+
+  test("find shows what the request would be granted", async () => {
+    const asked = await call("POST", "/grants", { body: { env: "find-me" } });
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data).toMatchObject({ id: asked.data.id, manifestCurrent: true, manifest: { gateway: { providers: ["openai"] } } });
+    manifest = { ...MANIFEST, tokenHours: 1 };
+    expect((await call("POST", "/approvals/find", { body: { code: asked.data.code } })).data.manifestCurrent).toBe(false);
+  });
+});
+
+describe("pages", () => {
+  test("the approval page is self-contained and never framed", async () => {
+    const res = await call("GET", "/");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const csp = res.headers.get("content-security-policy")!;
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.data).toContain("navigator.credentials.get");
+    expect((await call("GET", "/healthz")).data).toEqual({ ok: true, service: "shipkey-issuer" });
+  });
+});

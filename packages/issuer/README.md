@@ -46,7 +46,10 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /approvals/find` | `{"code"}` → the waiting request with that check code. |
 | `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). |
 | `POST /grants/<id>/<approve\|reject\|revoke>` | `{"code", "credential"}`: the assertion. Approving returns `envKeyValue` once. |
+| `GET /` | The approval page: type a check code, approve or reject with a passkey; list grants and revoke. |
+| `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
 | `GET /register` | A page that creates an approver passkey and shows what to add to `APPROVERS`. |
+| `GET /healthz` | Says the issuer is up. |
 
 ## Configuration
 
@@ -60,7 +63,10 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). |
 | `GRANT_PREVIOUS_PUBLIC_KEYS` | Public keys still published during a rotation. |
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
-| `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER` | Optional. |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
+| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
+| `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
+| `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 
 ### The manifest
@@ -76,8 +82,27 @@ Paths are relative to `BASE_PATH` (default: the root).
 ```
 
 An approval signs the manifest's hash. Editing it means every environment is approved again, which is the point:
-nobody gets more than what was approved. `cloudflare` and `tailscale` sections are accepted and hashed, but minting
-those credentials is not part of this version (the grant reports them as `not_configured`).
+nobody gets more than what was approved.
+
+```jsonc
+  // an account API token with these permission groups (by name), expiring with the grant
+  "cloudflare": [
+    { "scope": "account", "permissions": ["Workers Scripts Read"] },
+    { "scope": "zones", "permissions": ["DNS Read"] },
+    { "scope": "r2-bucket", "bucket": "my-bucket", "permissions": ["Workers R2 Storage Bucket Item Read"] }
+  ],
+  // an ephemeral, pre-approved, reusable auth key with these tags
+  "tailscale": { "tags": ["tag:agents"] }
+```
+
+Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
+expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
+
+### Notices
+
+When an environment that was approved before has to be approved again (its window is over, or the manifest changed),
+the owner gets an email naming it, with a link to the approval page. It never carries the check code. A stranger's
+request mails nobody: anyone can ask, and the session that asked shows its owner the code.
 
 ### Values
 
@@ -97,7 +122,5 @@ from both. The public key of the current one is `x` in `/jwks.json`.
 
 ## Planned
 
-- An approval page (find by check code, approve, reject, revoke, list).
-- Minting Cloudflare API tokens and Tailscale auth keys with a grant.
 - CI credentials for GitHub Actions: a workflow presents its OIDC token and gets credentials limited to its
   repository, branch and environment, with no stored secret.

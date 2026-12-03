@@ -11,11 +11,14 @@
 //   POST {base}/grants/<id>/<action>/options    WebAuthn options for approve | reject | revoke ({"code"} to approve)
 //   POST {base}/grants/<id>/<action>            {"code", "credential"}: the passkey assertion
 //   GET  {base}/register                        a page that creates an approver passkey (adds nothing by itself)
+//   GET  {base}/                                the approval page
+//   POST {base}/admin/list[/options]            every grant, behind a passkey
 
 import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { normalizeManifest } from "./manifest";
+import { approvalPage } from "./page";
 import { registerPage } from "./register";
 import { parseApprovers } from "./webauthn";
 
@@ -34,10 +37,28 @@ export interface Env {
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+  CLOUDFLARE_API?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_ISSUER_TOKEN?: string;       // secret: "API Tokens Write", mints the manifest's Cloudflare token
+  TAILSCALE_API?: string;
+  TAILSCALE_OAUTH_CLIENT_ID?: string;     // secret
+  TAILSCALE_OAUTH_CLIENT_SECRET?: string; // secret
+  NOTIFY_TO?: unknown;                    // who is mailed about requests (list or comma separated)
+  NOTIFY_FROM?: string;
+  NOTIFY_FROM_NAME?: string;
+  NOTIFY_EMAIL_TOKEN?: string;            // secret: may send email for NOTIFY_FROM's domain
   [binding: string]: unknown;
 }
 
 const MAX_BODY = 64 * 1024;
+// Pages are self-contained: inline script and style, calls to this origin only, never framed.
+const PAGE_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff"
+};
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -82,6 +103,7 @@ function signingKey(text: string | undefined): Promise<SigningKey | null> {
 
 export async function issuerFor(env: Env): Promise<Issuer> {
   const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
+  const cloudflareApi = String(env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4").replace(/\/$/, "");
   return new Issuer({
     db: env.DB,
     manifest: () => normalizeManifest(env.GRANT_MANIFEST),
@@ -94,6 +116,15 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     gatewayAudience: env.GATEWAY_AUDIENCE || undefined,
     approveUrl: env.APPROVE_URL || undefined,
     anonymousTtlMs: Number(env.ANONYMOUS_TTL_MINUTES) > 0 ? Number(env.ANONYMOUS_TTL_MINUTES) * 60_000 : undefined,
+    cloudflare: env.CLOUDFLARE_ISSUER_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_ISSUER_TOKEN }
+      : null,
+    tailscale: env.TAILSCALE_OAUTH_CLIENT_ID && env.TAILSCALE_OAUTH_CLIENT_SECRET
+      ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
+      : null,
+    mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
+      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO) }
+      : null,
     value: (service, key) => {
       const value = env[valueBinding(service, key)];
       return typeof value === "string" ? value : null;
@@ -134,15 +165,12 @@ async function route(request: Request, env: Env): Promise<Response> {
   const path = url.pathname.slice(base.length) || "/";
   const method = request.method;
 
-  if (path === "/" || path === "/healthz") return json(200, { ok: true, service: "shipkey-issuer" });
+  if (path === "/healthz") return json(200, { ok: true, service: "shipkey-issuer" });
+  if (path === "/" && method === "GET") {
+    return new Response(approvalPage(base, env.RP_NAME || "Grants"), { headers: PAGE_HEADERS });
+  }
   if (path === "/register" && method === "GET") {
-    return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"
-      }
-    });
+    return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), { headers: PAGE_HEADERS });
   }
   const issuer = await issuerFor(env);
 
@@ -161,6 +189,14 @@ async function route(request: Request, env: Env): Promise<Response> {
     // The check code is the only thing standing between a stranger and a request's details: guessing is throttled.
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
     return json(200, await issuer.findByCode((await body(request)).code));
+  }
+  if (path === "/admin/list/options" && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.listOptions());
+  }
+  if (path === "/admin/list" && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.list(await body(request)));
   }
   let match = path.match(/^\/grants\/([^/]+)$/);
   if (match && method === "GET") {
@@ -202,6 +238,7 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
-    await (await issuerFor(env)).sweep();
+    const { cloudflarePending } = await (await issuerFor(env)).sweep();
+    if (cloudflarePending.length) console.error(`issuer: Cloudflare tokens still to delete: ${cloudflarePending.join(", ")}`);
   }
 };
