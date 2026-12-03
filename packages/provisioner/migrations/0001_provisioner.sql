@@ -7,6 +7,7 @@ CREATE TABLE requests (
   secret_name TEXT NOT NULL,
   providers TEXT NOT NULL,          -- JSON list
   days INTEGER NOT NULL,
+  audience TEXT,                    -- "aud" of the token, fixed when asked (part of the approved plan)
   plan_hash TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
   requested_by TEXT NOT NULL,       -- the environment whose grant token asked
@@ -36,6 +37,13 @@ CREATE TABLE tokens (
 );
 CREATE INDEX tokens_revoked ON tokens (revoked_at, expires_at);
 CREATE INDEX tokens_target ON tokens (worker, secret_name);
+
+-- One approval at a time per Worker and secret: two running at once would each revoke the other's token.
+CREATE TABLE locks (
+  target TEXT PRIMARY KEY,          -- <worker>/<secret name>
+  request_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 
 -- One-time passkey challenges, bound to an action and its target.
 CREATE TABLE challenges (

@@ -149,6 +149,38 @@ describe("provisioner", () => {
     expect(calls.some((c) => c.url.includes("/secrets"))).toBe(false);
   });
 
+  test("the approved plan is what runs: configuration changed since the request cannot widen or redirect it", async () => {
+    const a = (await ask({ worker: "acme-app" })).data;
+    // The audience changes: the token still carries the one that was asked for and approved.
+    const options = await call("POST", "/actions/options", { action: "approve", code: a.code });
+    const credential = await owner.sign(options.data.publicKey.challenge);
+    const done = await call("POST", "/actions/act", { action: "approve", code: a.code, credential }, {}, { GATEWAY_AUDIENCE: "other.test" });
+    expect(done.data.request.status).toBe("approved");
+    const put = calls.find((c) => c.url.includes("/secrets"))!;
+    expect(await verifyGrantToken(put.body.text, [signing.x], Date.now(), "gw.test")).not.toBeNull();
+    // The Worker became protected: no approval, no write.
+    const b = (await ask({ worker: "acme-app" })).data;
+    expect((await call("POST", "/actions/options", { action: "approve", code: b.code }, {}, { PROTECTED_WORKERS: "acme-app" })).status).toBe(403);
+    const opts = await call("POST", "/actions/options", { action: "approve", code: b.code });
+    const signed = await owner.sign(opts.data.publicKey.challenge);
+    expect((await call("POST", "/actions/act", { action: "approve", code: b.code, credential: signed }, {}, { PROTECTED_WORKERS: "acme-app" })).status).toBe(403);
+    expect(calls.filter((c) => c.url.includes("/secrets"))).toHaveLength(1);
+  });
+
+  test("one approval at a time per Worker and secret", async () => {
+    const a = (await ask()).data;
+    db.sqlite.query("INSERT INTO locks (target, request_id, expires_at) VALUES ('acme-app/GATEWAY_TOKEN', 'pr-other', ?)").run(Date.now() + 60_000);
+    const busy = await decide("approve", { code: a.code });
+    expect(busy.status).toBe(409);
+    expect(busy.data.error).toBe("busy");
+    expect(calls.some((c) => c.url.includes("/secrets"))).toBe(false);
+    // A stale lock does not block for ever; the request stays pending until then.
+    db.sqlite.query("UPDATE locks SET expires_at = 0").run();
+    expect((await call("GET", `/requests/${a.request.id}`)).data.status).toBe("pending");
+    expect((await decide("approve", { code: a.code })).data.request.status).toBe("approved");
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM locks").get()).toEqual({ n: 0 });
+  });
+
   test("reject, list, lapse, and the public endpoints", async () => {
     const a = (await ask()).data;
     expect((await decide("reject", { code: a.code })).data.request.status).toBe("rejected");

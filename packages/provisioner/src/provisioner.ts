@@ -54,6 +54,7 @@ const TOKEN_ID = /^pg-[a-f0-9]{20}$/;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PENDING_MS = 24 * 3600_000;
 const CHALLENGE_MS = 5 * 60_000;
+const LOCK_MS = 2 * 60_000;
 
 export function requestCode(): string {
   let chars = "";
@@ -90,7 +91,7 @@ const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Dat
 
 interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
-  plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
+  audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
   decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null;
 }
 
@@ -105,7 +106,8 @@ export class Provisioner {
   private get db() { return this.config.db; }
 
   private plan(row: RequestRow): Plan {
-    return { product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days, audience: this.config.audience ?? null };
+    // The plan as asked and approved: never today's configuration.
+    return { product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days, audience: row.audience ?? null };
   }
 
   private view(row: RequestRow) {
@@ -146,13 +148,13 @@ export class Provisioner {
     const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
-      plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
+      audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
       decided_at: null, decided_by: null, token_gid: null, error: null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, plan_hash, note, requested_by, status, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, row.plan_hash, note, asker.env, now, row.expires_at).run();
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at).run();
     await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
@@ -186,6 +188,7 @@ export class Provisioner {
     if (action === "approve" || action === "reject") {
       const row = await this.byCode(body?.code);
       if (row.status !== "pending" || row.expires_at <= this.now()) throw new HttpError(409, "not_pending", "This request is no longer waiting");
+      if (action === "approve") await this.checkPlan(row);
       target = row.id;
       hash = row.plan_hash;
     } else if (action === "revoke") {
@@ -273,8 +276,34 @@ export class Provisioner {
     }
   }
 
-  // Signs the token, records its id, writes it into the Worker, then revokes the token it replaces.
+  // What may have changed since the request was made: the Worker may have become protected, a provider may no longer
+  // be offered, and the stored plan must still be the one its hash (and so the passkey) covers.
+  private async checkPlan(row: RequestRow) {
+    const plan = this.plan(row);
+    if (this.config.protectedWorkers.includes(plan.worker)) throw new HttpError(403, "worker_protected", "That Worker is not provisioned here");
+    const gone = plan.providers.filter((p) => !this.config.providers.includes(p));
+    if (gone.length) throw new HttpError(409, "provider_not_offered", `No longer offered: ${gone.join(", ")}`);
+    if (plan.days > this.config.maxDays) throw new HttpError(409, "bad_days", `days: 1-${this.config.maxDays}`);
+    if (!sameString(await planHash(plan), row.plan_hash)) throw new HttpError(409, "plan_changed", "The stored plan does not match its approval");
+  }
+
+  // Signs the token, records its id, writes it into the Worker, then revokes the token it replaces. One at a time per
+  // Worker and secret.
   private async execute(row: RequestRow, approver: string) {
+    await this.checkPlan(row);
+    const target = `${row.worker}/${row.secret_name}`;
+    const now0 = this.now();
+    await this.db.prepare("DELETE FROM locks WHERE target = ? AND expires_at <= ?").bind(target, now0).run();
+    const locked = await this.db.prepare("INSERT OR IGNORE INTO locks (target, request_id, expires_at) VALUES (?, ?, ?)").bind(target, row.id, now0 + LOCK_MS).run();
+    if (!locked.meta.changes) throw new HttpError(409, "busy", "Another approval for this Worker and secret is running; try again in a minute");
+    try {
+      return await this.executeLocked(row, approver);
+    } finally {
+      await this.db.prepare("DELETE FROM locks WHERE target = ? AND request_id = ?").bind(target, row.id).run();
+    }
+  }
+
+  private async executeLocked(row: RequestRow, approver: string) {
     const key = this.config.signingKey;
     const cf = this.config.cloudflare;
     if (!key) throw new HttpError(503, "signing_not_configured", "The provisioner has no signing key");
