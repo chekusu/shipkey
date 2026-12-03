@@ -38,6 +38,7 @@ export interface Env {
   NOTIFY_EMAIL_TOKEN?: string;           // secret
   NOTIFY_FROM?: string;
   NOTIFY_FROM_NAME?: string;
+  NOTIFY_LOCALE?: string;                // "zh" for notices in Chinese (default English)
   NOTIFY_TO?: unknown;
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
@@ -90,7 +91,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
   try {
     const to = list(env.NOTIFY_TO);
     const mailer: Mailer | null = env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
-      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to }
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: env.NOTIFY_LOCALE === "zh" ? "zh" : "en" }
       : null;
     const maxDays = Number(env.MAX_DAYS || 365);
     config = {

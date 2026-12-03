@@ -3,7 +3,42 @@
 // lists every grant (behind a passkey too) and revokes an environment. The page holds no session: every action is its
 // own passkey assertion.
 
-import { PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+
+const TEXT = {
+  en: {
+    label: "grant issuer", tab_approve: "Approve", tab_grants: "Grants", approve_title: "Approve a request",
+    approve_lead: "Open the link the session or the notice gives you, or type the check code the session shows.",
+    req_eyebrow: "grant request", new_env: "new environment", known_env: "approved before",
+    k_asked_for: "Asked for", k_note: "Note", k_from: "From", k_asked: "Asked", k_grants: "Grants", k_manifest: "Manifest",
+    manifest_changed: "changed since this request: it must ask again",
+    approve_hint: "Your passkey signs this request and exactly these permissions; it cannot approve anything else.",
+    grants_title: "Grants", grants_lead: "Every environment and what it holds. Revoking ends its grants and its environment key at once.",
+    show_grants: "Show grants with passkey", hours: "{h} h at a time, renewing without you for {d} days", g_gateway: "Model gateway",
+    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
+    done: "{env}: {status}.", done_ok: "{env}: {status}. The session picks it up by itself.",
+    envkey_title: "Environment key \u2014 shown only now.",
+    envkey_how: "Store it as this environment's network secret for {host} with header x-cloud-env-key. New containers renew with it.",
+    th_env: "Environment", th_status: "Status", th_until: "Until", confirm_revoke: "Revoke every grant of {env} and its environment key?",
+    cf_pending: "Cloudflare token pending"
+  },
+  zh: {
+    label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
+    approve_lead: "打开会话或通知邮件里的链接，或输入会话显示的核对码。",
+    req_eyebrow: "授权申请", new_env: "新环境", known_env: "之前批准过",
+    k_asked_for: "申请的名称", k_note: "备注", k_from: "来源", k_asked: "申请时间", k_grants: "授予", k_manifest: "清单",
+    manifest_changed: "申请之后清单变了，需要重新申请",
+    approve_hint: "passkey 只签这一个申请和上面这些权限，不能拿去批准别的。",
+    grants_title: "授权列表", grants_lead: "所有环境和它们拿到的东西。吊销会立刻结束它的授权和环境密钥。",
+    show_grants: "用 passkey 查看", hours: "每次 {h} 小时，{d} 天内自动续期，不用你再批", g_gateway: "模型网关",
+    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
+    done: "{env}：{status}。", done_ok: "{env}：{status}。会话会自己领取。",
+    envkey_title: "环境密钥，只显示这一次。",
+    envkey_how: "把它存成这个环境的 network secret：host 填 {host}，header 填 x-cloud-env-key。新容器靠它自动续期。",
+    th_env: "环境", th_status: "状态", th_until: "到期", confirm_revoke: "吊销 {env} 的所有授权和它的环境密钥？",
+    cf_pending: "Cloudflare token 待删除"
+  }
+};
 
 export function approvalPage(base: string, title: string): string {
   const config = JSON.stringify({ base, title }).replace(/</g, "\\u003c");
@@ -14,34 +49,34 @@ ${pageHead("Grants")}
 </head>
 <body>
 <main>
-${topBar("grant issuer")}
+${topBar("label")}
 
 <div class="tabs" role="tablist">
-  <button id="tab-approve" role="tab" aria-selected="true">Approve</button>
-  <button id="tab-list" role="tab" aria-selected="false">Grants</button>
+  <button id="tab-approve" role="tab" aria-selected="true" data-i18n="tab_approve"></button>
+  <button id="tab-list" role="tab" aria-selected="false" data-i18n="tab_grants"></button>
 </div>
 
 <section id="approve">
   <div id="lookup">
     <p class="prompt">cloud-keys ensure</p>
-    <h1>Approve a request</h1>
-    <p class="lead">Open the link the session or the notice gives you, or type the check code the session shows.</p>
+    <h1 data-i18n="approve_title"></h1>
+    <p class="lead" data-i18n="approve_lead"></p>
     <div class="card">
-      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button>Look up</button></form>
+      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button data-i18n="look_up"></button></form>
     </div>
   </div>
 
   <div id="request" class="card" hidden>
     <div class="head-row">
-      <span class="prompt">grant request</span><span id="known" class="badge"></span>
+      <span class="prompt" data-i18n="req_eyebrow"></span><span id="known" class="badge"></span>
     </div>
     <p class="subject" id="env"></p>
     <dl class="kv" id="details"></dl>
     <div class="actions">
-      <button id="yes" class="go">Approve with passkey</button>
-      <button id="no" class="danger">Reject</button>
+      <button id="yes" class="go" data-i18n="approve_passkey"></button>
+      <button id="no" class="danger" data-i18n="reject"></button>
     </div>
-    <p class="hint">Your passkey signs this request and exactly these permissions; it cannot approve anything else.</p>
+    <p class="hint" data-i18n="approve_hint"></p>
   </div>
 
   <div id="result"></div>
@@ -49,10 +84,10 @@ ${topBar("grant issuer")}
 
 <section id="list" hidden>
   <p class="prompt">grants --all</p>
-  <h1>Grants</h1>
-  <p class="lead">Every environment and what it holds. Revoking ends its grants and its environment key at once.</p>
+  <h1 data-i18n="grants_title"></h1>
+  <p class="lead" data-i18n="grants_lead"></p>
   <div class="card">
-    <button id="load" class="go">Show grants with passkey</button>
+    <button id="load" class="go" data-i18n="show_grants"></button>
     <div id="grants"></div>
   </div>
 </section>
@@ -61,6 +96,7 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
+${i18nScript(TEXT)}
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
@@ -100,15 +136,15 @@ function chips(items) {
 
 // What the grant gives: one group per kind of credential, the items as chips.
 function grantsOf(m) {
-  if (!m) return el("span", "muted", "(the manifest is unavailable)");
+  if (!m) return el("span", "muted", t("no_manifest"));
   const box = el("div", "groups");
   const group = (label, items) => { const row = el("div"); row.append(el("div", "group-label", label), chips(items)); box.append(row); };
-  box.append(el("div", "", m.tokenHours + " h at a time, renewing without you for " + m.renewDays + " days"));
-  if (m.gateway) group("Model gateway", m.gateway.providers);
-  if (m.jwt) group("JWT for", m.jwt.audiences);
-  for (const p of m.cloudflare || []) group("Cloudflare " + p.scope + (p.bucket ? " " + p.bucket : ""), p.permissions);
-  if (m.tailscale) group("Tailscale", m.tailscale.tags);
-  for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group("Reads " + svc, keys);
+  box.append(el("div", "", t("hours", { h: m.tokenHours, d: m.renewDays })));
+  if (m.gateway) group(t("g_gateway"), m.gateway.providers);
+  if (m.jwt) group(t("g_jwt"), m.jwt.audiences);
+  for (const p of m.cloudflare || []) group(t("g_cloudflare", { scope: p.scope + (p.bucket ? " " + p.bucket : "") }), p.permissions);
+  if (m.tailscale) group(t("g_tailscale"), m.tailscale.tags);
+  for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group(t("g_reads", { svc }), keys);
   return box;
 }
 
@@ -131,16 +167,16 @@ $("find").onsubmit = async (event) => {
     current = await api("/approvals/find", { code: $("code").value });
     $("env").textContent = current.env;
     const known = $("known");
-    known.textContent = current.anonymous ? "new environment" : "approved before";
+    known.textContent = t(current.anonymous ? "new_env" : "known_env");
     known.className = "badge " + (current.anonymous ? "warn" : "ok");
     rows($("details"), [
-      ["Asked for", current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
-      ["Note", current.note],
-      ["From", current.requestedFrom],
-      ["Asked", when(current.createdAt)],
-      ["Check code", el("span", "mono", $("code").value.toUpperCase())],
-      ["Grants", grantsOf(current.manifest)],
-      ["Manifest", current.manifestCurrent ? null : "changed since this request: it must ask again"]
+      [t("k_asked_for"), current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
+      [t("k_note"), current.note],
+      [t("k_from"), current.requestedFrom],
+      [t("k_asked"), when(current.createdAt)],
+      [t("code_label"), el("span", "mono", $("code").value.toUpperCase())],
+      [t("k_grants"), grantsOf(current.manifest)],
+      [t("k_manifest"), current.manifestCurrent ? null : t("manifest_changed")]
     ]);
     $("yes").disabled = $("no").disabled = !current.manifestCurrent;
     $("lookup").hidden = true;
@@ -157,16 +193,16 @@ async function act(action) {
     $("request").hidden = true;
     const box = $("result"); box.replaceChildren();
     const ok = done.status === "approved" || done.status === "issued";
-    box.append(el("div", "notice " + (ok ? "ok" : ""), current.env + ": " + done.status + (ok ? ". The session picks it up by itself." : ".")));
+    box.append(el("div", "notice " + (ok ? "ok" : ""), t(ok ? "done_ok" : "done", { env: current.env, status: status(done.status) })));
     if (done.envKeyValue) {
       const secret = el("div", "secret");
-      secret.append(el("p", "", "Environment key — shown only now."));
+      secret.append(el("p", "", t("envkey_title")));
       secret.append(el("pre", "", done.envKeyValue));
-      const copy = el("button", "small", "Copy");
-      copy.onclick = () => navigator.clipboard.writeText(done.envKeyValue).then(() => { copy.textContent = "Copied"; });
+      const copy = el("button", "small", t("copy"));
+      copy.onclick = () => navigator.clipboard.writeText(done.envKeyValue).then(() => { copy.textContent = t("copied"); });
       secret.append(copy);
       const how = el("p", "hint");
-      how.append("Store it as this environment's network secret for ", el("code", "", location.host), " with header ", el("code", "", "x-cloud-env-key"), ". New containers renew with it.");
+      how.textContent = t("envkey_how", { host: location.host });
       secret.append(how);
       box.append(secret);
     }
@@ -175,10 +211,11 @@ async function act(action) {
     notice($("result"), err.message, "bad");
   }
 }
+langListeners.push(() => { if (current && !$("request").hidden) $("find").requestSubmit(); });
 $("yes").onclick = () => act("approve");
 $("no").onclick = () => act("reject");
 
-const statusBadge = (s) => el("span", "badge " + ({ issued: "ok", approved: "ok", pending: "warn", revoked: "bad", rejected: "bad" }[s] || ""), s);
+const statusBadge = (s) => el("span", "badge " + ({ issued: "ok", approved: "ok", pending: "warn", revoked: "bad", rejected: "bad" }[s] || ""), status(s));
 
 $("load").onclick = async () => {
   const box = $("grants");
@@ -188,7 +225,7 @@ $("load").onclick = async () => {
     $("load").hidden = true;
     const wrap = el("div", "table-wrap");
     const table = el("table");
-    table.innerHTML = "<tr><th>Environment</th><th>Status</th><th>Until</th><th></th></tr>";
+    const head = table.insertRow(); for (const h of ["th_env", "th_status", "th_until", ""]) head.append(el("th", "", h ? t(h) : ""));
     for (const g of data.grants) {
       const tr = el("tr");
       const name = el("td"); name.append(el("div", "mono", g.env), el("div", "muted mono tiny", g.id));
@@ -196,14 +233,14 @@ $("load").onclick = async () => {
       tr.append(name, status, el("td", "muted", when(g.expiresAt || g.renewUntil)));
       const td = el("td");
       if (g.status === "issued" || g.status === "approved") {
-        const b = el("button", "danger small", "Revoke");
+        const b = el("button", "danger small", t("revoke"));
         b.onclick = async () => {
-          if (!confirm("Revoke every grant of " + g.env + " and its environment key?")) return;
+          if (!confirm(t("confirm_revoke", { env: g.env }))) return;
           try {
             const options = await api("/grants/" + g.id + "/revoke/options");
             const done = await api("/grants/" + g.id + "/revoke", { credential: await sign(options) });
             b.replaceWith(statusBadge("revoked"));
-            if (done.cloudflarePending && done.cloudflarePending.length) td.append(el("div", "muted", "Cloudflare token pending"));
+            if (done.cloudflarePending && done.cloudflarePending.length) td.append(el("div", "muted", t("cf_pending")));
           } catch (err) { alert(err.message); }
         };
         td.append(b);

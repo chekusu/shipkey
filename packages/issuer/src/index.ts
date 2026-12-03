@@ -53,6 +53,7 @@ export interface Env {
   NOTIFY_TO?: unknown;                    // who is mailed about requests (list or comma separated)
   NOTIFY_FROM?: string;
   NOTIFY_FROM_NAME?: string;
+  NOTIFY_LOCALE?: string;                 // "zh" for notices in Chinese (default English)
   NOTIFY_EMAIL_TOKEN?: string;            // secret: may send email for NOTIFY_FROM's domain
   [binding: string]: unknown;
 }
@@ -152,7 +153,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
       ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
       : null,
     mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
-      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO) }
+      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
       : null,
     value: (service, key) => {
       const value = env[valueBinding(service, key)];

@@ -26,6 +26,7 @@ export interface Mailer {
   from: string;
   fromName?: string;
   to: string[];
+  locale?: "en" | "zh";
 }
 
 export interface ProvisionerConfig {
@@ -368,7 +369,23 @@ export class Provisioner {
     const m = this.config.mailer;
     if (!m || !m.to.length) return "off";
     const plan = this.plan(row);
-    const parts: MailParts = {
+    const zh = m.locale === "zh";
+    const link = approvalLink(this.config.approveUrl, row.code);
+    const parts: MailParts = zh ? {
+      preheader: `${row.requested_by} 申请给 ${row.product} 一个网关 token。点一下用 passkey 批准。`,
+      eyebrow: "产品 token 申请",
+      title: `给 ${row.product} 一个网关 token`,
+      intro: `${row.requested_by} 申请给产品 ${row.product} 一个模型网关 token。批准后它会直接写进下面这个 Worker，没有人会看到。`,
+      rows: [
+        ["产品", plan.product], ["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")],
+        ["有效期", `${plan.days} 天`], ["备注", row.note], ["申请编号", row.id]
+      ],
+      button: { href: link, label: "查看并批准" },
+      code: row.code,
+      codeLabel: "核对码",
+      outro: "没在等这个申请？不用理它：你不批准就什么都不会签发或写入，申请 24 小时后自动失效。",
+      footer: "shipkey provisioner · 邮件里没有任何密钥"
+    } : {
       preheader: `${row.requested_by} asks for a gateway token for ${row.product}. One passkey touch to approve.`,
       eyebrow: "product token request",
       title: `A gateway token for ${row.product}`,
@@ -377,7 +394,7 @@ export class Provisioner {
         ["Product", plan.product], ["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")],
         ["Valid for", `${plan.days} days`], ["Note", row.note], ["Request", row.id]
       ],
-      button: { href: approvalLink(this.config.approveUrl, row.code), label: "Review and approve" },
+      button: { href: link, label: "Review and approve" },
       code: row.code,
       outro: "Not expecting this? Ignore it: nothing is signed or written until you approve, and the request lapses in 24 hours.",
       footer: "shipkey provisioner · this mail holds no key"
@@ -387,8 +404,8 @@ export class Provisioner {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({
-          from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: `Product token request: ${row.product}`,
-          text: mailText(parts), html: mailHtml(parts)
+          from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: zh ? `产品 token 申请：${row.product}` : `Product token request: ${row.product}`,
+          text: mailText(parts), html: mailHtml(parts, m.locale)
         }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)

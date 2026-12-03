@@ -102,6 +102,21 @@ describe("provisioner", () => {
     expect((await decide("approve", { code: asked.data.code })).status).toBe(409);
   });
 
+  test("notices and pages in Chinese", async () => {
+    const res = await worker.fetch(new Request(`${ORIGIN}/provision/requests`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${await askerToken()}` },
+      body: JSON.stringify({ product: "acme-app", providers: ["openai"] })
+    }), env({ NOTIFY_LOCALE: "zh" }));
+    expect(res.status).toBe(200);
+    const mail = calls.find((c) => c.url.endsWith("/email/sending/send"))!;
+    expect(mail.body.subject).toBe("产品 token 申请：acme-app");
+    expect(mail.body.text).toContain("核对码");
+    expect(mail.body.html).toContain("查看并批准");
+    const page = await call("GET", "/");
+    expect(page.data).toContain("批准产品 token");
+    expect(page.data).toContain('data-i18n="approve_title"');
+  });
+
   test("a new token for the same Worker and secret revokes the one it replaces; revoking needs a passkey", async () => {
     const first = await decide("approve", { code: (await ask()).data.code });
     const second = await decide("approve", { code: (await ask()).data.code });

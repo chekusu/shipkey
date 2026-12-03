@@ -2,7 +2,18 @@
 // public key, ready to add to APPROVERS. It changes nothing on the server: the passkey counts only once the deployment's
 // configuration lists it, so adding an approver is always a reviewed configuration change.
 
-import { PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+
+const TEXT = {
+  en: {
+    label: "approver passkey", title: "Create an approver passkey", lead_1: "Makes a passkey for", lead_2: "on this device. It approves nothing until its public key is added to the issuer's APPROVERS configuration.",
+    create: "Create passkey", result: "Add this to APPROVERS (a public key, safe to share):", no_public_key: "This browser does not expose the public key; try another one."
+  },
+  zh: {
+    label: "审批 passkey", title: "创建审批用的 passkey", lead_1: "在这台设备上为", lead_2: "创建一个 passkey。把它的公钥加进 issuer 的 APPROVERS 配置之前，它什么都批不了。",
+    create: "创建 passkey", result: "把下面这段加进 APPROVERS（这是公钥，可以给别人看）：", no_public_key: "这个浏览器拿不到公钥，换一个浏览器试试。"
+  }
+};
 
 export function registerPage(rpId: string, rpName: string): string {
   const config = JSON.stringify({ rpId, rpName }).replace(/</g, "\\u003c");
@@ -13,19 +24,19 @@ ${pageHead("Approver passkey")}
 </head>
 <body>
 <main>
-${topBar("approver passkey")}
+${topBar("label")}
 <p class="prompt">passkey create</p>
-<h1>Create an approver passkey</h1>
-<p class="lead">Makes a passkey for <code id="rp"></code> on this device. It approves nothing until its public key is added to the
-issuer's <code>APPROVERS</code> configuration.</p>
+<h1 data-i18n="title"></h1>
+<p class="lead"><span data-i18n="lead_1"></span> <code id="rp"></code> <span data-i18n="lead_2"></span></p>
 <div class="card">
-  <form id="form" class="row"><input id="name" class="plain" value="owner" maxlength="40" aria-label="Name"><button class="go">Create passkey</button></form>
+  <form id="form" class="row"><input id="name" class="plain" value="owner" maxlength="40" aria-label="Name"><button class="go" data-i18n="create"></button></form>
   <div id="out"></div>
 </div>
 ${PAGE_FOOTER}
 </main>
 <script>
 const CONFIG = ${config};
+${i18nScript(TEXT)}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 $("rp").textContent = CONFIG.rpId;
@@ -44,13 +55,13 @@ $("form").onsubmit = async (event) => {
       timeout: 120000
     } });
     const publicKey = credential.response.getPublicKey && credential.response.getPublicKey();
-    if (!publicKey) throw new Error("This browser does not expose the public key; try another one.");
+    if (!publicKey) throw new Error(t("no_public_key"));
     const box = document.createElement("div"); box.className = "secret";
-    const p = document.createElement("p"); p.textContent = "Add this to APPROVERS (a public key, safe to share):";
+    const p = document.createElement("p"); p.textContent = t("result");
     const pre = document.createElement("pre");
     pre.textContent = JSON.stringify({ id: b64(credential.rawId), name, publicKey: b64(publicKey) }, null, 2);
-    const copy = document.createElement("button"); copy.className = "small"; copy.textContent = "Copy";
-    copy.onclick = () => navigator.clipboard.writeText(pre.textContent).then(() => { copy.textContent = "Copied"; });
+    const copy = document.createElement("button"); copy.className = "small"; copy.textContent = t("copy");
+    copy.onclick = () => navigator.clipboard.writeText(pre.textContent).then(() => { copy.textContent = t("copied"); });
     box.append(p, pre, copy);
     out.append(box);
   } catch (err) {
