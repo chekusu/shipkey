@@ -1,0 +1,36 @@
+{
+  // Example configuration for the shipkey issuer (README.md). A deployment keeps its own copy with its own route,
+  // database, manifest and approvers. The signing key and the values grants read are Worker secrets; never put them here.
+  "name": "shipkey-issuer",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "issuer.example.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  // npx wrangler d1 create shipkey-issuer; npx wrangler d1 migrations apply shipkey-issuer --remote
+  "d1_databases": [{ "binding": "DB", "database_name": "shipkey-issuer", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
+  // Lapses stale requests and drops used challenges.
+  "triggers": { "crons": ["*/15 * * * *"] },
+  // Per client IP, for asking, check-code lookups and passkey actions.
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }],
+  "vars": {
+    // The passkey relying party: the approval page's host, or a parent domain of it.
+    "RP_ID": "issuer.example.com",
+    // "iss" of the JWTs this issuer signs; the public keys are at <ISSUER_URL>/jwks.json.
+    "ISSUER_URL": "https://issuer.example.com",
+    "APPROVE_URL": "https://issuer.example.com/",
+    // When set, gateway tokens carry this "aud" (the gateway's GRANT_AUDIENCE).
+    "GATEWAY_AUDIENCE": "gateway.example.com",
+    // Public keys of signing keys being retired: still in the JWKS until their last token has expired.
+    "GRANT_PREVIOUS_PUBLIC_KEYS": "[]",
+    // Who may approve: credential ids and public keys from GET /register.
+    "APPROVERS": [],
+    // What every grant gives (README.md, "The manifest"). Changing it needs a new approval for every environment.
+    "GRANT_MANIFEST": {
+      "tokenHours": 12,
+      "renewDays": 7,
+      "read": { "keys": { "workspace": ["SHARED_TEST_TOKEN"] } },
+      "gateway": { "providers": ["openai", "gemini"] }
+    }
+  }
+}

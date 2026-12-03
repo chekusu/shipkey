@@ -26,6 +26,10 @@
       "name": "@shipkey/gateway",
       "version": "0.1.0",
     },
+    "packages/issuer": {
+      "name": "@shipkey/issuer",
+      "version": "0.1.0",
+    },
   },
   "packages": {
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.27.3", "", { "os": "aix", "cpu": "ppc64" }, "sha512-9fJMTNFTWZMh5qwrBItuziu834eOCUcEqymSH7pY+zoMVEZg3gcPuBNxH1EvfVYe9h0x/Ptw8KBzv7qxb7l8dg=="],
@@ -141,6 +145,8 @@
     "@shipkey/core": ["@shipkey/core@workspace:packages/core"],
 
     "@shipkey/gateway": ["@shipkey/gateway@workspace:packages/gateway"],
+
+    "@shipkey/issuer": ["@shipkey/issuer@workspace:packages/issuer"],
 
     "@types/bun": ["@types/bun@1.3.10", "", { "dependencies": { "bun-types": "1.3.10" } }, "sha512-0+rlrUrOrTSskibryHbvQkDOWRJwJZqZlxrUs1u4oOoTln8+WIXBPmAuCF35SWB2z4Zl3E84Nl/D0P7803nigQ=="],
 
