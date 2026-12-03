@@ -23,9 +23,20 @@ export interface Notice {
 
 const escape = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+// The approval page with the check code as its fragment, replacing any fragment the configured URL has.
+export function approvalLink(approveUrl: string, code: string): string {
+  try {
+    const url = new URL(approveUrl);
+    url.hash = code;
+    return url.toString();
+  } catch {
+    return `${approveUrl.split("#")[0]}#${code}`;
+  }
+}
+
 export function noticeMessage(notice: Notice, approveUrl: string | null) {
   const subject = `Grant request from ${notice.env}`;
-  const link = approveUrl ? `${approveUrl}#${notice.code}` : null;
+  const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const lines = [
     `The environment ${notice.env} asks for a grant again (${notice.reason}).`,
     notice.note ? `Note: ${notice.note}` : "",

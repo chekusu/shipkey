@@ -349,6 +349,15 @@ describe("notices", () => {
   });
 });
 
+describe("approval links", () => {
+  test("the code replaces any fragment of the configured page", async () => {
+    const { approvalLink } = await import("../src/notify");
+    expect(approvalLink("https://keys.test/#approve", "ABCD-EFGH")).toBe("https://keys.test/#ABCD-EFGH");
+    expect(approvalLink("https://keys.test/", "ABCD-EFGH")).toBe("https://keys.test/#ABCD-EFGH");
+    expect(approvalLink("https://keys.test/base", "ABCD-EFGH")).toBe("https://keys.test/base#ABCD-EFGH");
+  });
+});
+
 describe("the grant list", () => {
   test("needs an approver's passkey, once per challenge", async () => {
     const { asked } = await approved("listed-env");
