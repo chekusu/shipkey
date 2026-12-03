@@ -1,0 +1,12 @@
+{
+  "name": "@shipkey/provisioner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: after a passkey approval, signs a product's gateway token and writes it into the product Worker's secrets.",
+  "scripts": {
+    "test": "bun test",
+    "dev": "npx wrangler@4 dev",
+    "deploy": "npx wrangler@4 deploy"
+  }
+}
