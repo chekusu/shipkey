@@ -130,7 +130,31 @@ To rotate: add the new public key to the gateway's `GRANT_PUBLIC_KEYS` and deplo
 `GRANT_PREVIOUS_PUBLIC_KEYS` and the new private key in `GRANT_SIGNING_KEY`; after `tokenHours`, remove the old key
 from both. The public key of the current one is `x` in `/jwks.json`.
 
+## CI: GitHub Actions OIDC
+
+A workflow with `permissions: id-token: write` asks GitHub for an OIDC token with `audience` = `ISSUER_URL` (or
+`CI_AUDIENCE`) and sends it as `Authorization: Bearer`:
+
+| | |
+|---|---|
+| `POST /ci/token` | A Cloudflare API token with the matching rule's policies, for `minutes` (5-60). The sweep deletes it once expired. |
+| `POST /ci/sign` | `{"name", "sha256"}` → an Ed25519 signature over `shipkey-sign:v1\n<name>\n<sha256>\n<signedAt>` with the issuer's key (`/jwks.json`), for names the rule lists in `sign`. |
+
+`CI_RULES` (configuration, so adding one is a reviewed change):
+
+```jsonc
+[{
+  "name": "gateway-deploy",
+  "repository": "acme/infra", "repositoryId": "123456",     // the id is what matches: a re-created repository does not
+  "ref": "refs/heads/main",
+  "workflow": ".github/workflows/gateway.yml",              // the calling and the job workflow must both be this file
+  "minutes": 30,
+  "cloudflare": [{ "scope": "account", "permissions": ["Workers Scripts Write"] }],   // or scope "custom" with resources
+  "sign": ["setup/*"]
+}]
+```
+
+Pull request events never match, and nothing returns a secret's value.
+
 ## Planned
 
-- CI credentials for GitHub Actions: a workflow presents its OIDC token and gets credentials limited to its
-  repository, branch and environment, with no stored secret.

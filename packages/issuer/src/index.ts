@@ -13,7 +13,10 @@
 //   GET  {base}/register                        a page that creates an approver passkey (adds nothing by itself)
 //   GET  {base}/                                the approval page
 //   POST {base}/admin/list[/options]            every grant, behind a passkey
+//   POST {base}/ci/token                        GitHub Actions OIDC -> a short-lived Cloudflare token (ci.ts)
+//   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
 
+import { Ci, parseCiRules } from "./ci";
 import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
@@ -36,7 +39,9 @@ export interface Env {
   GRANT_SIGNING_KEY?: string;
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
-  REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
+  REVOCATION_UPSTREAMS?: unknown;
+  CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
+  CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL          // other issuers' revocation lists to publish with ours (a migration)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -100,6 +105,28 @@ function signingKey(text: string | undefined): Promise<SigningKey | null> {
     signingKeys.set(text, key);
   }
   return key;
+}
+
+function cloudflareIssuer(env: Env) {
+  const api = String(env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4").replace(/\/$/, "");
+  return env.CLOUDFLARE_ISSUER_TOKEN && env.CLOUDFLARE_ACCOUNT_ID ? { api, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_ISSUER_TOKEN } : null;
+}
+
+export async function ciFor(env: Env): Promise<Ci> {
+  let rules;
+  try {
+    rules = parseCiRules(env.CI_RULES);
+  } catch (err) {
+    console.error(`issuer: ${(err as Error).message}`);
+    throw new HttpError(503, "ci_rules_invalid", "CI rules are misconfigured");
+  }
+  return new Ci({
+    db: env.DB,
+    rules,
+    audience: env.CI_AUDIENCE || String(env.ISSUER_URL || "").replace(/\/$/, ""),
+    cloudflare: cloudflareIssuer(env),
+    signingKey: await signingKey(env.GRANT_SIGNING_KEY)
+  });
 }
 
 export async function issuerFor(env: Env): Promise<Issuer> {
@@ -240,6 +267,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
     return json(200, await issuer.findByCode((await body(request)).code));
   }
+  if ((path === "/ci/token" || path === "/ci/sign") && method === "POST") {
+    if (await limited(env, request, "ci")) return json(429, { error: "rate_limited" });
+    const ci = await ciFor(env);
+    return json(200, path === "/ci/token" ? await ci.token(request) : await ci.sign(request, await body(request)));
+  }
   if (path === "/admin/list/options" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
     return json(200, await issuer.listOptions());
@@ -288,7 +320,12 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
-    const pending = await (await issuerFor(env)).sweep();
+    const pending: Record<string, string[]> = await (await issuerFor(env)).sweep();
+    try {
+      pending.ciTokensPending = await (await ciFor(env)).sweep();
+    } catch (err) {
+      console.error(`issuer: CI sweep skipped: ${(err as Error).message}`);
+    }
     for (const [what, ids] of Object.entries(pending)) if (ids.length) console.error(`issuer: ${what}: ${ids.join(", ")}`);
   }
 };

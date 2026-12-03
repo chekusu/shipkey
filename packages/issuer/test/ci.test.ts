@@ -1,0 +1,166 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { parseCiRules, signedMessage } from "../src/ci";
+import { b64urlDecode, b64urlEncode } from "../src/crypto";
+import worker, { type Env } from "../src/index";
+import { GITHUB_ISSUER, resetJwksCache } from "../src/oidc";
+import { ed25519Pkcs8, sqliteD1 } from "./helpers";
+
+const ACCOUNT = "0123456789abcdef0123456789abcdef";
+const AUD = "https://keys.test";
+const RULES = [{
+  name: "gateway-deploy",
+  repository: "acme/infra",
+  repositoryId: "1234",
+  ref: "refs/heads/main",
+  workflow: ".github/workflows/gateway.yml",
+  minutes: 30,
+  cloudflare: [{ scope: "account", permissions: ["Workers Scripts Write"] }],
+  sign: ["setup/*"]
+}];
+
+let rsa: CryptoKeyPair;
+let other: CryptoKeyPair;
+let signing: { pem: string; x: string };
+let db: ReturnType<typeof sqliteD1>;
+let calls: { method: string; url: string; body: any }[];
+let now: number;
+const realFetch = globalThis.fetch;
+const realNow = Date.now;
+
+beforeAll(async () => {
+  const params = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
+  rsa = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
+  other = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
+  signing = await ed25519Pkcs8();
+});
+
+beforeEach(async () => {
+  db = sqliteD1();
+  calls = [];
+  now = realNow();
+  Date.now = () => now;
+  resetJwksCache();
+  const jwk = await crypto.subtle.exportKey("jwk", rsa.publicKey);
+  globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    const method = init.method ?? "GET";
+    let body: any = init.body;
+    try { body = JSON.parse(String(init.body)); } catch { /* none */ }
+    calls.push({ method, url, body });
+    const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }));
+    if (url === `${GITHUB_ISSUER}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ ...jwk, kid: "gh1", alg: "RS256", use: "sig" }] }));
+    if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-ws", name: "Workers Scripts Write" }]);
+    if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") return ok({ id: "ci-token-1", value: "ci-value-1" });
+    if (url.includes("/tokens/ci-token-1") && method === "DELETE") return ok({});
+    return new Response("unexpected", { status: 599 });
+  }) as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  Date.now = realNow;
+});
+
+const env = (over: Partial<Env> = {}): Env => ({
+  DB: db,
+  GRANT_MANIFEST: { gateway: { providers: ["openai"] } },
+  RP_ID: "keys.test",
+  ISSUER_URL: AUD,
+  GRANT_SIGNING_KEY: signing.pem,
+  CLOUDFLARE_API: "https://cf.test/client/v4",
+  CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+  CLOUDFLARE_ISSUER_TOKEN: "test-issuer-token",
+  CI_RULES: JSON.stringify(RULES),
+  ...over
+});
+
+async function oidc(over: Record<string, unknown> = {}, opts: { key?: CryptoKey; kid?: string } = {}) {
+  const part = (v: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(v)));
+  const head = part({ alg: "RS256", typ: "JWT", kid: opts.kid ?? "gh1" });
+  const wf = "acme/infra/.github/workflows/gateway.yml@refs/heads/main";
+  const body = part({
+    iss: GITHUB_ISSUER, aud: AUD, exp: Math.floor(now / 1000) + 300, iat: Math.floor(now / 1000),
+    repository: "acme/infra", repository_id: "1234", repository_owner: "acme", ref: "refs/heads/main",
+    event_name: "push", workflow_ref: wf, job_workflow_ref: wf, run_id: "987", ...over
+  });
+  const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", opts.key ?? rsa.privateKey, new TextEncoder().encode(`${head}.${body}`)));
+  return `${head}.${body}.${b64urlEncode(sig)}`;
+}
+
+async function call(path: string, token: string | null, body?: unknown, over: Partial<Env> = {}) {
+  const res = await worker.fetch(new Request(`https://keys.test${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  }), env(over));
+  return { status: res.status, data: await res.json() as any };
+}
+
+describe("CI tokens", () => {
+  test("a matching run gets a short-lived Cloudflare token with the rule's policies, recorded for cleanup", async () => {
+    const res = await call("/ci/token", await oidc());
+    expect(res.status).toBe(200);
+    expect(res.data).toMatchObject({ rule: "gateway-deploy", cloudflareToken: "ci-value-1", cloudflareAccountId: ACCOUNT, missing: [] });
+    expect(Date.parse(res.data.expiresAt) - now).toBe(30 * 60_000);
+    const create = calls.find((c) => c.method === "POST" && c.url.endsWith("/tokens"))!;
+    expect(create.body.name).toBe("ci gateway-deploy 987");
+    expect(create.body.policies[0].permission_groups).toEqual([{ id: "pg-ws" }]);
+    expect(db.sqlite.query("SELECT rule, repository, run_id FROM ci_tokens").all()).toEqual([{ rule: "gateway-deploy", repository: "acme/infra", run_id: "987" }]);
+
+    await worker.scheduled({}, env());
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    now += 31 * 60_000;
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+
+  test("anything else is refused", async () => {
+    const wfOther = "acme/infra/.github/workflows/other.yml@refs/heads/main";
+    const cases: [string | null, number][] = [
+      [null, 401],
+      ["not-a-jwt", 401],
+      [await oidc({ aud: "https://elsewhere.test" }), 401],
+      [await oidc({ exp: Math.floor(now / 1000) - 1 }), 401],
+      [await oidc({ iss: "https://evil.test" }), 401],
+      [await oidc({}, { key: other.privateKey }), 401],
+      [await oidc({}, { kid: "unknown" }), 401],
+      [await oidc({ event_name: "pull_request", ref: "refs/pull/1/merge" }), 403],
+      [await oidc({ event_name: "pull_request" }), 403],
+      [await oidc({ ref: "refs/heads/feature" }), 403],
+      [await oidc({ repository_id: "999" }), 403],
+      [await oidc({ workflow_ref: wfOther, job_workflow_ref: wfOther }), 403],
+      [await oidc({ job_workflow_ref: "evil/lib/.github/workflows/x.yml@refs/heads/main" }), 403]
+    ];
+    for (const [token, status] of cases) expect((await call("/ci/token", token)).status).toBe(status);
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/tokens"))).toBe(false);
+  });
+
+  test("broken rules answer 503; a rule may never cover pull requests", async () => {
+    expect((await call("/ci/token", await oidc(), undefined, { CI_RULES: "[" })).status).toBe(503);
+    expect(() => parseCiRules([{ ...RULES[0], events: ["pull_request"] }])).toThrow("pull request");
+    expect(() => parseCiRules([{ ...RULES[0], minutes: 120 }])).toThrow("minutes");
+    expect(() => parseCiRules([{ ...RULES[0], cloudflare: [], sign: [] }])).toThrow("grants nothing");
+  });
+});
+
+describe("CI signatures", () => {
+  test("signs an allowed artifact; the signature verifies with the published key", async () => {
+    const sha = "a".repeat(64);
+    const res = await call("/ci/sign", await oidc(), { name: "setup/claude", sha256: sha });
+    expect(res.status).toBe(200);
+    expect(res.data).toMatchObject({ name: "setup/claude", sha256: sha, publicKey: signing.x });
+    const key = await crypto.subtle.importKey("raw", b64urlDecode(signing.x), { name: "Ed25519" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify({ name: "Ed25519" }, key, b64urlDecode(res.data.signature),
+      new TextEncoder().encode(signedMessage("setup/claude", sha, res.data.signedAt)));
+    expect(ok).toBe(true);
+    expect(signedMessage("x", sha, 1).startsWith("shipkey-sign:v1\n")).toBe(true);
+  });
+
+  test("refuses names the rule may not sign and malformed input", async () => {
+    const token = await oidc();
+    expect((await call("/ci/sign", token, { name: "release/app", sha256: "a".repeat(64) })).status).toBe(403);
+    expect((await call("/ci/sign", token, { name: "setup/../x", sha256: "a".repeat(64) })).status).toBe(400);
+    expect((await call("/ci/sign", token, { name: "setup/claude", sha256: "xyz" })).status).toBe(400);
+    expect((await call("/ci/sign", await oidc({ event_name: "pull_request" }), { name: "setup/claude", sha256: "a".repeat(64) })).status).toBe(403);
+  });
+});

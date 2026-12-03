@@ -41,7 +41,8 @@ async function cloudflareCall(f: Fetch, cf: CloudflareIssuer, method: string, pa
 // An account API token with the manifest's policies (permission groups by name), expiring at expiresAt. A name
 // Cloudflare does not know is left out and reported, so one renamed group does not stop every grant.
 export async function mintCloudflareToken(args: {
-  cf: CloudflareIssuer; name: string; policies: CloudflarePolicy[]; expiresAt: number; fetchImpl?: Fetch;
+  cf: CloudflareIssuer; name: string; policies: (CloudflarePolicy | (Omit<CloudflarePolicy, "scope"> & { scope: "custom"; resources?: Record<string, unknown> }))[];
+  expiresAt: number; fetchImpl?: Fetch;
 }): Promise<{ id: string; value: string; missing: string[] }> {
   const { cf, name, policies, expiresAt } = args;
   const f = args.fetchImpl ?? fetch;
@@ -52,7 +53,9 @@ export async function mintCloudflareToken(args: {
   const built = policies.map((policy) => ({
     effect: "allow",
     permission_groups: policy.permissions.filter((p) => byName.has(p) || (missing.push(p), false)).map((p) => ({ id: byName.get(p) })),
-    resources: policy.scope === "zones"
+    resources: policy.scope === "custom" && "resources" in policy && policy.resources
+      ? policy.resources
+      : policy.scope === "zones"
       ? { [account]: { "com.cloudflare.api.account.zone.*": "*" } }
       : policy.scope === "r2-bucket"
         ? { [`com.cloudflare.edge.r2.bucket.${cf.accountId}_default_${policy.bucket}`]: "*" }
