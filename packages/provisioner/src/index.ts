@@ -1,0 +1,177 @@
+// shipkey provisioner: a Cloudflare Worker that gives products their gateway tokens after a passkey approval
+// (provisioner.ts). Mounted under BASE_PATH (default /provision), e.g. on a route of the issuer's host.
+//
+//   GET  {base}/                      approval page (check code in the URL fragment)
+//   GET  {base}/healthz
+//   GET  {base}/jwks.json             this provisioner's public key (the gateway's GRANT_PUBLIC_KEYS lists it)
+//   GET  {base}/revoked               {"revoked": [...]}: revoked product tokens that have not expired
+//   POST {base}/requests              an approved environment asks for a product token (Bearer: its gateway token)
+//   GET  {base}/requests/<id>         status
+//   POST {base}/approvals/find        {code} -> the request and its plan
+//   POST {base}/actions/options       {action, code | token} -> passkey options
+//   POST {base}/actions/act           {action, code | token, credential}
+
+import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
+import type { D1Database } from "../../issuer/src/db";
+import { parseApprovers } from "../../issuer/src/webauthn";
+import { approvalPage } from "./page";
+import { HttpError, type Mailer, Provisioner } from "./provisioner";
+
+export interface Env {
+  DB: D1Database;
+  BASE_PATH?: string;
+  RP_ID: string;
+  ORIGIN?: string;                       // default https://<RP_ID>
+  APPROVE_URL?: string;                  // default <origin><base>/
+  APPROVERS?: unknown;
+  PROVISION_SIGNING_KEY?: string;        // secret: Ed25519 PKCS#8, this provisioner's own
+  REQUESTER_PUBLIC_KEYS?: unknown;       // the issuer's gateway-token keys: who may ask
+  REQUESTER_AUDIENCE?: string;
+  GATEWAY_AUDIENCE?: string;             // "aud" of product tokens
+  PROVIDERS?: unknown;                   // providers a product may be given
+  PROTECTED_WORKERS?: unknown;           // Workers never written to
+  MAX_DAYS?: string;                     // product token lifetime limit (default 365)
+  CLOUDFLARE_API?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_PROVISION_TOKEN?: string;   // secret: may write Worker secrets ("Workers Scripts Write")
+  NOTIFY_EMAIL_TOKEN?: string;           // secret
+  NOTIFY_FROM?: string;
+  NOTIFY_FROM_NAME?: string;
+  NOTIFY_TO?: unknown;
+  RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
+}
+
+const MAX_BODY = 64 * 1024;
+
+function list(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean);
+  const text = String(value ?? "").trim();
+  if (!text) return [];
+  if (text.startsWith("[")) {
+    try { return (JSON.parse(text) as unknown[]).map(String).filter(Boolean); } catch { throw new Error("not a JSON list"); }
+  }
+  return text.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+}
+
+async function body(request: Request): Promise<any> {
+  const text = await request.text();
+  if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); } catch { throw new HttpError(400, "invalid_json", "Request body is not JSON"); }
+}
+
+async function limited(env: Env, request: Request, bucket: string): Promise<boolean> {
+  if (!env.RATE_LIMITER) return false;
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  return !(await env.RATE_LIMITER.limit({ key: `provision:${bucket}:${ip}` })).success;
+}
+
+let keyCache: { text: string; key: SigningKey } | null = null;
+async function signingKey(text: string | undefined): Promise<SigningKey | null> {
+  if (!text) return null;
+  if (keyCache?.text !== text) keyCache = { text, key: await importSigningKey(text) };
+  return keyCache.key;
+}
+
+export function basePath(env: Env): string {
+  const base = String(env.BASE_PATH ?? "/provision").replace(/\/+$/, "");
+  return base && !base.startsWith("/") ? `/${base}` : base;
+}
+
+export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: () => number): Promise<Provisioner> {
+  const origin = (env.ORIGIN || `https://${env.RP_ID}`).replace(/\/$/, "");
+  const base = basePath(env);
+  let config;
+  try {
+    const to = list(env.NOTIFY_TO);
+    const mailer: Mailer | null = env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to }
+      : null;
+    const maxDays = Number(env.MAX_DAYS || 365);
+    config = {
+      requesterKeys: list(env.REQUESTER_PUBLIC_KEYS),
+      providers: list(env.PROVIDERS),
+      protectedWorkers: list(env.PROTECTED_WORKERS),
+      approvers: parseApprovers(env.APPROVERS),
+      maxDays: Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 730 ? maxDays : 365,
+      mailer
+    };
+  } catch (err) {
+    console.error(`provisioner misconfigured: ${(err as Error).message}`);
+    throw new HttpError(503, "misconfigured", "The provisioner is misconfigured");
+  }
+  return new Provisioner({
+    db: env.DB,
+    signingKey: await signingKey(env.PROVISION_SIGNING_KEY),
+    requesterAudience: env.REQUESTER_AUDIENCE,
+    audience: env.GATEWAY_AUDIENCE || undefined,
+    cloudflare: env.CLOUDFLARE_PROVISION_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_PROVISION_TOKEN }
+      : null,
+    rpId: env.RP_ID,
+    origin,
+    approveUrl: env.APPROVE_URL || `${origin}${base}/`,
+    fetchImpl,
+    now,
+    ...config
+  });
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const base = basePath(env);
+  if (url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return json(404, { error: "not_found" });
+  const path = url.pathname.slice(base.length) || "/";
+  const method = request.method;
+
+  if (path === "/healthz" && method === "GET") return json(200, { ok: true, service: "shipkey-provisioner" });
+  if (path === "/" && method === "GET") {
+    return new Response(approvalPage({ base, title: "Product tokens" }), {
+      headers: {
+        "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer",
+        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+      }
+    });
+  }
+  if (path === "/jwks.json" && method === "GET") {
+    const key = await signingKey(env.PROVISION_SIGNING_KEY);
+    return json(200, { keys: key ? [await jwkOf(key.x)] : [] });
+  }
+  const p = await provisionerFor(env);
+  if (path === "/revoked" && method === "GET") return json(200, { revoked: await p.revokedIds() });
+  if (path === "/requests" && method === "POST") {
+    if (await limited(env, request, "ask")) return json(429, { error: "rate_limited" });
+    return json(200, await p.create(request, await body(request)));
+  }
+  const status = path.match(/^\/requests\/([a-z0-9-]+)$/);
+  if (status && method === "GET") return json(200, await p.status(status[1]));
+  if (path === "/approvals/find" && method === "POST") {
+    if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
+    return json(200, await p.find(await body(request)));
+  }
+  if ((path === "/actions/options" || path === "/actions/act") && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    const data = await body(request);
+    return json(200, path === "/actions/options" ? await p.options(data) : await p.act(data));
+  }
+  return json(404, { error: "not_found" });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      if (err instanceof HttpError) return json(err.status, { error: err.code, message: err.message });
+      console.error(`provisioner: ${(err as Error).message}`);
+      return json(500, { error: "internal" });
+    }
+  },
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    await (await provisionerFor(env)).sweep();
+  }
+};

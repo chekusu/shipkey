@@ -1,0 +1,172 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import worker, { type Env } from "../src/index";
+import { verifyGrantToken, signGrantToken } from "../../gateway/src/token";
+import { b64urlEncode } from "../../issuer/src/crypto";
+import { ed25519Pkcs8, passkey, type Passkey, sqliteD1 } from "./helpers";
+
+const ORIGIN = "https://keys.test";
+let db: ReturnType<typeof sqliteD1>;
+let signing: { pem: string; x: string };
+let issuerKey: CryptoKey;
+let issuerX: string;
+let owner: Passkey;
+let calls: { url: string; method: string; body: any }[];
+let secretStatus: number;
+const realFetch = globalThis.fetch;
+
+beforeAll(async () => {
+  signing = await ed25519Pkcs8();
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  issuerKey = pair.privateKey;
+  issuerX = b64urlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
+  owner = await passkey("ES256", "keys.test", ORIGIN);
+});
+
+beforeEach(() => {
+  db = sqliteD1();
+  calls = [];
+  secretStatus = 200;
+  globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    calls.push({ url, method: init.method ?? "GET", body });
+    if (url.includes("/secrets")) return new Response(JSON.stringify({ success: secretStatus === 200 }), { status: secretStatus });
+    return new Response(JSON.stringify({ success: true }), { status: 200 });
+  }) as typeof fetch;
+});
+
+afterEach(() => { globalThis.fetch = realFetch; });
+
+const env = (over: Partial<Env> = {}): Env => ({
+  DB: db, RP_ID: "keys.test", APPROVERS: [{ id: owner.id, name: "owner", publicKey: owner.publicKey }],
+  PROVISION_SIGNING_KEY: signing.pem, REQUESTER_PUBLIC_KEYS: JSON.stringify([issuerX]), GATEWAY_AUDIENCE: "gw.test",
+  PROVIDERS: "openai,deepseek,gemini", PROTECTED_WORKERS: "shipkey-issuer,shipkey-gateway,shipkey-provisioner",
+  CLOUDFLARE_ACCOUNT_ID: "acct", CLOUDFLARE_API: "https://cf.test/client/v4", CLOUDFLARE_PROVISION_TOKEN: "cf-test",
+  NOTIFY_EMAIL_TOKEN: "mail-test", NOTIFY_FROM: "keys@test", NOTIFY_TO: "owner@test", ...over
+});
+
+const askerToken = (over: Record<string, unknown> = {}) =>
+  signGrantToken({ v: 1, gid: "cg-asker000000001", env: "cloud-env", exp: Math.floor(Date.now() / 1000) + 600, p: ["openai"], ...over } as any, issuerKey);
+
+async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}, over: Partial<Env> = {}) {
+  const res = await worker.fetch(new Request(`${ORIGIN}/provision${path}`, {
+    method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body)
+  }), env(over));
+  const text = await res.text();
+  let data: any = text;
+  try { data = JSON.parse(text); } catch { /* html */ }
+  return { status: res.status, data };
+}
+
+const ask = async (body: Record<string, unknown> = {}) =>
+  call("POST", "/requests", { product: "acme-app", providers: ["openai", "deepseek"], ...body }, { authorization: `Bearer ${await askerToken()}` });
+
+async function decide(action: string, fields: Record<string, unknown>) {
+  const options = await call("POST", "/actions/options", { action, ...fields });
+  if (options.status !== 200) return options;
+  const credential = await owner.sign(options.data.publicKey.challenge);
+  return call("POST", "/actions/act", { action, ...fields, credential });
+}
+
+describe("provisioner", () => {
+  test("an approved environment asks, the owner gets a link, approves with a passkey; the token lands in the Worker only", async () => {
+    const asked = await ask({ worker: "acme-app-prod", note: "launch" });
+    expect(asked.status).toBe(200);
+    expect(asked.data.request).toMatchObject({ status: "pending", product: "acme-app", worker: "acme-app-prod", secretName: "GATEWAY_TOKEN", providers: ["deepseek", "openai"], days: 365, requestedBy: "cloud-env" });
+    expect(asked.data.notified).toBe("sent");
+    const mail = calls.find((c) => c.url.endsWith("/email/sending/send"))!;
+    expect(mail.body.text).toContain(`https://keys.test/provision/#${asked.data.code}`);
+
+    const done = await decide("approve", { code: asked.data.code });
+    expect(done.status).toBe(200);
+    expect(done.data.request.status).toBe("approved");
+    const put = calls.find((c) => c.url.endsWith("/workers/scripts/acme-app-prod/secrets"))!;
+    expect(put.method).toBe("PUT");
+    expect(put.body.name).toBe("GATEWAY_TOKEN");
+    const claims = await verifyGrantToken(put.body.text, [signing.x], Date.now(), "gw.test");
+    expect(claims).toMatchObject({ gid: done.data.request.token, env: "product:acme-app", p: ["deepseek", "openai"] });
+    expect(claims!.exp * 1000 - Date.now()).toBeGreaterThan(364 * 86_400_000);
+    // Nothing kept or answered holds the token.
+    expect(JSON.stringify(done.data)).not.toContain(put.body.text);
+    expect(JSON.stringify(db.sqlite.query("SELECT * FROM tokens").all())).not.toContain("sk1.");
+    expect(JSON.stringify(db.sqlite.query("SELECT * FROM audit").all())).not.toContain("sk1.");
+    expect((await call("GET", `/requests/${asked.data.request.id}`)).data).toMatchObject({ status: "approved", token: done.data.request.token });
+    // A second approval of the same request does nothing.
+    expect((await decide("approve", { code: asked.data.code })).status).toBe(409);
+  });
+
+  test("a new token for the same Worker and secret revokes the one it replaces; revoking needs a passkey", async () => {
+    const first = await decide("approve", { code: (await ask()).data.code });
+    const second = await decide("approve", { code: (await ask()).data.code });
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([first.data.request.token]);
+    expect((await call("POST", "/actions/act", { action: "revoke", token: second.data.request.token, credential: {} })).status).toBe(400);
+    expect((await decide("revoke", { token: second.data.request.token })).status).toBe(200);
+    expect((await call("GET", "/revoked")).data.revoked.sort()).toEqual([first.data.request.token, second.data.request.token].sort());
+  });
+
+  test("a failed write leaves no usable token behind", async () => {
+    secretStatus = 404;
+    const asked = await ask();
+    const done = await decide("approve", { code: asked.data.code });
+    expect(done.data.request.status).toBe("failed");
+    expect(done.data.request.error).toContain("HTTP 404");
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([done.data.request.token]);
+  });
+
+  test("who may ask, and what", async () => {
+    const t = await askerToken();
+    const auth = { authorization: `Bearer ${t}` };
+    expect((await call("POST", "/requests", { product: "x", providers: ["openai"] })).status).toBe(401);
+    expect((await call("POST", "/requests", { product: "x", providers: ["openai"] }, { authorization: `Bearer ${await askerToken({ exp: 1 })}` })).status).toBe(401);
+    expect((await call("POST", "/requests", { product: "x", worker: "shipkey-issuer", providers: ["openai"] }, auth)).status).toBe(403);
+    expect((await call("POST", "/requests", { product: "x", secretName: "GRANT_SIGNING_KEY", providers: ["openai"] }, auth)).status).toBe(400);
+    expect((await call("POST", "/requests", { product: "x", secretName: "APP_GATEWAY_TOKEN", providers: ["openai"] }, auth)).status).toBe(200);
+    expect((await call("POST", "/requests", { product: "x", providers: ["anthropic"] }, auth)).status).toBe(400);
+    expect((await call("POST", "/requests", { product: "x", providers: [] }, auth)).status).toBe(400);
+    expect((await call("POST", "/requests", { product: "X Y", providers: ["openai"] }, auth)).status).toBe(400);
+    expect((await call("POST", "/requests", { product: "x", providers: ["openai"], days: 400 }, auth)).status).toBe(400);
+    expect(calls.some((c) => c.url.includes("/secrets"))).toBe(false);
+  });
+
+  test("a passkey signature is good for one action on one request only", async () => {
+    const a = (await ask()).data;
+    const b = (await ask({ product: "other" })).data;
+    const options = await call("POST", "/actions/options", { action: "approve", code: a.code });
+    const credential = await owner.sign(options.data.publicKey.challenge);
+    // Not for another request, not for another action; once for its own, and not twice.
+    expect((await call("POST", "/actions/act", { action: "approve", code: b.code, credential })).status).toBe(400);
+    expect((await call("POST", "/actions/act", { action: "reject", code: a.code, credential })).status).toBe(400);
+    expect((await call("POST", "/actions/act", { action: "reject", code: a.code, credential: await owner.sign((await call("POST", "/actions/options", { action: "reject", code: b.code })).data.publicKey.challenge) })).status).toBe(400);
+    expect((await call("POST", "/actions/act", { action: "approve", code: a.code, credential })).status).toBe(200);
+    expect((await call("POST", "/actions/act", { action: "approve", code: a.code, credential })).status).toBe(400);
+    const writes = calls.filter((c) => c.url.includes("/secrets")).length;
+    expect(writes).toBe(1);
+    calls = [];
+    // A stranger's passkey is refused.
+    const stranger = await passkey("ES256", "keys.test", ORIGIN);
+    const fresh = await call("POST", "/actions/options", { action: "approve", code: b.code });
+    expect((await call("POST", "/actions/act", { action: "approve", code: b.code, credential: await stranger.sign(fresh.data.publicKey.challenge) })).status).toBe(401);
+    expect(calls.some((c) => c.url.includes("/secrets"))).toBe(false);
+  });
+
+  test("reject, list, lapse, and the public endpoints", async () => {
+    const a = (await ask()).data;
+    expect((await decide("reject", { code: a.code })).data.request.status).toBe("rejected");
+    const listed = await decide("list", {});
+    expect(listed.data.requests[0]).toMatchObject({ id: a.request.id, status: "rejected" });
+    const b = (await ask()).data;
+    const later = Date.now() + 25 * 3600_000;
+    const realNow = Date.now;
+    Date.now = () => later;
+    try {
+      await worker.scheduled({}, env());
+      expect((await call("GET", `/requests/${b.request.id}`)).data.status).toBe("lapsed");
+    } finally { Date.now = realNow; }
+    expect((await call("GET", "/healthz")).data).toEqual({ ok: true, service: "shipkey-provisioner" });
+    expect((await call("GET", "/jwks.json")).data.keys[0].x).toBe(signing.x);
+    const page = await call("GET", "/");
+    expect(page.status).toBe(200);
+    expect(page.data).toContain("Product tokens");
+    expect((await worker.fetch(new Request(`${ORIGIN}/grants`), env())).status).toBe(404);
+  });
+});

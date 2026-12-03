@@ -1,0 +1,32 @@
+{
+  // Example configuration for the shipkey provisioner (README.md). A deployment keeps its own copy. The signing key,
+  // the Cloudflare token that writes Worker secrets and the mail token are Worker secrets; never put them here.
+  "name": "shipkey-provisioner",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  // A route on the issuer's host: routes run before the issuer's Custom Domain, so /provision* comes here.
+  "routes": [{ "pattern": "issuer.example.com/provision*", "zone_name": "example.com" }],
+  "observability": { "enabled": true },
+  // npx wrangler d1 create shipkey-provisioner; npx wrangler d1 migrations apply shipkey-provisioner --remote
+  "d1_databases": [{ "binding": "DB", "database_name": "shipkey-provisioner", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } }],
+  // Secrets: PROVISION_SIGNING_KEY, CLOUDFLARE_PROVISION_TOKEN, NOTIFY_EMAIL_TOKEN (and NOTIFY_FROM / NOTIFY_TO if you
+  // keep addresses out of the configuration).
+  "vars": {
+    "BASE_PATH": "/provision",
+    // The same relying party and approvers as the issuer: one passkey for both.
+    "RP_ID": "issuer.example.com",
+    "APPROVERS": [],
+    // Who may ask: the issuer's gateway-token public key(s), i.e. environments the owner approved.
+    "REQUESTER_PUBLIC_KEYS": "[]",
+    // "aud" of the product tokens: the gateway's GRANT_AUDIENCE.
+    "GATEWAY_AUDIENCE": "gateway.example.com",
+    // What a product may be given, and Workers that are never written to.
+    "PROVIDERS": ["openai", "gemini"],
+    "PROTECTED_WORKERS": ["shipkey-issuer", "shipkey-gateway", "shipkey-provisioner"],
+    "MAX_DAYS": "365",
+    "CLOUDFLARE_ACCOUNT_ID": ""
+  }
+}
