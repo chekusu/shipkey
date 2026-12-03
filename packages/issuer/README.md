@@ -28,9 +28,11 @@ environment                         issuer                                owner 
   environment) is approved at once. Anything else waits for the owner again.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
   queue (per client IP and per hour) and lapses after 30 minutes.
-- **Revocation.** Revoking ends every live grant of the environment and drops its environment key. Grant tokens stop
-  at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses their gateway tokens
-  within about two minutes.
+- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key.
+  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses
+  their gateway tokens within about two minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
+  already handed out cannot be recalled: services that accept it check only the signature and `exp`, so it lives
+  until the grant's expiry. Keep `tokenHours` short when the manifest has `jwt`.
 
 ## API
 
@@ -45,7 +47,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
 | `GET /jwks.json` | The issuer's public keys (EdDSA). |
 | `POST /approvals/find` | `{"code"}` → the waiting request with that check code. |
-| `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). |
+| `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). Only the approve options, which need the check code, describe the request. |
 | `POST /grants/<id>/<approve\|reject\|revoke>` | `{"code", "credential"}`: the assertion. Approving returns `envKeyValue` once. |
 | `GET /` | The approval page: type a check code, approve or reject with a passkey; list grants and revoke. |
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
@@ -116,6 +118,22 @@ the owner gets an email with a link straight to the request (`<APPROVE_URL>#<che
 approving is one passkey touch. Such a request proves which environment asks (its environment key or grant token). A
 stranger's request mails nobody: anyone can ask under any name, so only the asking session shows its code, as a link
 to the same page.
+
+### Values
+
+The issuer does not talk to a secret manager at request time. Values grants may read are Worker secrets, written by
+your deployment job from wherever you keep them (for example a 1Password service account in CI). A grant reads a
+value only while both the manifest it was issued under and the current manifest list it.
+
+### The signing key
+
+Generate it where it is used and nowhere else, for example
+`openssl genpkey -algorithm ed25519 | npx wrangler secret put GRANT_SIGNING_KEY`. It is never shown and needs no
+backup: losing it only means rotating.
+
+To rotate: add the new public key to the gateway's `GRANT_PUBLIC_KEYS` and deploy it; put the old public key in
+`GRANT_PREVIOUS_PUBLIC_KEYS` and the new private key in `GRANT_SIGNING_KEY`; after `tokenHours`, remove the old key
+from both. The public key of the current one is `x` in `/jwks.json`.
 
 ## Planned
 

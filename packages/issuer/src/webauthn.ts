@@ -46,7 +46,7 @@ export function parseApprovers(value: unknown): Approver[] {
 }
 
 // The challenge an assertion signed, read before it is verified (to find which pending action it answers).
-export function clientDataOf(credential: AssertionCredential): { type?: string; challenge?: string; origin?: string } {
+export function clientDataOf(credential: AssertionCredential): { type?: string; challenge?: string; origin?: string; crossOrigin?: unknown } {
   try {
     return JSON.parse(new TextDecoder().decode(b64urlDecode(String(credential?.response?.clientDataJSON ?? ""))));
   } catch {
@@ -101,6 +101,9 @@ export async function verifyAssertion(args: {
   const clientData = clientDataOf(credential);
   if (clientData.type !== "webauthn.get") fail("not an assertion");
   if (clientData.origin !== origin) fail("wrong origin");
+  // The approval page is never framed (frame-ancestors 'none'), so an assertion made inside another site's frame is
+  // not one its owner made on the page.
+  if (clientData.crossOrigin === true) fail("made in a cross-origin frame");
   if (!sameString(String(clientData.challenge ?? ""), challenge)) fail("signs a different request");
   let authData: Uint8Array;
   let signature: Uint8Array;
