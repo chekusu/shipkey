@@ -311,7 +311,7 @@ export class Issuer {
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code).
     const notified = anonymous ? "not_sent_anonymous" : await sendNotice(this.config.mailer ?? null, {
-      id, env, note, requestedFrom: from,
+      id, code, env, note, requestedFrom: from,
       reason: keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
