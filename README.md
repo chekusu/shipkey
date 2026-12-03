@@ -393,7 +393,7 @@ this one knows your domains or services.
 5. **Agents.** In the environment: `POST https://<issuer>/grants`, show the check code to the owner, collect the
    grant with `GET /grants/<id>`, then set the SDK's base URL to the gateway and its API key to the gateway token.
 
-Both READMEs list every setting, the token format and the limits (for example: an open WebSocket is not re-checked,
+Both READMEs list every setting, the token format and the limits (for example: an open WebSocket is not re-checked against revocations; it closes at the token's expiry,
 and a JWT already handed out cannot be recalled before it expires).
 
 ## Requirements

@@ -34,6 +34,40 @@ Point the SDK's base URL at the gateway and use the grant token as the API key. 
 serves. The token goes where the SDK puts its key (a header); in the query string it is read only for providers
 whose SDKs send it there (`queryToken`: Gemini's `?key=`, RunPod GraphQL's `?api_key=`).
 
+### WebSocket APIs
+
+Realtime and streaming APIs (OpenAI Realtime `/openai/v1/realtime`, ElevenLabs `/elevenlabs/v1/text-to-speech/<voice>/stream-input`,
+`/elevenlabs/v1/convai/conversation`) work through the same URL with `wss://`. The handshake is checked like any request
+(token, provider, revocation list, rules) and counts once against the rate limit. A browser that cannot set headers may
+send the token as a subprotocol where the provider defines one (`protocolToken`; OpenAI: `openai-insecure-api-key.<token>`);
+that subprotocol is never passed on.
+
+The gateway relays the connection itself, so it closes it (code 1008, "grant token expired") when the token expires, and
+logs one line when it ends: who closed it, the code, how long it lasted and how many messages went each way. A token
+revoked while a connection is open does not close it; it ends at the token's expiry (tokens are short-lived), and new
+connections are refused at once.
+
+### From another Worker (Service Binding)
+
+A Worker in the same account can call the gateway without going through the internet: bind it and send the same
+requests to any host. Authentication is the same (a grant token as the key), and so are the rules and the rate limit,
+which counts per grant, not per address.
+
+```jsonc
+// the calling Worker's wrangler.jsonc; its grant token is a Worker secret (GATEWAY_TOKEN)
+"services": [{ "binding": "GATEWAY", "service": "<the gateway Worker's name>" }]
+```
+
+```ts
+const openai = new OpenAI({
+  apiKey: env.GATEWAY_TOKEN,
+  baseURL: "https://gateway.internal/openai/v1",          // any host: only the path is read
+  fetch: (url, init) => env.GATEWAY.fetch(url, init)
+});
+```
+
+An SDK that cannot take its own `fetch` uses the public URL instead.
+
 ## Configuration
 
 All of it is the deployment's own (`wrangler.jsonc` vars and Worker secrets); none of it belongs in this repository.
@@ -66,6 +100,8 @@ changes, or a provider of your own.
 - `key`: the name of the Worker secret that holds the real key.
 - `inject`: how the provider takes the key: `{"type":"bearer"}`, `{"type":"prefix","prefix":"Key"}`,
   `{"type":"header","name":"x-api-key"}`, `{"type":"query","name":"api_key"}`.
+- `queryToken`: also read the grant token from `?key=` / `?api_key=` (only where the provider's SDKs put it there).
+- `protocolToken`: also read it from a WebSocket subprotocol with this prefix (e.g. `"openai-insecure-api-key."`).
 - `allow` / `deny`: lists of `{ "methods"?: ["GET", …], "path": "/prefix" }`. `deny` wins and ignores case; with
   `allow`, anything it does not list is refused. Use them to keep grant tokens away from key management, billing
   and deletion endpoints.
@@ -105,7 +141,7 @@ The private signing key stays with the issuer.
 Copy `wrangler.jsonc` into your own (private) deployment, set the route, `GRANT_PUBLIC_KEYS`, `REVOCATION_URL` and
 `PROVIDERS`, then `npx wrangler@4 deploy`. This repository holds no deployment of its own.
 
-Known limit: a WebSocket, once open, is not checked again; it outlives the token's expiry and a revocation.
+Known limit: a WebSocket, once open, is not checked against the revocation list again; it ends at the token's expiry.
 
 ## Develop
 

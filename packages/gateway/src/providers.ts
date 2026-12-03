@@ -26,6 +26,9 @@ export interface Provider {
   // Accept the grant token in the query string too (?key=, ?api_key=). Off unless the provider's SDKs need it: a
   // token in a URL ends up in logs more easily than one in a header.
   queryToken?: boolean;
+  // Accept the grant token as a WebSocket subprotocol "<protocolToken><token>", for browser clients that cannot set
+  // headers (OpenAI Realtime: "openai-insecure-api-key."). That subprotocol is never passed on.
+  protocolToken?: string;
   // When present, only these requests are forwarded.
   allow?: Rule[];
   // These requests are never forwarded (checked before allow): key management, billing, account deletion, ...
@@ -33,7 +36,7 @@ export interface Provider {
 }
 
 export const PRESETS: Record<string, Provider> = {
-  openai: { base: "https://api.openai.com", key: "OPENAI_API_KEY", inject: [{ type: "bearer" }] },
+  openai: { base: "https://api.openai.com", key: "OPENAI_API_KEY", inject: [{ type: "bearer" }], protocolToken: "openai-insecure-api-key." },
   xai: { base: "https://api.x.ai", key: "XAI_API_KEY", inject: [{ type: "bearer" }] },
   deepseek: { base: "https://api.deepseek.com", key: "DEEPSEEK_API_KEY", inject: [{ type: "bearer" }] },
   openrouter: { base: "https://openrouter.ai/api", key: "OPENROUTER_API_KEY", inject: [{ type: "bearer" }] },
@@ -104,6 +107,9 @@ function provider(name: string, value: unknown): Provider {
     key: merged.key,
     inject,
     ...(merged.queryToken ? { queryToken: true } : {}),
+    ...(merged.protocolToken !== undefined && merged.protocolToken !== null && merged.protocolToken !== ""
+      ? { protocolToken: /^[A-Za-z0-9._-]{1,64}$/.test(String(merged.protocolToken)) ? String(merged.protocolToken) : fail(`${name}: protocolToken must be a subprotocol prefix`) }
+      : {}),
     ...(merged.allow !== undefined ? { allow: rules(merged.allow, `${name}.allow`) } : {}),
     ...(merged.deny !== undefined ? { deny: rules(merged.deny, `${name}.deny`) } : {})
   };
