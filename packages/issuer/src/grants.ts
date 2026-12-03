@@ -428,14 +428,15 @@ export class Issuer {
   private async requireCode(row: GrantRow, code: unknown): Promise<void> {
     const given = normalizeCode(code);
     if (given && sameString(normalizeCode(row.code), given)) return;
-    const failures = row.code_failures + 1;
+    // Counted in the statement itself (SQLite reads the row's old value on the right-hand sides), so wrong guesses
+    // sent at the same moment each count, instead of all writing "one more than the row I read".
     await this.db.prepare(
-      `UPDATE grants SET code_failures = ?,
-         status = CASE WHEN ? >= ? THEN 'rejected' ELSE status END,
-         ended_at = CASE WHEN ? >= ? THEN ? ELSE ended_at END,
-         ended_by = CASE WHEN ? >= ? THEN 'wrong-check-code' ELSE ended_by END
+      `UPDATE grants SET code_failures = code_failures + 1,
+         status = CASE WHEN code_failures + 1 >= ? THEN 'rejected' ELSE status END,
+         ended_at = CASE WHEN code_failures + 1 >= ? THEN ? ELSE ended_at END,
+         ended_by = CASE WHEN code_failures + 1 >= ? THEN 'wrong-check-code' ELSE ended_by END
        WHERE id = ? AND status = 'pending'`
-    ).bind(failures, failures, CODE_TRIES, failures, CODE_TRIES, this.now(), failures, CODE_TRIES, row.id).run();
+    ).bind(CODE_TRIES, CODE_TRIES, this.now(), CODE_TRIES, row.id).run();
     throw new HttpError(403, "check_code_mismatch", "That is not the check code this request's session shows");
   }
 
@@ -475,7 +476,9 @@ export class Issuer {
       this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, ?, ?, ?)")
         .bind(challenge, nonce, action, id, now + CHALLENGE_TTL_MS)
     ]);
-    return { grant: this.view(row), publicKey: this.assertionOptions(challenge) };
+    // The request's details only where the check code was given: a grant id is no secret (the gateway answers with
+    // it, /revoked lists it), and anyone may ask for reject and revoke options.
+    return { ...(action === "approve" ? { grant: this.view(row) } : {}), publicKey: this.assertionOptions(challenge) };
   }
 
   // Step 2: the signed assertion. The challenge is used up whether or not the signature verifies.
@@ -530,6 +533,9 @@ export class Issuer {
         `UPDATE grants SET status = 'revoked', ended_at = ?, ended_by = ?, renew_until = ?
          WHERE env = ? AND (status = 'approved' OR (status = 'issued' AND (expires_at > ? OR renew_until > ?))) RETURNING id`
       ).bind(now, by, now, env, now, now),
+      // Requests of this environment still waiting were made with the key or a grant now revoked, and say "approved
+      // before" on the approval page: they end too, so the environment starts over as a new one.
+      this.db.prepare("UPDATE grants SET status = 'rejected', ended_at = ?, ended_by = ? WHERE env = ? AND status = 'pending'").bind(now, by, env),
       this.db.prepare("DELETE FROM env_keys WHERE env = ?").bind(env)
     ]);
     const revoked = updated.results.map((item) => item.id).sort();
@@ -546,8 +552,10 @@ export class Issuer {
   private async readable(request: Request, service: string): Promise<string[]> {
     const grant = await this.grantFor(grantToken(request));
     if (!grant) throw new HttpError(401, "grant_token_required", "Send a live grant token");
-    const issued: string[] = JSON.parse(grant.read_scope || "{}")[service] ?? [];
-    const current = this.manifest().read.keys[service] ?? [];
+    // Own properties only: "constructor" or "__proto__" as a service name finds nothing.
+    const own = (keys: Record<string, string[]>) => (Object.hasOwn(keys, service) && Array.isArray(keys[service]) ? keys[service] : []);
+    const issued = own(JSON.parse(grant.read_scope || "{}"));
+    const current = own(this.manifest().read.keys);
     const names = issued.filter((name) => current.includes(name));
     if (!names.length) throw new HttpError(403, "service_not_allowed", "This grant reads nothing of that service");
     return names;

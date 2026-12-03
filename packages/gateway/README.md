@@ -72,6 +72,16 @@ changes, or a provider of your own.
 
 A configuration the gateway cannot read answers `503 gateway_misconfigured` on every route rather than guess.
 
+What crosses the gateway, besides the swap of token for key:
+
+- Every credential header and query parameter the agent sent is removed, along with cookies, client address headers
+  and method-override headers (`X-HTTP-Method-Override` and its variants), so a rule on `methods` cannot be
+  sidestepped with a `POST` that the provider runs as a `DELETE`.
+- Redirects are not followed. A response header that carries the real key (a redirect's `Location` that repeats a
+  URL with `?api_key=…`) is dropped before the answer goes back, as are the provider's cookies.
+- A provider that cannot be reached answers `502 provider_unreachable`. Log lines name the grant, environment,
+  provider, method, path and status; never a key, a token or a query string.
+
 ## Contract with the issuer
 
 The gateway trusts one thing: the issuer's Ed25519 public keys in `GRANT_PUBLIC_KEYS`. The issuer must:
