@@ -61,6 +61,7 @@ or merge it into the issuer's list with the issuer's `REVOCATION_UPSTREAMS`, so 
 | `MAX_DAYS` | Longest product token (default 365, at most 730). |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_PROVISION_TOKEN` | The account, and a token that may write Worker secrets (secret). |
 | `NOTIFY_EMAIL_TOKEN`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_TO` | Approval notices through Cloudflare Email Sending. |
+| `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The page follows the browser's language and has a switch. |
 | `PROVISION_SIGNING_KEY` | Ed25519 private key, PKCS#8 (secret). Its public key is at `/jwks.json`. |
 
 ## Deploy

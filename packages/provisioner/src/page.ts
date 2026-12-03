@@ -1,7 +1,32 @@
 // The approval page: open the link from the notice (the check code is the URL fragment, never sent to the server
 // except in the lookup), read the plan, approve or reject with a passkey. "Tokens" lists product tokens, with revoke.
 
-import { PAGE_FOOTER, pageHead, topBar } from "../../issuer/src/brand";
+import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "../../issuer/src/brand";
+
+const TEXT = {
+  en: {
+    label: "provisioner", tab_approve: "Approve", tab_tokens: "Tokens", approve_title: "Approve a product token",
+    approve_lead: "Open the link from the notice, or type the check code of the request.", req_eyebrow: "product token request",
+    k_writes: "Writes into", k_providers: "Providers", k_valid: "Valid for", k_audience: "Audience", k_asked_by: "Asked by", k_note: "Note",
+    k_asked: "Asked", k_token: "Token", k_error: "Error", days: "{n} days",
+    explain: "Approving signs a gateway token for exactly this plan and writes it into the Worker's secret. Nobody sees the token, and it replaces the one the Worker had.",
+    tokens_title: "Product tokens", tokens_lead: "Every token this provisioner signed. Revoking stops it at the gateway within a couple of minutes.",
+    show_tokens: "Show tokens with passkey", done_ok: "Done: the token is in {worker} as {secret}.", done_failed: "The token could not be written, and was revoked: {error}",
+    done: "{product}: {status}.", th_product: "Product", th_target: "Writes into", th_until: "Until",
+    confirm_revoke: "Revoke the token of {product}? Its Worker stops reaching the gateway.", no_tokens: "No product tokens yet."
+  },
+  zh: {
+    label: "产品 token", tab_approve: "批准", tab_tokens: "Token 列表", approve_title: "批准产品 token",
+    approve_lead: "打开通知邮件里的链接，或输入申请的核对码。", req_eyebrow: "产品 token 申请",
+    k_writes: "写入", k_providers: "服务商", k_valid: "有效期", k_audience: "Audience", k_asked_by: "申请方", k_note: "备注",
+    k_asked: "申请时间", k_token: "Token", k_error: "错误", days: "{n} 天",
+    explain: "批准后，按这份计划签一个网关 token，直接写进这个 Worker 的 secret。没有人会看到这个 token，它会替换 Worker 原来的那个。",
+    tokens_title: "产品 token", tokens_lead: "provisioner 签过的所有 token。吊销后几分钟内网关就不再接受。",
+    show_tokens: "用 passkey 查看", done_ok: "完成：token 已写进 {worker} 的 {secret}。", done_failed: "token 没写进去，已自动吊销：{error}",
+    done: "{product}：{status}。", th_product: "产品", th_target: "写入", th_until: "到期",
+    confirm_revoke: "吊销 {product} 的 token？它的 Worker 会立刻用不了网关。", no_tokens: "还没有产品 token。"
+  }
+};
 
 export function approvalPage(options: { base: string; title: string }): string {
   const config = JSON.stringify(options).replace(/</g, "\\u003c");
@@ -12,32 +37,32 @@ ${pageHead("Product tokens")}
 </head>
 <body>
 <main>
-${topBar("provisioner")}
+${topBar("label")}
 
 <div class="tabs" role="tablist">
-  <button id="tab-approve" role="tab" aria-selected="true">Approve</button>
-  <button id="tab-list" role="tab" aria-selected="false">Tokens</button>
+  <button id="tab-approve" role="tab" aria-selected="true" data-i18n="tab_approve"></button>
+  <button id="tab-list" role="tab" aria-selected="false" data-i18n="tab_tokens"></button>
 </div>
 
 <section id="approve">
   <div id="lookup">
     <p class="prompt">provision --product</p>
-    <h1>Approve a product token</h1>
-    <p class="lead">Open the link from the notice, or type the check code of the request.</p>
+    <h1 data-i18n="approve_title"></h1>
+    <p class="lead" data-i18n="approve_lead"></p>
     <div class="card">
-      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button>Look up</button></form>
+      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button data-i18n="look_up"></button></form>
     </div>
   </div>
 
   <div id="request" class="card" hidden>
-    <div class="head-row"><span class="prompt">product token request</span><span id="status" class="badge"></span></div>
+    <div class="head-row"><span class="prompt" data-i18n="req_eyebrow"></span><span id="status" class="badge"></span></div>
     <p class="subject" id="product"></p>
     <dl class="kv" id="details"></dl>
     <div class="actions" id="buttons">
-      <button id="yes" class="go">Approve with passkey</button>
-      <button id="no" class="danger">Reject</button>
+      <button id="yes" class="go" data-i18n="approve_passkey"></button>
+      <button id="no" class="danger" data-i18n="reject"></button>
     </div>
-    <p class="hint" id="explain">Approving signs a gateway token for exactly this plan and writes it into the Worker's secret. Nobody sees the token, and it replaces the one the Worker had.</p>
+    <p class="hint" id="explain" data-i18n="explain"></p>
   </div>
 
   <div id="result"></div>
@@ -45,10 +70,10 @@ ${topBar("provisioner")}
 
 <section id="list" hidden>
   <p class="prompt">tokens --all</p>
-  <h1>Product tokens</h1>
-  <p class="lead">Every token this provisioner signed. Revoking stops it at the gateway within a couple of minutes.</p>
+  <h1 data-i18n="tokens_title"></h1>
+  <p class="lead" data-i18n="tokens_lead"></p>
   <div class="card">
-    <button id="load" class="go">Show tokens with passkey</button>
+    <button id="load" class="go" data-i18n="show_tokens"></button>
     <div id="tokens"></div>
   </div>
 </section>
@@ -57,6 +82,7 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
+${i18nScript(TEXT)}
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
@@ -64,7 +90,7 @@ const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/"
 const notice = (box, text, kind) => { box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
 const KIND = { approved: "ok", pending: "warn", failed: "bad", rejected: "bad", lapsed: "", revoked: "bad", live: "ok" };
-const badge = (s) => el("span", "badge " + (KIND[s] || ""), s);
+const badge = (s) => el("span", "badge " + (KIND[s] || ""), status(s));
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -92,8 +118,8 @@ function show(r) {
   $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
   const target = el("span", "mono", r.worker + " → " + r.secretName);
   const dl = $("details"); dl.replaceChildren();
-  for (const [k, v] of [["Writes into", target], ["Providers", chips(r.providers)], ["Valid for", r.days + " days"], ["Audience", r.audience],
-      ["Asked by", r.requestedBy], ["Note", r.note], ["Asked", when(r.createdAt)], ["Token", r.token ? el("span", "mono", r.token) : null], ["Error", r.error]]) {
+  for (const [k, v] of [[t("k_writes"), target], [t("k_providers"), chips(r.providers)], [t("k_valid"), t("days", { n: r.days })], [t("k_audience"), r.audience],
+      [t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_token"), r.token ? el("span", "mono", r.token) : null], [t("k_error"), r.error]]) {
     if (v === null || v === undefined || v === "") continue;
     dl.append(el("dt", "", k));
     const dd = el("dd"); if (v instanceof Node) dd.append(v); else dd.textContent = String(v); dl.append(dd);
@@ -110,6 +136,7 @@ async function find(value) {
   $("result").replaceChildren(); $("request").hidden = true;
   try { code = value; show((await api("/approvals/find", { code })).request); } catch (err) { notice($("result"), err.message, "bad"); }
 }
+langListeners.push(() => { if (code && !$("request").hidden) find(code); });
 $("find").onsubmit = (event) => { event.preventDefault(); find($("code").value); };
 for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
   $(id).onclick = async () => {
@@ -117,9 +144,9 @@ for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
     try {
       const r = (await withPasskey({ action, code })).request;
       show(r);
-      if (r.status === "approved") notice($("result"), "Done: the token is in " + r.worker + " as " + r.secretName + ".", "ok");
-      else if (r.status === "failed") notice($("result"), "The token could not be written, and was revoked: " + (r.error || ""), "bad");
-      else notice($("result"), r.product + ": " + r.status + ".");
+      if (r.status === "approved") notice($("result"), t("done_ok", { worker: r.worker, secret: r.secretName }), "ok");
+      else if (r.status === "failed") notice($("result"), t("done_failed", { error: r.error || "" }), "bad");
+      else notice($("result"), t("done", { product: r.product, status: status(r.status) }));
     } catch (err) { $("yes").disabled = $("no").disabled = false; notice($("result"), err.message, "bad"); }
   };
 }
@@ -131,33 +158,33 @@ $("load").onclick = async () => {
     $("load").hidden = true;
     const wrap = el("div", "table-wrap");
     const table = el("table");
-    table.innerHTML = "<tr><th>Product</th><th>Writes into</th><th>Until</th><th></th></tr>";
-    for (const t of data.tokens) {
+    const head = table.insertRow(); for (const h of ["th_product", "th_target", "th_until", ""]) head.append(el("th", "", h ? t(h) : ""));
+    for (const tk of data.tokens) {
       const tr = table.insertRow();
-      const name = el("td"); name.append(el("div", "", t.product), el("div", "muted mono tiny", t.gid));
-      const target = el("td"); target.append(el("div", "mono tiny", t.worker + " → " + t.secretName), chips(t.providers));
-      tr.append(name, target, el("td", "muted", t.revokedAt ? "" : when(t.expiresAt)));
+      const name = el("td"); name.append(el("div", "", tk.product), el("div", "muted mono tiny", tk.gid));
+      const target = el("td"); target.append(el("div", "mono tiny", tk.worker + " → " + tk.secretName), chips(tk.providers));
+      tr.append(name, target, el("td", "muted", tk.revokedAt ? "" : when(tk.expiresAt)));
       const td = el("td"); tr.append(td);
-      if (t.revokedAt) td.append(badge("revoked"));
+      if (tk.revokedAt) td.append(badge("revoked"));
       else {
-        const b = el("button", "danger small", "Revoke");
+        const b = el("button", "danger small", t("revoke"));
         b.onclick = async () => {
-          if (!confirm("Revoke the token of " + t.product + "? Its Worker stops reaching the gateway.")) return;
-          try { await withPasskey({ action: "revoke", token: t.gid }); b.replaceWith(badge("revoked")); } catch (err) { alert(err.message); }
+          if (!confirm(t("confirm_revoke", { product: tk.product }))) return;
+          try { await withPasskey({ action: "revoke", token: tk.gid }); b.replaceWith(badge("revoked")); } catch (err) { alert(err.message); }
         };
         td.append(b);
       }
     }
     wrap.append(table);
     box.replaceChildren(wrap);
-    if (!data.tokens.length) box.append(el("p", "hint", "No product tokens yet."));
+    if (!data.tokens.length) box.append(el("p", "hint", t("no_tokens")));
   } catch (err) { notice(box, err.message, "bad"); }
 };
 
-const tab = (t) => {
-  $("approve").hidden = t !== "approve"; $("list").hidden = t !== "list";
-  $("tab-approve").setAttribute("aria-selected", String(t === "approve"));
-  $("tab-list").setAttribute("aria-selected", String(t === "list"));
+const tab = (which) => {
+  $("approve").hidden = which !== "approve"; $("list").hidden = which !== "list";
+  $("tab-approve").setAttribute("aria-selected", String(which === "approve"));
+  $("tab-list").setAttribute("aria-selected", String(which === "list"));
 };
 $("tab-approve").onclick = () => tab("approve");
 $("tab-list").onclick = () => tab("list");

@@ -47,6 +47,10 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .cursor { display: inline-block; width: .55em; height: 1.05em; margin-left: .15em; background: var(--green); vertical-align: -.15em; animation: blink 1.1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+.top-right { display: flex; align-items: center; gap: .4rem; }
+button.lang { cursor: pointer; background: transparent; padding: .15rem .6rem; }
+button.lang:hover { color: var(--text); border-color: #3a3a3a; }
+html[lang="zh-CN"] body { font-family: var(--sans), "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
 .pill { font: 500 12px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: .15rem .6rem; white-space: nowrap; }
 h1 { font-size: 1.6rem; line-height: 1.25; font-weight: 600; letter-spacing: -.02em; margin: 0 0 .35rem; }
 .lead { color: var(--muted); margin: 0 0 1.5rem; }
@@ -123,12 +127,55 @@ ${FAVICON}
 <style>${PAGE_CSS}</style>`;
 }
 
-// The bar at the top: the shipkey wordmark and what this page is.
-export function topBar(label: string): string {
-  return `<header class="top"><span class="brand">${KEY_ICON}shipkey<span class="cursor" aria-hidden="true"></span></span><span class="pill">${escapeHtml(label)}</span></header>`;
+// The bar at the top: the shipkey wordmark, what this page is, and the language switch.
+export function topBar(labelKey: string): string {
+  return `<header class="top"><span class="brand">${KEY_ICON}shipkey<span class="cursor" aria-hidden="true"></span></span>`
+    + `<span class="top-right"><span class="pill" data-i18n="${escapeHtml(labelKey)}"></span><button id="lang" class="pill lang" type="button"></button></span></header>`;
 }
 
-export const PAGE_FOOTER = `<footer>passkey-protected · nothing here is kept in your browser</footer>`;
+export const PAGE_FOOTER = `<footer data-i18n="footer"></footer>`;
+
+// Page text in English and Chinese. Pages pick the browser's language (a Chinese browser gets Chinese), the switch in
+// the top bar overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for inputs);
+// scripts use t("key", {vars}).
+export type Dict = Record<string, string>;
+export const COMMON: Record<"en" | "zh", Dict> = {
+  en: {
+    footer: "passkey-protected · nothing here is kept in your browser", lang: "中文", copy: "Copy", copied: "Copied", revoke: "Revoke",
+    look_up: "Look up", approve: "Approve", reject: "Reject", approve_passkey: "Approve with passkey", code_label: "Check code",
+    s_issued: "issued", s_approved: "approved", s_pending: "pending", s_revoked: "revoked", s_rejected: "rejected", s_lapsed: "lapsed",
+    s_failed: "failed", s_expired: "expired"
+  },
+  zh: {
+    footer: "passkey 保护 · 浏览器里不保存任何东西", lang: "EN", copy: "复制", copied: "已复制", revoke: "吊销",
+    look_up: "查找", approve: "批准", reject: "拒绝", approve_passkey: "用 passkey 批准", code_label: "核对码",
+    s_issued: "已签发", s_approved: "已批准", s_pending: "待批准", s_revoked: "已吊销", s_rejected: "已拒绝", s_lapsed: "已失效",
+    s_failed: "失败", s_expired: "已过期"
+  }
+};
+
+// The client side: LANG, t(), and the switch. `dict` adds the page's own strings to COMMON.
+export function i18nScript(dict: Record<"en" | "zh", Dict>): string {
+  const all = { en: { ...COMMON.en, ...dict.en }, zh: { ...COMMON.zh, ...dict.zh } };
+  return `const I18N = ${JSON.stringify(all).replace(/</g, "\\u003c")};
+let LANG = (() => { try { const v = localStorage.getItem("shipkey-lang"); if (v === "en" || v === "zh") return v; } catch {} return /^zh/i.test(navigator.language || "") ? "zh" : "en"; })();
+const t = (key, vars) => String((I18N[LANG] && I18N[LANG][key]) ?? I18N.en[key] ?? key).replace(/\\{(\\w+)\\}/g, (_, k) => (vars && k in vars ? vars[k] : "{" + k + "}"));
+const status = (s) => I18N[LANG]["s_" + s] || s;
+function applyI18n() {
+  document.documentElement.lang = LANG === "zh" ? "zh-CN" : "en";
+  for (const n of document.querySelectorAll("[data-i18n]")) n.textContent = t(n.getAttribute("data-i18n"));
+  for (const n of document.querySelectorAll("[data-i18n-placeholder]")) n.setAttribute("placeholder", t(n.getAttribute("data-i18n-placeholder")));
+  const b = document.getElementById("lang"); if (b) b.textContent = t("lang");
+}
+const langListeners = [];
+document.getElementById("lang").onclick = () => {
+  LANG = LANG === "zh" ? "en" : "zh";
+  try { localStorage.setItem("shipkey-lang", LANG); } catch {}
+  applyI18n(); for (const f of langListeners) f();
+};
+applyI18n();
+`;
+}
 
 export function escapeHtml(text: string): string {
   return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -143,14 +190,15 @@ export interface MailParts {
   rows: [string, string][]; // label, value (plain text)
   button?: { href: string; label: string };
   code?: string;            // shown in large mono, to compare with what the asking session shows
+  codeLabel?: string;
   outro?: string;
   footer: string;
 }
 
-export function mailHtml(p: MailParts): string {
+export function mailHtml(p: MailParts, locale: "en" | "zh" = "en"): string {
   const c = COLORS;
   const e = escapeHtml;
-  const font = `font-family:${SANS.replace(/"/g, "'")};`;
+  const font = `font-family:${(locale === "zh" ? SANS + `, "PingFang SC", "Microsoft YaHei", sans-serif` : SANS).replace(/"/g, "'")};`;
   const mono = `font-family:${MONO.replace(/"/g, "'")};`;
   const rows = p.rows.filter(([, v]) => v).map(([k, v]) => `<tr>
 <td style="${font}padding:6px 12px 6px 0;color:${c.muted};font-size:13px;vertical-align:top;white-space:nowrap;">${e(k)}</td>
@@ -160,10 +208,10 @@ export function mailHtml(p: MailParts): string {
 </td></tr>
 <tr><td style="${mono}padding:4px 0 0;color:${c.muted};font-size:11px;word-break:break-all;">${e(p.button.href)}</td></tr>` : "";
   const code = p.code ? `<tr><td style="padding:20px 0 0;">
-<div style="${font}color:${c.muted};font-size:12px;margin-bottom:6px;">Check code</div>
+<div style="${font}color:${c.muted};font-size:12px;margin-bottom:6px;">${e(p.codeLabel ?? "Check code")}</div>
 <div style="${mono}display:inline-block;color:${c.green};font-size:22px;font-weight:600;letter-spacing:3px;background:${c.bg};border:1px solid ${c.border};border-radius:8px;padding:8px 14px;">${e(p.code)}</div>
 </td></tr>` : "";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>${e(p.title)}</title></head>
+  return `<!doctype html><html lang="${locale === "zh" ? "zh-CN" : "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>${e(p.title)}</title></head>
 <body style="margin:0;padding:0;background:${c.bg};">
 <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${e(p.preheader)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${c.bg};"><tr><td align="center" style="padding:32px 16px;">
@@ -194,7 +242,7 @@ export function mailText(p: MailParts): string {
     p.intro,
     "",
     ...p.rows.filter(([, v]) => v).map(([k, v]) => `${k.padEnd(width)}  ${v}`),
-    ...(p.code ? ["", `Check code: ${p.code}`] : []),
+    ...(p.code ? ["", `${p.codeLabel ?? "Check code"}: ${p.code}`] : []),
     ...(p.button ? ["", `${p.button.label}:`, p.button.href] : []),
     ...(p.outro ? ["", p.outro] : []),
     "",
