@@ -47,7 +47,7 @@ export async function sendNotice(mailer: Mailer | null, notice: Notice, approveU
       method: "POST",
       headers: { authorization: `Bearer ${mailer.token}`, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({ from: { address: mailer.from, name: mailer.fromName ?? "Grant issuer" }, to: mailer.to, subject, text, html }),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(15_000)
     });
     return res.ok ? "sent" : `failed_${res.status}`;

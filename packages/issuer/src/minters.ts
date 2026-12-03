@@ -23,9 +23,11 @@ async function cloudflareCall(f: Fetch, cf: CloudflareIssuer, method: string, pa
     method,
     headers: { authorization: `Bearer ${cf.token}`, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
+  // Redirects are never followed (requests carry credentials). Workers have no "error" redirect mode without a flag.
+  if (res.status >= 300 && res.status < 400) throw new Error(`Cloudflare ${method} answered a redirect (HTTP ${res.status})`);
   let data: any = null;
   try { data = await res.json(); } catch { /* not JSON */ }
   if (!res.ok || data?.success === false) {
@@ -94,7 +96,7 @@ async function tailscaleAccess(f: Fetch, ts: TailscaleIssuer): Promise<string> {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: ts.clientId, client_secret: ts.clientSecret, grant_type: "client_credentials" }).toString(),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
   const tokenData: any = await tokenRes.json().catch(() => null);
@@ -110,7 +112,7 @@ export async function deleteTailscaleKey(args: { ts: TailscaleIssuer; keyId: str
   const res = await f(`${args.ts.api}/api/v2/tailnet/-/keys/${encodeURIComponent(args.keyId)}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${access}` },
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
   if (!res.ok && res.status !== 404) throw new Error(`Tailscale key delete failed: HTTP ${res.status}`);
@@ -130,7 +132,7 @@ export async function mintTailscaleKey(args: {
       expirySeconds: Math.max(300, Math.floor((expiresAt - now) / 1000)),
       description: description.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 50)
     }),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000)
   });
   const key: any = await keyRes.json().catch(() => null);

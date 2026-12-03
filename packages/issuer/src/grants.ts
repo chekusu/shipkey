@@ -612,23 +612,31 @@ export class Issuer {
     return { pending: results.map((row) => row.id) };
   }
 
-  // Deletes the Tailscale auth keys of grants matching `where`; answers the ids that failed.
+  // Deletes the Tailscale auth keys of grants matching `where`, all of them, a batch at a time; answers the ids still
+  // to delete (failed, or beyond this run's limit).
   private async deleteTailscaleKeys(where: string, params: unknown[]): Promise<string[]> {
-    const { results } = await this.db.prepare(
-      `SELECT id, ts_key_id FROM grants WHERE ts_key_id IS NOT NULL AND ts_deleted_at IS NULL AND (${where}) LIMIT 200`
-    ).bind(...params).all<{ id: string; ts_key_id: string }>();
     const failed: string[] = [];
-    for (const row of results) {
-      try {
-        if (!this.config.tailscale) throw new Error("no Tailscale OAuth client");
-        await deleteTailscaleKey({ ts: this.config.tailscale, keyId: row.ts_key_id, fetchImpl: this.fetchImpl });
-        await this.db.prepare("UPDATE grants SET ts_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
-      } catch (err) {
-        failed.push(row.id);
-        console.error(`grant ${row.id}: deleting its Tailscale key failed: ${(err as Error).message}`);
+    for (let batch = 0; batch < 20; batch++) {
+      const { results } = await this.db.prepare(
+        `SELECT id, ts_key_id FROM grants WHERE ts_key_id IS NOT NULL AND ts_deleted_at IS NULL AND (${where})
+         ORDER BY id LIMIT 50 OFFSET ?`
+      ).bind(...params, failed.length).all<{ id: string; ts_key_id: string }>();
+      if (!results.length) return failed;
+      for (const row of results) {
+        try {
+          if (!this.config.tailscale) throw new Error("no Tailscale OAuth client");
+          await deleteTailscaleKey({ ts: this.config.tailscale, keyId: row.ts_key_id, fetchImpl: this.fetchImpl });
+          await this.db.prepare("UPDATE grants SET ts_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
+        } catch (err) {
+          failed.push(row.id);
+          console.error(`grant ${row.id}: deleting its Tailscale key failed: ${(err as Error).message}`);
+        }
       }
     }
-    return failed;
+    const { results } = await this.db.prepare(
+      `SELECT id FROM grants WHERE ts_key_id IS NOT NULL AND ts_deleted_at IS NULL AND (${where})`
+    ).bind(...params).all<{ id: string }>();
+    return results.map((row) => row.id);
   }
 
   // Records minted credentials that were never handed out, then deletes them; a failed delete stays recorded.
@@ -637,14 +645,30 @@ export class Issuer {
       await this.db.prepare("INSERT OR IGNORE INTO orphans (kind, id, account_id, created_at) VALUES (?, ?, ?, ?)")
         .bind(item.kind, item.id, item.accountId, this.now()).run();
     }
-    await this.deleteOrphans();
+    // These first: an older record that keeps failing must not hold up a new one.
+    await this.deleteOrphans(items.map((item) => [item.kind, item.id]));
   }
 
-  private async deleteOrphans(): Promise<string[]> {
-    const { results } = await this.db.prepare("SELECT kind, id, account_id FROM orphans ORDER BY created_at LIMIT 100")
-      .all<{ kind: string; id: string; account_id: string | null }>();
+  // Deletes recorded orphans (only `only`, when given), walking past the ones that fail, so a record that keeps
+  // failing cannot block the others.
+  private async deleteOrphans(only?: [string, string][]): Promise<string[]> {
+    const rows: { kind: string; id: string; account_id: string | null }[] = [];
+    if (only) {
+      for (const [kind, id] of only) {
+        const row = await this.db.prepare("SELECT kind, id, account_id FROM orphans WHERE kind = ? AND id = ?").bind(kind, id)
+          .first<{ kind: string; id: string; account_id: string | null }>();
+        if (row) rows.push(row);
+      }
+    } else {
+      for (let offset = 0; offset < 1000; offset += 100) {
+        const { results } = await this.db.prepare("SELECT kind, id, account_id FROM orphans ORDER BY created_at, kind, id LIMIT 100 OFFSET ?")
+          .bind(offset).all<{ kind: string; id: string; account_id: string | null }>();
+        rows.push(...results);
+        if (results.length < 100) break;
+      }
+    }
     const failed: string[] = [];
-    for (const row of results) {
+    for (const row of rows) {
       try {
         if (row.kind === "cloudflare") {
           if (!this.config.cloudflare) throw new Error("no Cloudflare issuer token");

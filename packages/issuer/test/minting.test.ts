@@ -258,6 +258,49 @@ describe("review fixes", () => {
   });
 });
 
+describe("second review", () => {
+  test("revoking drains every Tailscale key of the environment", async () => {
+    const { asked } = await approved("ts-bulk");
+    await collect(asked);
+    for (let i = 0; i < 120; i++) {
+      db.sqlite.query(
+        `INSERT INTO grants (id, env, status, manifest_hash, claim_hash, code, created_at, issued_at, expires_at, renew_until, ts_key_id)
+         VALUES (?, 'ts-bulk', 'issued', 'h', 'c', 'AAAA-AAAA', ?, ?, ?, ?, ?)`
+      ).run(`cg-tsbulk${String(i).padStart(8, "0")}`, now, now, now + 3600_000, now + 86400_000, `tskey-${i}`);
+    }
+    const res = await revoke(asked.data.id);
+    expect(res.data.tailscalePending).toEqual([]);
+    expect(calls.filter((c) => c.method === "DELETE" && c.url.includes("/tailnet/-/keys/")).length).toBe(121);
+  });
+
+  test("orphans that keep failing do not hold up the others", async () => {
+    // 150 old Cloudflare orphans that cannot be deleted (no Cloudflare issuer), then one Tailscale orphan.
+    for (let i = 0; i < 150; i++) db.sqlite.query("INSERT INTO orphans (kind, id, account_id, created_at) VALUES ('cloudflare', ?, ?, ?)").run(`old-${i}`, ACCOUNT, now - 1000 + i);
+    db.sqlite.query("INSERT INTO orphans (kind, id, account_id, created_at) VALUES ('tailscale', 'ts-late', NULL, ?)").run(now);
+    await worker.scheduled({}, env({ CLOUDFLARE_ISSUER_TOKEN: "" }));
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM orphans WHERE kind = 'cloudflare'").get()).toEqual({ n: 150 });
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM orphans WHERE kind = 'tailscale'").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("runs on Workers", () => {
+  test("no fetch uses redirect: \"error\" (Workers reject it without a compatibility flag)", async () => {
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const dir = new URL("../src/", import.meta.url);
+    for (const name of readdirSync(dir)) expect(readFileSync(new URL(name, dir), "utf8")).not.toContain('redirect: "error"');
+  });
+
+  test("a redirect from Cloudflare is not followed and fails the claim", async () => {
+    const { asked } = await approved("redirect-env");
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).startsWith("https://cf.test/") ? new Response(null, { status: 302, headers: { location: "https://evil.test/" } }) : real(input, init)) as typeof fetch;
+    const got = await collect(asked);
+    expect(got.status).toBe(502);
+    expect(calls.some((c) => c.url.startsWith("https://evil.test"))).toBe(false);
+  });
+});
+
 describe("notices", () => {
   test("an environment approved before mails the owner, without the check code; a stranger does not", async () => {
     const { envKey } = await approved("known-env");
