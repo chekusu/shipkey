@@ -39,9 +39,9 @@ export interface Env {
   GRANT_SIGNING_KEY?: string;
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
-  REVOCATION_UPSTREAMS?: unknown;
+  REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
-  CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL          // other issuers' revocation lists to publish with ours (a migration)
+  CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;

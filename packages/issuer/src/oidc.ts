@@ -18,7 +18,8 @@ export interface GithubClaims {
   ref: string;
   event_name: string;
   workflow_ref: string;      // owner/repo/.github/workflows/file.yml@refs/heads/main: the caller
-  job_workflow_ref: string;  // the workflow that runs the job (differs for reusable workflows)
+  job_workflow_ref?: string; // the workflow that runs the job (differs for reusable workflows; may be absent)
+  jti?: string;
   [claim: string]: unknown;
 }
 
@@ -76,7 +77,7 @@ export async function verifyGithubToken(token: string, audience: string, opts: {
   const seconds = Math.floor(now / 1000);
   if (typeof claims.exp !== "number" || claims.exp <= seconds) throw new OidcError("expired");
   if (typeof claims.nbf === "number" && claims.nbf > seconds + 60) throw new OidcError("not valid yet");
-  for (const name of ["repository", "repository_id", "ref", "event_name", "workflow_ref", "job_workflow_ref"]) {
+  for (const name of ["repository", "repository_id", "ref", "event_name", "workflow_ref"]) {
     if (typeof claims[name] !== "string" || !claims[name]) throw new OidcError(`missing ${name}`);
   }
   return claims;

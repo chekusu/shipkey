@@ -34,7 +34,11 @@ export interface CiPolicy extends Omit<CloudflarePolicy, "scope"> {
   resources?: Record<string, unknown>;   // scope "custom": the API token resources as they are
 }
 
-const NEVER = new Set(["pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment", "issue_comment"]);
+// Events that people without write access can start (on the default branch too) never get anything.
+const NEVER = new Set([
+  "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment", "issue_comment",
+  "issues", "discussion", "discussion_comment", "workflow_run", "fork", "watch"
+]);
 
 export function parseCiRules(value: unknown): CiRule[] {
   let list = value;
@@ -63,7 +67,9 @@ export function parseCiRules(value: unknown): CiRule[] {
       if (!["account", "zones", "r2-bucket", "custom"].includes(scope)) throw new Error(`${where}.cloudflare[${j}].scope`);
       if (!Array.isArray(p.permissions) || !p.permissions.length) throw new Error(`${where}.cloudflare[${j}] has no permissions`);
       if (scope === "custom" && (!p.resources || typeof p.resources !== "object")) throw new Error(`${where}.cloudflare[${j}] needs resources`);
-      if (scope === "r2-bucket" && typeof p.bucket !== "string") throw new Error(`${where}.cloudflare[${j}] needs bucket`);
+      if (scope === "r2-bucket" && (typeof p.bucket !== "string" || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(p.bucket))) {
+        throw new Error(`${where}.cloudflare[${j}] needs a valid bucket name`);
+      }
       return { scope, permissions: p.permissions.map(String), ...(p.bucket ? { bucket: p.bucket } : {}), ...(p.resources ? { resources: p.resources } : {}) };
     });
     const sign = Array.isArray(raw.sign) ? raw.sign.map(String) : [];
@@ -93,7 +99,8 @@ export function matchRule(rules: CiRule[], c: GithubClaims): CiRule | null {
       // The calling workflow and the one running the job must both be this file on this ref (no reusable workflows
       // from elsewhere).
       && c.workflow_ref === workflowRef
-      && c.job_workflow_ref === workflowRef;
+      // GitHub may leave job_workflow_ref out for a job that is not a reusable workflow; when present it must match.
+      && (c.job_workflow_ref === undefined || c.job_workflow_ref === workflowRef);
   }) ?? null;
 }
 
@@ -120,6 +127,7 @@ export class Ci {
   }
 
   private async caller(request: Request): Promise<{ claims: GithubClaims; rule: CiRule }> {
+    if (!this.config.audience) throw new HttpError(503, "ci_audience_not_configured", "The issuer has no OIDC audience");
     let claims: GithubClaims;
     try {
       claims = await verifyGithubToken(mayRequest(request), this.config.audience, { now: this.now(), fetchImpl: this.config.fetchImpl });
@@ -143,6 +151,12 @@ export class Ci {
     const now = this.now();
     const expiresAt = now + rule.minutes * 60_000;
     const runId = String(claims.run_id ?? "");
+    // One Cloudflare token per OIDC token: a step that can read the OIDC token cannot mint tokens in a loop.
+    const jti = typeof claims.jti === "string" && claims.jti ? claims.jti : null;
+    if (!jti) throw new HttpError(401, "oidc_token_invalid", "The OIDC token has no jti");
+    const used = await this.config.db.prepare("INSERT OR IGNORE INTO ci_used (jti, expires_at) VALUES (?, ?)")
+      .bind(jti, Math.max(now, Number(claims.exp) * 1000)).run();
+    if (!used.meta?.changes) throw new HttpError(409, "oidc_token_used", "This OIDC token was used already; request a new one");
     let minted: { id: string; value: string; missing: string[] };
     try {
       minted = await mintCloudflareToken({
@@ -152,9 +166,15 @@ export class Ci {
       console.error(`ci ${rule.name}: Cloudflare token failed: ${(err as Error).message}`);
       throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token");
     }
-    await this.config.db.prepare(
-      "INSERT INTO ci_tokens (cf_token_id, cf_account_id, rule, repository, run_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).bind(minted.id, cf.accountId, rule.name, claims.repository, runId, now, expiresAt).run();
+    try {
+      await this.config.db.prepare(
+        "INSERT INTO ci_tokens (cf_token_id, cf_account_id, rule, repository, run_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(minted.id, cf.accountId, rule.name, claims.repository, runId, now, expiresAt).run();
+    } catch (err) {
+      // Unrecorded, the sweep would never delete it: take it back before failing.
+      await deleteCloudflareToken({ cf, tokenId: minted.id, fetchImpl: this.config.fetchImpl }).catch(() => {});
+      throw err;
+    }
     console.log(JSON.stringify({ event: "ci_token", rule: rule.name, repository: claims.repository, ref: claims.ref, run: runId, until: new Date(expiresAt).toISOString() }));
     return {
       rule: rule.name,
@@ -185,20 +205,27 @@ export class Ci {
   // Deletes the Cloudflare tokens of expired CI credentials (they stay listed in Cloudflare until deleted).
   async sweep(): Promise<string[]> {
     const cf = this.config.cloudflare;
-    const { results } = await this.config.db.prepare(
-      "SELECT cf_token_id, cf_account_id FROM ci_tokens WHERE deleted_at IS NULL AND expires_at <= ? LIMIT 200"
-    ).bind(this.now()).all<{ cf_token_id: string; cf_account_id: string }>();
+    const now = this.now();
     const failed: string[] = [];
-    for (const row of results) {
-      try {
-        if (!cf) throw new Error("no Cloudflare issuer token");
-        await deleteCloudflareToken({ cf: { ...cf, accountId: row.cf_account_id }, tokenId: row.cf_token_id, fetchImpl: this.config.fetchImpl });
-        await this.config.db.prepare("UPDATE ci_tokens SET deleted_at = ? WHERE cf_token_id = ?").bind(this.now(), row.cf_token_id).run();
-      } catch (err) {
-        failed.push(row.cf_token_id);
-        console.error(`ci token: delete failed: ${(err as Error).message}`);
+    for (let batch = 0; batch < 20; batch++) {
+      // Deleted rows drop out of the selection; failed ones stay, so the offset skips them.
+      const { results } = await this.config.db.prepare(
+        "SELECT cf_token_id, cf_account_id FROM ci_tokens WHERE deleted_at IS NULL AND expires_at <= ? ORDER BY expires_at, cf_token_id LIMIT 50 OFFSET ?"
+      ).bind(now, failed.length).all<{ cf_token_id: string; cf_account_id: string }>();
+      if (!results.length) break;
+      for (const row of results) {
+        try {
+          if (!cf) throw new Error("no Cloudflare issuer token");
+          await deleteCloudflareToken({ cf: { ...cf, accountId: row.cf_account_id }, tokenId: row.cf_token_id, fetchImpl: this.config.fetchImpl });
+          await this.config.db.prepare("UPDATE ci_tokens SET deleted_at = ? WHERE cf_token_id = ?").bind(this.now(), row.cf_token_id).run();
+        } catch (err) {
+          failed.push(row.cf_token_id);
+          console.error(`ci token: delete failed: ${(err as Error).message}`);
+        }
       }
+      if (results.length < 50) break;
     }
+    await this.config.db.prepare("DELETE FROM ci_used WHERE expires_at <= ?").bind(now).run();
     return failed;
   }
 }

@@ -10,3 +10,8 @@ CREATE TABLE ci_tokens (
   deleted_at INTEGER
 );
 CREATE INDEX ci_tokens_cleanup ON ci_tokens (deleted_at, expires_at);
+-- OIDC tokens already exchanged at /ci/token (one Cloudflare token each); kept until they expire.
+CREATE TABLE ci_used (
+  jti TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL
+);

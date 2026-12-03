@@ -74,6 +74,7 @@ const env = (over: Partial<Env> = {}): Env => ({
   ...over
 });
 
+let jtis = 0;
 async function oidc(over: Record<string, unknown> = {}, opts: { key?: CryptoKey; kid?: string } = {}) {
   const part = (v: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(v)));
   const head = part({ alg: "RS256", typ: "JWT", kid: opts.kid ?? "gh1" });
@@ -81,7 +82,7 @@ async function oidc(over: Record<string, unknown> = {}, opts: { key?: CryptoKey;
   const body = part({
     iss: GITHUB_ISSUER, aud: AUD, exp: Math.floor(now / 1000) + 300, iat: Math.floor(now / 1000),
     repository: "acme/infra", repository_id: "1234", repository_owner: "acme", ref: "refs/heads/main",
-    event_name: "push", workflow_ref: wf, job_workflow_ref: wf, run_id: "987", ...over
+    event_name: "push", workflow_ref: wf, job_workflow_ref: wf, run_id: "987", jti: `jti-${++jtis}`, ...over
   });
   const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", opts.key ?? rsa.privateKey, new TextEncoder().encode(`${head}.${body}`)));
   return `${head}.${body}.${b64urlEncode(sig)}`;
@@ -129,10 +130,26 @@ describe("CI tokens", () => {
       [await oidc({ ref: "refs/heads/feature" }), 403],
       [await oidc({ repository_id: "999" }), 403],
       [await oidc({ workflow_ref: wfOther, job_workflow_ref: wfOther }), 403],
-      [await oidc({ job_workflow_ref: "evil/lib/.github/workflows/x.yml@refs/heads/main" }), 403]
+      [await oidc({ job_workflow_ref: "evil/lib/.github/workflows/x.yml@refs/heads/main" }), 403],
+      [await oidc({ event_name: "workflow_run" }), 403],
+      [await oidc({ jti: undefined }), 401]
     ];
     for (const [token, status] of cases) expect((await call("/ci/token", token)).status).toBe(status);
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/tokens"))).toBe(false);
+  });
+
+  test("an OIDC token buys one Cloudflare token; a job without job_workflow_ref still matches", async () => {
+    const token = await oidc({ job_workflow_ref: undefined });
+    expect((await call("/ci/token", token)).status).toBe(200);
+    expect((await call("/ci/token", token)).status).toBe(409);
+    expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/tokens"))).toHaveLength(1);
+    now += 31 * 60_000;
+    await worker.scheduled({}, env());
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM ci_used").get()).toEqual({ n: 0 });
+  });
+
+  test("no audience answers 503", async () => {
+    expect((await call("/ci/token", await oidc(), undefined, { ISSUER_URL: "", CI_AUDIENCE: "" })).status).toBe(503);
   });
 
   test("broken rules answer 503; a rule may never cover pull requests", async () => {
@@ -140,6 +157,8 @@ describe("CI tokens", () => {
     expect(() => parseCiRules([{ ...RULES[0], events: ["pull_request"] }])).toThrow("pull request");
     expect(() => parseCiRules([{ ...RULES[0], minutes: 120 }])).toThrow("minutes");
     expect(() => parseCiRules([{ ...RULES[0], cloudflare: [], sign: [] }])).toThrow("grants nothing");
+    expect(() => parseCiRules([{ ...RULES[0], cloudflare: [{ scope: "r2-bucket", bucket: "a/b", permissions: ["x"] }] }])).toThrow("bucket");
+    expect(() => parseCiRules([{ ...RULES[0], events: ["workflow_run"] }])).toThrow("pull request");
   });
 });
 
