@@ -69,6 +69,11 @@ async function decide(action: string, fields: Record<string, unknown>) {
 }
 
 describe("provisioner", () => {
+  test("the global fetch is never called as a method (Workers would throw Illegal invocation)", async () => {
+    const src = await Bun.file(new URL("../src/provisioner.ts", import.meta.url)).text();
+    expect(src).not.toMatch(/fetchImpl \?\? fetch;/);
+  });
+
   test("an approved environment asks, the owner gets a link, approves with a passkey; the token lands in the Worker only", async () => {
     const asked = await ask({ worker: "acme-app-prod", note: "launch" });
     expect(asked.status).toBe(200);

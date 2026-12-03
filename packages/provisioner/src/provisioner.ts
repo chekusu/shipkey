@@ -100,7 +100,8 @@ export class Provisioner {
   private readonly f: typeof fetch;
   constructor(private readonly config: ProvisionerConfig) {
     this.now = config.now ?? Date.now;
-    this.f = config.fetchImpl ?? fetch;
+    // Never the global fetch as a method of this object: Workers throw "Illegal invocation" when it is called that way.
+    this.f = config.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   }
 
   private get db() { return this.config.db; }
