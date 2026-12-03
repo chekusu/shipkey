@@ -1,53 +1,70 @@
 // The approval page: open the link from the notice (the check code is the URL fragment, never sent to the server
-// except in the lookup), read the plan, approve or reject with a passkey. Below it: the product tokens, with revoke.
+// except in the lookup), read the plan, approve or reject with a passkey. "Tokens" lists product tokens, with revoke.
+
+import { PAGE_FOOTER, pageHead, topBar } from "../../issuer/src/brand";
 
 export function approvalPage(options: { base: string; title: string }): string {
   const config = JSON.stringify(options).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Product tokens</title>
-<style>
-  :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fff; --muted: #6e6e73; --line: #d2d2d7; --accent: #0a66d8; --bad: #c0362c; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #111; --muted: #a1a1a6; --line: #3a3a3c; --accent: #4c9bff; --bad: #ff6b5e; } }
-  body { margin: 0; padding: 24px 16px; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
-  main { max-width: 640px; margin: 0 auto; }
-  h1 { font-size: 22px; margin: 0 0 16px; }
-  input { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; width: 10em; text-transform: uppercase; }
-  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.danger { color: var(--bad); }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 16px 0; }
-  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
-  .ok { color: var(--accent); } .err { color: var(--bad); }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; } td, th { text-align: left; padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; }
-  section { margin-bottom: 32px; }
-</style>
+${pageHead("Product tokens")}
 </head>
 <body>
 <main>
-<h1>Product tokens</h1>
-<section>
-  <form id="find"><input id="code" placeholder="XXXX-XXXX" autocomplete="off"> <button>Look up</button></form>
-  <div id="request" hidden>
-    <dl id="details"></dl>
-    <button id="yes" class="primary">Approve with passkey</button> <button id="no" class="danger">Reject</button>
+${topBar("provisioner")}
+
+<div class="tabs" role="tablist">
+  <button id="tab-approve" role="tab" aria-selected="true">Approve</button>
+  <button id="tab-list" role="tab" aria-selected="false">Tokens</button>
+</div>
+
+<section id="approve">
+  <div id="lookup">
+    <p class="prompt">provision --product</p>
+    <h1>Approve a product token</h1>
+    <p class="lead">Open the link from the notice, or type the check code of the request.</p>
+    <div class="card">
+      <form id="find" class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" aria-label="Check code"><button>Look up</button></form>
+    </div>
   </div>
-  <p id="result"></p>
+
+  <div id="request" class="card" hidden>
+    <div class="head-row"><span class="prompt">product token request</span><span id="status" class="badge"></span></div>
+    <p class="subject" id="product"></p>
+    <dl class="kv" id="details"></dl>
+    <div class="actions" id="buttons">
+      <button id="yes" class="go">Approve with passkey</button>
+      <button id="no" class="danger">Reject</button>
+    </div>
+    <p class="hint" id="explain">Approving signs a gateway token for exactly this plan and writes it into the Worker's secret. Nobody sees the token, and it replaces the one the Worker had.</p>
+  </div>
+
+  <div id="result"></div>
 </section>
-<section>
-  <button id="load">Show product tokens (passkey)</button>
-  <div id="tokens"></div>
+
+<section id="list" hidden>
+  <p class="prompt">tokens --all</p>
+  <h1>Product tokens</h1>
+  <p class="lead">Every token this provisioner signed. Revoking stops it at the gateway within a couple of minutes.</p>
+  <div class="card">
+    <button id="load" class="go">Show tokens with passkey</button>
+    <div id="tokens"></div>
+  </div>
 </section>
+${PAGE_FOOTER}
 </main>
+
 <script>
 const CONFIG = ${config};
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const say = (value, cls) => { $("result").textContent = value; $("result").className = cls || ""; };
+const notice = (box, text, kind) => { box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
+const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+const KIND = { approved: "ok", pending: "warn", failed: "bad", rejected: "bad", lapsed: "", revoked: "bad", live: "ok" };
+const badge = (s) => el("span", "badge " + (KIND[s] || ""), s);
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -68,52 +85,82 @@ async function withPasskey(body) {
   } });
 }
 
+function chips(items) { const box = el("div", "chips"); for (const i of items) box.append(el("span", "chip", i)); return box; }
+
 function show(r) {
+  $("product").textContent = r.product;
+  $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
+  const target = el("span", "mono", r.worker + " → " + r.secretName);
   const dl = $("details"); dl.replaceChildren();
-  for (const [k, v] of [["Product", r.product], ["Writes into", "Worker " + r.worker + ", secret " + r.secretName], ["Providers", r.providers.join(", ")],
-      ["Valid for", r.days + " days"], ["Audience", r.audience], ["Asked by", r.requestedBy], ["Note", r.note], ["Status", r.status], ["Token", r.token], ["Error", r.error]]) {
+  for (const [k, v] of [["Writes into", target], ["Providers", chips(r.providers)], ["Valid for", r.days + " days"], ["Audience", r.audience],
+      ["Asked by", r.requestedBy], ["Note", r.note], ["Asked", when(r.createdAt)], ["Token", r.token ? el("span", "mono", r.token) : null], ["Error", r.error]]) {
     if (v === null || v === undefined || v === "") continue;
-    const dt = document.createElement("dt"); dt.textContent = k;
-    const dd = document.createElement("dd"); dd.textContent = String(v);
-    dl.append(dt, dd);
+    dl.append(el("dt", "", k));
+    const dd = el("dd"); if (v instanceof Node) dd.append(v); else dd.textContent = String(v); dl.append(dd);
   }
+  const pending = r.status === "pending";
+  $("buttons").hidden = $("explain").hidden = !pending;
+  $("yes").disabled = $("no").disabled = false;
+  $("lookup").hidden = true;
   $("request").hidden = false;
-  $("yes").hidden = $("no").hidden = r.status !== "pending";
 }
 
 let code = "";
 async function find(value) {
-  say(""); $("request").hidden = true;
-  try { code = value; show((await api("/approvals/find", { code })).request); } catch (err) { say(err.message, "err"); }
+  $("result").replaceChildren(); $("request").hidden = true;
+  try { code = value; show((await api("/approvals/find", { code })).request); } catch (err) { notice($("result"), err.message, "bad"); }
 }
 $("find").onsubmit = (event) => { event.preventDefault(); find($("code").value); };
 for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
   $(id).onclick = async () => {
-    try { const r = (await withPasskey({ action, code })).request; show(r); say(r.status === "approved" ? "Approved: the token is in the Worker." : r.status, r.status === "failed" ? "err" : "ok"); }
-    catch (err) { say(err.message, "err"); }
+    $("yes").disabled = $("no").disabled = true;
+    try {
+      const r = (await withPasskey({ action, code })).request;
+      show(r);
+      if (r.status === "approved") notice($("result"), "Done: the token is in " + r.worker + " as " + r.secretName + ".", "ok");
+      else if (r.status === "failed") notice($("result"), "The token could not be written, and was revoked: " + (r.error || ""), "bad");
+      else notice($("result"), r.product + ": " + r.status + ".");
+    } catch (err) { $("yes").disabled = $("no").disabled = false; notice($("result"), err.message, "bad"); }
   };
 }
 
 $("load").onclick = async () => {
+  const box = $("tokens");
   try {
     const data = await withPasskey({ action: "list" });
-    const table = document.createElement("table");
-    table.innerHTML = "<tr><th>Product</th><th>Worker / secret</th><th>Providers</th><th>Until</th><th></th></tr>";
+    $("load").hidden = true;
+    const wrap = el("div", "table-wrap");
+    const table = el("table");
+    table.innerHTML = "<tr><th>Product</th><th>Writes into</th><th>Until</th><th></th></tr>";
     for (const t of data.tokens) {
       const tr = table.insertRow();
-      for (const v of [t.product + "\\n" + t.gid, t.worker + " / " + t.secretName, t.providers.join(", "), (t.revokedAt ? "revoked " + t.revokedAt.slice(0, 10) : t.expiresAt.slice(0, 10))]) {
-        const td = tr.insertCell(); td.textContent = v; td.style.whiteSpace = "pre-line";
-      }
-      const td = tr.insertCell();
-      if (!t.revokedAt) {
-        const b = document.createElement("button"); b.className = "danger"; b.textContent = "Revoke";
-        b.onclick = async () => { try { await withPasskey({ action: "revoke", token: t.gid }); b.replaceWith("revoked"); } catch (err) { alert(err.message); } };
+      const name = el("td"); name.append(el("div", "", t.product), el("div", "muted mono tiny", t.gid));
+      const target = el("td"); target.append(el("div", "mono tiny", t.worker + " → " + t.secretName), chips(t.providers));
+      tr.append(name, target, el("td", "muted", t.revokedAt ? "" : when(t.expiresAt)));
+      const td = el("td"); tr.append(td);
+      if (t.revokedAt) td.append(badge("revoked"));
+      else {
+        const b = el("button", "danger small", "Revoke");
+        b.onclick = async () => {
+          if (!confirm("Revoke the token of " + t.product + "? Its Worker stops reaching the gateway.")) return;
+          try { await withPasskey({ action: "revoke", token: t.gid }); b.replaceWith(badge("revoked")); } catch (err) { alert(err.message); }
+        };
         td.append(b);
       }
     }
-    $("tokens").replaceChildren(table);
-  } catch (err) { $("tokens").textContent = err.message; }
+    wrap.append(table);
+    box.replaceChildren(wrap);
+    if (!data.tokens.length) box.append(el("p", "hint", "No product tokens yet."));
+  } catch (err) { notice(box, err.message, "bad"); }
 };
+
+const tab = (t) => {
+  $("approve").hidden = t !== "approve"; $("list").hidden = t !== "list";
+  $("tab-approve").setAttribute("aria-selected", String(t === "approve"));
+  $("tab-list").setAttribute("aria-selected", String(t === "list"));
+};
+$("tab-approve").onclick = () => tab("approve");
+$("tab-list").onclick = () => tab("list");
 
 const fromHash = decodeURIComponent(location.hash.slice(1));
 if (fromHash) { history.replaceState(null, "", location.pathname); $("code").value = fromHash; find(fromHash); }

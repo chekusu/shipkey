@@ -7,6 +7,7 @@
 // request can be mailed to the owner. Asking does nothing by itself: only a passkey approval of the plan, shown in full
 // on the approval page and bound into the passkey challenge, signs and writes anything.
 
+import { type MailParts, mailHtml, mailText } from "../../issuer/src/brand";
 import { randomB64, randomHex, sameString, sha256b64, signGatewayToken, type SigningKey } from "../../issuer/src/crypto";
 import type { D1Database } from "../../issuer/src/db";
 import { type Approver, type AssertionCredential, AssertionError, clientDataOf, verifyAssertion } from "../../issuer/src/webauthn";
@@ -101,7 +102,7 @@ export class Provisioner {
   constructor(private readonly config: ProvisionerConfig) {
     this.now = config.now ?? Date.now;
     // Never the global fetch as a method of this object: Workers throw "Illegal invocation" when it is called that way.
-    this.f = config.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+    this.f = config.fetchImpl ?? (((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init)) as typeof fetch);
   }
 
   private get db() { return this.config.db; }
@@ -366,25 +367,28 @@ export class Provisioner {
   private async notify(row: RequestRow): Promise<string> {
     const m = this.config.mailer;
     if (!m || !m.to.length) return "off";
-    const link = approvalLink(this.config.approveUrl, row.code);
-    const lines = [
-      `${row.requested_by} asks for a gateway token for the product ${row.product}.`,
-      `Worker ${row.worker}, secret ${row.secret_name}; providers ${JSON.parse(row.providers).join(", ")}; ${row.days} days.`,
-      row.note ? `Note: ${row.note}` : "",
-      "",
-      "Open this link and approve with your passkey:",
-      link,
-      "",
-      `Request ${row.id}`
-    ].filter((line, i, all) => line || (i > 0 && all[i - 1]));
-    const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const plan = this.plan(row);
+    const parts: MailParts = {
+      preheader: `${row.requested_by} asks for a gateway token for ${row.product}. One passkey touch to approve.`,
+      eyebrow: "product token request",
+      title: `A gateway token for ${row.product}`,
+      intro: `${row.requested_by} asks to give the product ${row.product} a token for the model gateway. Approving writes it straight into the Worker below; nobody sees it.`,
+      rows: [
+        ["Product", plan.product], ["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")],
+        ["Valid for", `${plan.days} days`], ["Note", row.note], ["Request", row.id]
+      ],
+      button: { href: approvalLink(this.config.approveUrl, row.code), label: "Review and approve" },
+      code: row.code,
+      outro: "Not expecting this? Ignore it: nothing is signed or written until you approve, and the request lapses in 24 hours.",
+      footer: "shipkey provisioner · this mail holds no key"
+    };
     try {
       const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({
-          from: { address: m.from, name: m.fromName ?? "Provisioner" }, to: m.to, subject: `Product token request: ${row.product}`,
-          text: lines.join("\n"), html: `<p>${lines.map((l) => (l === link ? `<a href="${esc(link)}">${esc(link)}</a>` : esc(l))).join("<br>")}</p>`
+          from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: `Product token request: ${row.product}`,
+          text: mailText(parts), html: mailHtml(parts)
         }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)

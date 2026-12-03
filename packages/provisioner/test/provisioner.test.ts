@@ -81,6 +81,8 @@ describe("provisioner", () => {
     expect(asked.data.notified).toBe("sent");
     const mail = calls.find((c) => c.url.endsWith("/email/sending/send"))!;
     expect(mail.body.text).toContain(`https://keys.test/provision/#${asked.data.code}`);
+    expect(mail.body.html).toContain(`href="https://keys.test/provision/#${asked.data.code}"`);
+    expect(mail.body.html).toContain("acme-app-prod → GATEWAY_TOKEN");
 
     const done = await decide("approve", { code: asked.data.code });
     expect(done.status).toBe(200);
