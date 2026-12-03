@@ -22,7 +22,7 @@ product Worker ──(token)──▶ gateway ──(real key)──▶ provider
 ## Who may ask
 
 `POST /requests` takes a gateway token from an environment the [issuer](../issuer) approved (`Authorization: Bearer
-sk1.…`, checked with `REQUESTER_PUBLIC_KEYS`). That makes a request worth mailing: it comes from a known environment.
+sk1.…`, or `x-shipkey-token: sk1.…` where a proxy drops `Authorization`; checked with `REQUESTER_PUBLIC_KEYS`). That makes a request worth mailing: it comes from a known environment.
 Asking does nothing by itself.
 
 ```
