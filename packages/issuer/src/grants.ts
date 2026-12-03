@@ -26,7 +26,7 @@ import {
 } from "./crypto";
 import type { D1Database } from "./db";
 import { type Manifest, ManifestError, manifestHash } from "./manifest";
-import { type CloudflareIssuer, deleteCloudflareToken, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
+import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import { type Mailer, sendNotice } from "./notify";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
@@ -100,6 +100,8 @@ interface GrantRow {
   cf_token_id: string | null;
   cf_account_id: string | null;
   cf_deleted_at: number | null;
+  ts_key_id: string | null;
+  ts_deleted_at: number | null;
   notified: string | null;
 }
 
@@ -384,14 +386,18 @@ export class Issuer {
     }
     const token = `cg_${randomB64(32)}`;
     const { meta } = await this.db.prepare(
-      `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?
+      `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?
        WHERE id = ? AND status = 'approved' AND renew_until > ?`
     ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts),
-      cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, id, now).run();
+      cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, tailscale?.id ?? null, id, now).run();
     row = await this.row(id);
     if (meta.changes !== 1) {
-      // Lost a race: collected or revoked meanwhile. What was minted for this answer is not handed out.
-      if (cloudflare) await deleteCloudflareToken({ cf: cf!, tokenId: cloudflare.id, fetchImpl: this.fetchImpl }).catch(() => {});
+      // Lost a race: collected or revoked meanwhile. What was minted for this answer is not handed out; it is recorded
+      // first, so a failed delete is retried by the sweep.
+      await this.discard([
+        ...(cloudflare ? [{ kind: "cloudflare" as const, id: cloudflare.id, accountId: cf!.accountId }] : []),
+        ...(tailscale ? [{ kind: "tailscale" as const, id: tailscale.id, accountId: null }] : [])
+      ]);
       if (row.status === "issued") throw new HttpError(409, "already_issued", "This grant was already collected; ask for a new one");
       return this.requesterView(row);
     }
@@ -528,9 +534,11 @@ export class Issuer {
     ]);
     const revoked = updated.results.map((item) => item.id).sort();
     console.log(JSON.stringify({ event: "grants_revoked", env, by, grants: revoked }));
-    // Their Cloudflare tokens go now; one that cannot be deleted stays pending and the sweep retries it.
-    const pending = await this.deleteMinted(`env = ? AND status = 'revoked'`, [env]);
-    return { env, revoked, cloudflarePending: pending };
+    // Their minted credentials go now: Cloudflare tokens, and Tailscale auth keys (no new nodes). One that cannot be
+    // deleted stays pending and the sweep retries it.
+    const cf = await this.deleteMinted(`env = ? AND status = 'revoked'`, [env]);
+    const ts = await this.deleteTailscaleKeys(`env = ? AND status = 'revoked'`, [env]);
+    return { env, revoked, cloudflarePending: cf.pending, tailscalePending: ts };
   }
 
   // Values the grant may read. Its scope is the manifest's read.keys when it was issued; a name taken out of the
@@ -575,32 +583,93 @@ export class Issuer {
     return { keys: await Promise.all([...new Set(xs)].map(jwkOf)) };
   }
 
-  // Deletes the Cloudflare tokens of grants matching `where` that are not deleted yet; returns the ids that failed.
-  private async deleteMinted(where: string, params: unknown[]): Promise<string[]> {
+  // Deletes the Cloudflare tokens of grants matching `where` that are not deleted yet, all of them, a batch at a time;
+  // answers the ids that are still to delete (failed, or beyond this run's limit).
+  private async deleteMinted(where: string, params: unknown[]): Promise<{ pending: string[] }> {
     const cf = this.config.cloudflare;
+    const failed: string[] = [];
+    for (let batch = 0; batch < 20; batch++) {
+      // Deleted rows drop out of the selection; failed ones stay, so the offset skips them.
+      const { results } = await this.db.prepare(
+        `SELECT id, cf_token_id, cf_account_id FROM grants WHERE cf_token_id IS NOT NULL AND cf_deleted_at IS NULL AND (${where})
+         ORDER BY id LIMIT 50 OFFSET ?`
+      ).bind(...params, failed.length).all<{ id: string; cf_token_id: string; cf_account_id: string }>();
+      if (!results.length) return { pending: failed };
+      for (const row of results) {
+        try {
+          if (!cf) throw new Error("no Cloudflare issuer token");
+          await deleteCloudflareToken({ cf: { ...cf, accountId: row.cf_account_id }, tokenId: row.cf_token_id, fetchImpl: this.fetchImpl });
+          await this.db.prepare("UPDATE grants SET cf_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
+        } catch (err) {
+          failed.push(row.id);
+          console.error(`grant ${row.id}: deleting its Cloudflare token failed: ${(err as Error).message}`);
+        }
+      }
+    }
     const { results } = await this.db.prepare(
-      `SELECT id, cf_token_id, cf_account_id FROM grants WHERE cf_token_id IS NOT NULL AND cf_deleted_at IS NULL AND (${where}) LIMIT 50`
-    ).bind(...params).all<{ id: string; cf_token_id: string; cf_account_id: string }>();
+      `SELECT id FROM grants WHERE cf_token_id IS NOT NULL AND cf_deleted_at IS NULL AND (${where})`
+    ).bind(...params).all<{ id: string }>();
+    return { pending: results.map((row) => row.id) };
+  }
+
+  // Deletes the Tailscale auth keys of grants matching `where`; answers the ids that failed.
+  private async deleteTailscaleKeys(where: string, params: unknown[]): Promise<string[]> {
+    const { results } = await this.db.prepare(
+      `SELECT id, ts_key_id FROM grants WHERE ts_key_id IS NOT NULL AND ts_deleted_at IS NULL AND (${where}) LIMIT 200`
+    ).bind(...params).all<{ id: string; ts_key_id: string }>();
     const failed: string[] = [];
     for (const row of results) {
       try {
-        if (!cf) throw new Error("no Cloudflare issuer token");
-        await deleteCloudflareToken({ cf: { ...cf, accountId: row.cf_account_id }, tokenId: row.cf_token_id, fetchImpl: this.fetchImpl });
-        await this.db.prepare("UPDATE grants SET cf_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
+        if (!this.config.tailscale) throw new Error("no Tailscale OAuth client");
+        await deleteTailscaleKey({ ts: this.config.tailscale, keyId: row.ts_key_id, fetchImpl: this.fetchImpl });
+        await this.db.prepare("UPDATE grants SET ts_deleted_at = ? WHERE id = ?").bind(this.now(), row.id).run();
       } catch (err) {
         failed.push(row.id);
-        console.error(`grant ${row.id}: deleting its Cloudflare token failed: ${(err as Error).message}`);
+        console.error(`grant ${row.id}: deleting its Tailscale key failed: ${(err as Error).message}`);
+      }
+    }
+    return failed;
+  }
+
+  // Records minted credentials that were never handed out, then deletes them; a failed delete stays recorded.
+  private async discard(items: { kind: "cloudflare" | "tailscale"; id: string; accountId: string | null }[]): Promise<void> {
+    for (const item of items) {
+      await this.db.prepare("INSERT OR IGNORE INTO orphans (kind, id, account_id, created_at) VALUES (?, ?, ?, ?)")
+        .bind(item.kind, item.id, item.accountId, this.now()).run();
+    }
+    await this.deleteOrphans();
+  }
+
+  private async deleteOrphans(): Promise<string[]> {
+    const { results } = await this.db.prepare("SELECT kind, id, account_id FROM orphans ORDER BY created_at LIMIT 100")
+      .all<{ kind: string; id: string; account_id: string | null }>();
+    const failed: string[] = [];
+    for (const row of results) {
+      try {
+        if (row.kind === "cloudflare") {
+          if (!this.config.cloudflare) throw new Error("no Cloudflare issuer token");
+          await deleteCloudflareToken({ cf: { ...this.config.cloudflare, accountId: row.account_id ?? this.config.cloudflare.accountId }, tokenId: row.id, fetchImpl: this.fetchImpl });
+        } else {
+          if (!this.config.tailscale) throw new Error("no Tailscale OAuth client");
+          await deleteTailscaleKey({ ts: this.config.tailscale, keyId: row.id, fetchImpl: this.fetchImpl });
+        }
+        await this.db.prepare("DELETE FROM orphans WHERE kind = ? AND id = ?").bind(row.kind, row.id).run();
+      } catch (err) {
+        failed.push(`${row.kind}:${row.id}`);
+        console.error(`orphaned ${row.kind} credential: delete failed: ${(err as Error).message}`);
       }
     }
     return failed;
   }
 
   // Periodic upkeep: lapse stale requests, drop used-up challenges, delete the Cloudflare tokens of expired and
-  // revoked grants.
-  async sweep(): Promise<{ cloudflarePending: string[] }> {
+  // revoked grants, the Tailscale keys of revoked ones (expired keys lapse by themselves), and orphaned credentials.
+  async sweep(): Promise<{ cloudflarePending: string[]; tailscalePending: string[]; orphansPending: string[] }> {
     await this.lapse();
     await this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(this.now()).run();
-    return { cloudflarePending: await this.deleteMinted("status = 'revoked' OR expires_at <= ?", [this.now()]) };
+    const cf = await this.deleteMinted("status = 'revoked' OR expires_at <= ?", [this.now()]);
+    const ts = await this.deleteTailscaleKeys("status = 'revoked' AND expires_at > ?", [this.now()]);
+    return { cloudflarePending: cf.pending, tailscalePending: ts, orphansPending: await this.deleteOrphans() };
   }
 
   // The grant list for the approval page, behind a passkey: step 1, the options.

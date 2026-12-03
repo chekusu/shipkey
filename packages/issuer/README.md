@@ -98,6 +98,15 @@ nobody gets more than what was approved.
 Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
 expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
 
+### Tailscale
+
+Revoking a grant deletes its auth key, so the environment cannot enrol new nodes. It does not remove nodes already
+enrolled with it: Tailscale does not say which nodes a key enrolled, an enrolled node stays authorised after its key
+expires, and tagged nodes have node-key expiry off by default. The keys are ephemeral, so a node goes away when its
+container stops; a container that keeps running after its grant is revoked keeps its node until it is removed in
+the Tailscale admin console (or by an automation that knows the nodes, e.g. by hostname). Give the manifest's tags
+an ACL that reaches only what a grant may reach anyway.
+
 ### Notices
 
 When an environment that was approved before has to be approved again (its window is over, or the manifest changed),
