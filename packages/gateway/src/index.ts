@@ -8,6 +8,7 @@
 import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
 import { isRevoked } from "./revocations";
 import { looksLikeGrantToken, verifyGrantToken, type GrantClaims } from "./token";
+import { isUpgrade, offeredProtocols, relay, runtime, type Socket } from "./websocket";
 
 export interface Env {
   GRANT_PUBLIC_KEYS: string;   // JSON list, or comma separated, of base64url raw Ed25519 public keys
@@ -62,6 +63,13 @@ export function findToken(request: Request, url: URL, routes: Routes, provider?:
     const token = value.replace(/^(Bearer|Key|Token)\s+/i, "").trim();
     if (looksLikeGrantToken(token)) return token;
   }
+  if (provider?.protocolToken) {
+    for (const offered of offeredProtocols(request)) {
+      if (!offered.startsWith(provider.protocolToken)) continue;
+      const token = offered.slice(provider.protocolToken.length);
+      if (looksLikeGrantToken(token)) return token;
+    }
+  }
   if (!provider?.queryToken) return null;
   for (const name of routes.credentialQuery) {
     const value = url.searchParams.get(name);
@@ -113,6 +121,14 @@ export function upstreamHeaders(request: Request, provider: Provider, key: strin
     const lower = name.toLowerCase();
     if (DROP_HEADERS.has(lower) || lower.startsWith("cf-") || lower.startsWith("x-forwarded-")) continue;
     if (credentialHeaders.includes(lower)) continue;
+    // The gateway ends the agent's WebSocket and opens its own to the provider: the handshake's key, version and
+    // extensions are the runtime's to choose. Subprotocols pass, except one that carries the token.
+    if (lower === "sec-websocket-key" || lower === "sec-websocket-version" || lower === "sec-websocket-extensions") continue;
+    if (lower === "sec-websocket-protocol") {
+      const kept = offeredProtocols(request).filter((item) => !(provider.protocolToken && item.startsWith(provider.protocolToken)));
+      if (kept.length) headers.set(name, kept.join(", "));
+      continue;
+    }
     headers.set(name, value);
   }
   for (const inject of provider.inject) {
@@ -189,7 +205,17 @@ export default {
     }
     // One line per call: who, what, how it went. Never the key or the token.
     console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: upstream.status, ms: Date.now() - started }));
-    if ((upstream as Response & { webSocket?: unknown }).webSocket) return upstream;
+    const socket = (upstream as Response & { webSocket?: Socket | null }).webSocket;
+    if (socket && isUpgrade(request) && runtime.available()) {
+      const protocol = upstream.headers.get("sec-websocket-protocol");
+      return relay(socket, {
+        expiresAt: claims.exp * 1000,
+        now: Date.now,
+        protocol: protocol && !(provider.protocolToken && protocol.startsWith(provider.protocolToken)) ? protocol : null,
+        log: (entry) => console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, path: target.pathname, websocket: entry }))
+      });
+    }
+    if (socket) return upstream;
     const out = new Response(upstream.body, upstream);
     // The provider's cookies are for the gateway's own account session, if anything: never the agent's business.
     out.headers.delete("set-cookie");
