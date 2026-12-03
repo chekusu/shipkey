@@ -133,6 +133,28 @@ export async function issuerFor(env: Env): Promise<Issuer> {
   });
 }
 
+// REVOCATION_UPSTREAMS strictly: unset or empty means none; anything else must be a JSON list (or comma separated) of
+// https URLs, else it throws.
+export function upstreamUrls(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  let items: unknown;
+  if (Array.isArray(value)) items = value;
+  else {
+    const text = String(value).trim();
+    if (!text) return [];
+    if (text.startsWith("[")) {
+      try { items = JSON.parse(text); } catch { throw new Error("not a JSON list"); }
+    } else items = text.split(",").map((item) => item.trim());
+  }
+  if (!Array.isArray(items)) throw new Error("not a list");
+  return items.map((item) => {
+    let url: URL;
+    try { url = new URL(String(item)); } catch { throw new Error(`not a URL: ${String(item).slice(0, 80)}`); }
+    if (url.protocol !== "https:") throw new Error(`not https: ${url.host}`);
+    return url.toString();
+  });
+}
+
 async function upstreamRevoked(url: string): Promise<string[]> {
   const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000), cf: { cacheTtl: 30 } } as RequestInit);
   if (!res.ok) throw new Error(`${new URL(url).host}: HTTP ${res.status}`);
@@ -185,7 +207,14 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (path === "/revoked" && method === "GET") {
     const own = await issuer.revokedIds();
-    const upstreams = list(env.REVOCATION_UPSTREAMS);
+    let upstreams: string[];
+    try {
+      upstreams = upstreamUrls(env.REVOCATION_UPSTREAMS);
+    } catch (err) {
+      // A broken setting must not read as "no upstream": the gateway would take our list as complete.
+      console.error(`issuer: REVOCATION_UPSTREAMS: ${(err as Error).message}`);
+      return json(503, { error: "revocation_upstreams_misconfigured" });
+    }
     if (!upstreams.length) return json(200, { revoked: own }, { "cache-control": "public, max-age=30" });
     // While another issuer's tokens are still trusted (a migration), its revocations are published here too, so the
     // gateway needs one REVOCATION_URL. One that cannot be read fails the whole list: the gateway then keeps its last

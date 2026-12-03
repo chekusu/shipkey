@@ -320,6 +320,10 @@ describe("revocation upstreams", () => {
     const down = await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: "https://old.test/revoked" } });
     expect(down.status).toBe(503);
     expect((await call("GET", "/revoked")).data.revoked).toEqual([asked.data.id]);
+    for (const broken of ['["https://old.test/revoked",]', "ftp://old.test/revoked", "not a url", '{"a":1}']) {
+      expect((await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: broken } })).status).toBe(503);
+    }
+    expect((await call("GET", "/revoked", { env: { REVOCATION_UPSTREAMS: "" } })).status).toBe(200);
   });
 });
 
