@@ -128,9 +128,11 @@ export class Provisioner {
 
   // An environment the issuer approved asks for a product token.
   async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown }) {
-    const auth = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+    // Also x-shipkey-token: a platform proxy that adds a network secret for this host (Claude's) does not pass
+    // Authorization on.
+    const auth = (request.headers.get("x-shipkey-token") || request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
     const asker = auth ? await verifyGrantToken(auth, this.config.requesterKeys, this.now(), this.config.requesterAudience || undefined) : null;
-    if (!asker) throw new HttpError(401, "grant_token_required", "Send a gateway token from an approved environment as a Bearer token");
+    if (!asker) throw new HttpError(401, "grant_token_required", "Send a gateway token from an approved environment (Authorization: Bearer, or x-shipkey-token)");
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
     const secretName = String(body?.secretName ?? "GATEWAY_TOKEN");

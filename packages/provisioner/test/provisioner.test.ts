@@ -122,6 +122,8 @@ describe("provisioner", () => {
     const t = await askerToken();
     const auth = { authorization: `Bearer ${t}` };
     expect((await call("POST", "/requests", { product: "x", providers: ["openai"] })).status).toBe(401);
+    // Behind a proxy that drops Authorization, the token comes in x-shipkey-token.
+    expect((await call("POST", "/requests", { product: "x", providers: ["openai"] }, { "x-shipkey-token": t })).status).toBe(200);
     expect((await call("POST", "/requests", { product: "x", providers: ["openai"] }, { authorization: `Bearer ${await askerToken({ exp: 1 })}` })).status).toBe(401);
     expect((await call("POST", "/requests", { product: "x", worker: "shipkey-issuer", providers: ["openai"] }, auth)).status).toBe(403);
     expect((await call("POST", "/requests", { product: "x", secretName: "GRANT_SIGNING_KEY", providers: ["openai"] }, auth)).status).toBe(400);
