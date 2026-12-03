@@ -1,12 +1,13 @@
 // Test helpers: D1 on SQLite (the real migration SQL), an issuer key, and a software passkey.
 import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { b64urlEncode, concat, sha256, utf8 } from "../src/crypto";
 import type { D1Database, D1PreparedStatement, D1Result } from "../src/db";
 
 export function sqliteD1(): D1Database & { sqlite: Database } {
   const sqlite = new Database(":memory:");
-  sqlite.exec(readFileSync(new URL("../migrations/0001_grants.sql", import.meta.url), "utf8"));
+  const dir = new URL("../migrations/", import.meta.url);
+  for (const name of readdirSync(dir).filter((file) => file.endsWith(".sql")).sort()) sqlite.exec(readFileSync(new URL(name, dir), "utf8"));
   const statement = (sql: string, params: unknown[] = []): D1PreparedStatement & { exec(): D1Result } => {
     const values = () => params.map((value) => (value === undefined ? null : value)) as any[];
     const exec = (): D1Result => {

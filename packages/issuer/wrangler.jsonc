@@ -13,7 +13,12 @@
   "triggers": { "crons": ["*/15 * * * *"] },
   // Per client IP, for asking, check-code lookups and passkey actions.
   "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }],
+  // Secrets: GRANT_SIGNING_KEY; optional CLOUDFLARE_ISSUER_TOKEN, TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_CLIENT_SECRET,
+  // NOTIFY_EMAIL_TOKEN; and the <SERVICE>__<KEY> values grants read.
   "vars": {
+    "CLOUDFLARE_ACCOUNT_ID": "",
+    "NOTIFY_TO": "[]",
+    "NOTIFY_FROM": "keys@example.com",
     // The passkey relying party: the approval page's host, or a parent domain of it.
     "RP_ID": "issuer.example.com",
     // "iss" of the JWTs this issuer signs; the public keys are at <ISSUER_URL>/jwks.json.
