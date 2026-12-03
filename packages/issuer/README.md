@@ -155,6 +155,3 @@ A workflow with `permissions: id-token: write` asks GitHub for an OIDC token wit
 ```
 
 Pull request events never match, and nothing returns a secret's value.
-
-## Planned
-
