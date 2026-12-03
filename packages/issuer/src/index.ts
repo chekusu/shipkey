@@ -36,6 +36,7 @@ export interface Env {
   GRANT_SIGNING_KEY?: string;
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
+  REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -132,6 +133,14 @@ export async function issuerFor(env: Env): Promise<Issuer> {
   });
 }
 
+async function upstreamRevoked(url: string): Promise<string[]> {
+  const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000), cf: { cacheTtl: 30 } } as RequestInit);
+  if (!res.ok) throw new Error(`${new URL(url).host}: HTTP ${res.status}`);
+  const data: any = await res.json().catch(() => null);
+  if (!Array.isArray(data?.revoked) || data.revoked.some((id: unknown) => typeof id !== "string")) throw new Error(`${new URL(url).host}: not a revocation list`);
+  return data.revoked;
+}
+
 async function body(request: Request): Promise<any> {
   const text = await request.text();
   if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
@@ -175,7 +184,19 @@ async function route(request: Request, env: Env): Promise<Response> {
   const issuer = await issuerFor(env);
 
   if (path === "/revoked" && method === "GET") {
-    return json(200, { revoked: await issuer.revokedIds() }, { "cache-control": "public, max-age=30" });
+    const own = await issuer.revokedIds();
+    const upstreams = list(env.REVOCATION_UPSTREAMS);
+    if (!upstreams.length) return json(200, { revoked: own }, { "cache-control": "public, max-age=30" });
+    // While another issuer's tokens are still trusted (a migration), its revocations are published here too, so the
+    // gateway needs one REVOCATION_URL. One that cannot be read fails the whole list: the gateway then keeps its last
+    // list for a while and refuses everything after that, exactly as if it read the other issuer itself.
+    try {
+      const theirs = await Promise.all(upstreams.map(upstreamRevoked));
+      return json(200, { revoked: [...new Set([...own, ...theirs.flat()])].sort() }, { "cache-control": "public, max-age=30" });
+    } catch (err) {
+      console.error(`issuer: revocation upstream unreadable: ${(err as Error).message}`);
+      return json(503, { error: "revocation_upstream_unavailable" });
+    }
   }
   if (path === "/jwks.json" && method === "GET") {
     return json(200, await issuer.jwks(), { "cache-control": "public, max-age=300" });
