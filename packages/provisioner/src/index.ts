@@ -49,6 +49,7 @@ export interface Env {
   ASC_ISSUER_ID?: string;
   ASC_PRIVATE_KEY?: string;              // secret: the .p8
   ASC_API?: string;                      // default https://api.appstoreconnect.apple.com
+  BACKEND_RUNNER_TOKEN_SHA256?: string;  // sha256 (base64url) of the TYO runner's token; without it no backend block is taken
   APPLE_TEAM_ID?: string;                // default teamId of a release app
   APPLE_TESTERS?: unknown;               // internal testers (team users' emails); default every Admin and the Account Holder
   HAYABUILD_API?: string;                // e.g. https://api.haya.build
@@ -137,6 +138,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
     asc: env.ASC_KEY_ID && env.ASC_ISSUER_ID && env.ASC_PRIVATE_KEY ? { keyId: env.ASC_KEY_ID, issuerId: env.ASC_ISSUER_ID, privateKey: env.ASC_PRIVATE_KEY } : null,
     ascApi: env.ASC_API || undefined,
     appleTeamId: env.APPLE_TEAM_ID || undefined,
+    backendRunnerTokenHash: env.BACKEND_RUNNER_TOKEN_SHA256 || null,
     hayabuild: env.HAYABUILD_API && env.HAYABUILD_OPERATOR_TOKEN && env.HAYABUILD_USER_ID
       ? { api: env.HAYABUILD_API, token: env.HAYABUILD_OPERATOR_TOKEN, userId: env.HAYABUILD_USER_ID, ascKey: env.HAYABUILD_ASC_KEY || "chekusu" }
       : null,
@@ -178,6 +180,16 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (retry && method === "POST") {
     if (await limited(env, request, "ask")) return json(429, { error: "rate_limited" });
     return json(200, await p.retry(request, retry[1]));
+  }
+  // The TYO runner (src/backend.ts): approved backend plans, and its outcome for one of them.
+  if (path === "/backend/approved" && method === "GET") {
+    if (await limited(env, request, "runner")) return json(429, { error: "rate_limited" });
+    return json(200, await p.approvedBackends(request));
+  }
+  const backendResult = path.match(/^\/backend\/([a-z0-9-]+)\/result$/);
+  if (backendResult && method === "POST") {
+    if (await limited(env, request, "runner")) return json(429, { error: "rate_limited" });
+    return json(200, await p.backendResult(request, backendResult[1], await body(request)));
   }
   if (path === "/approvals/find" && method === "POST") {
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });

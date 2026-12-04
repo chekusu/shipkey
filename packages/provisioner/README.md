@@ -61,6 +61,31 @@ Every step looks first and only adds what is missing. What waits is tried again 
 14 days; the owner gets a mail when it is done or gives up. The block is part of the approved plan (and of the passkey
 challenge); a plan without one hashes as before.
 
+## A server-side setup (optional)
+
+Some of what a new product needs cannot be done from a Worker: on our TYO server it is a key-store service with a
+Cloudflare deploy token, a Clerk OAuth application, the deploy runner group, a stage service, generated secrets and a
+Sandbank tenant (`tyo-new-product-keys` in chekusu/cloud.sandbank.dev). A request may carry a `backend` block for
+that, so the owner approves the whole product with one passkey touch:
+
+```
+POST /provision/requests
+{"product": "acme-app", "note": "new product", "apple": {...},
+ "backend": {"repo": "chekusu/acme-app", "zones": ["acme.app"], "stage": true, "copy": ["DEEPSEEK_API_KEY"],
+             "generate": ["MEDIA_LINK_SECRET"], "oauthRedirects": ["https://api.acme.app/oauth/chekusu/callback"],
+             "oauthName": "Acme", "sandbankCredit": 10}}
+```
+
+The fields and their rules are those of a TYO product request (`src/backend.ts`; `product` and `reason` default to
+the request's `product` and `note`). The provisioner runs none of it. After the approval it keeps the passkey
+assertion and hands the plan to the TYO runner, which pulls `GET /backend/approved` with its own token (its sha256 is
+`BACKEND_RUNNER_TOKEN_SHA256`) and reports `POST /backend/<id>/result` (`provisioned`, `failed` or `refused`).
+Each plan comes with the parts its hash covers, the nonce and the assertion, so the runner rebuilds the passkey
+challenge and checks the owner's signature against its own pinned copy of the passkey before it runs anything: neither
+this Worker nor whoever controls it can start a run, and a plan is handed out for 7 days at most and run once.
+`GET /requests/<id>` shows the outcome under `backend`. With a `backend` block the plan hash gets an apple slot
+(`null` without an apple block) and then the backend's canonical form; plans without one hash as before.
+
 ## Approving
 
 The notice links to the approval page with the check code in the URL fragment. The page shows the plan (product,
@@ -100,6 +125,7 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY` | App Store Connect API key, Admin or App Manager (the `.p8` is a secret). Without it `apple` requests cannot be approved. |
 | `ASC_API` | Default `https://api.appstoreconnect.apple.com`. |
 | `APPLE_TEAM_ID`, `APPLE_TESTERS` | Default team of a release app; internal testers (emails of team users). |
+| `BACKEND_RUNNER_TOKEN_SHA256` | sha256 (base64url) of the TYO runner's token. Without it `backend` requests are refused. |
 | `HAYABUILD_API`, `HAYABUILD_OPERATOR_TOKEN`, `HAYABUILD_USER_ID`, `HAYABUILD_ASC_KEY` | Where release apps are registered, the operator token (secret), for whom, and with which of Hayabuild's keys (default `chekusu`). |
 
 ## Deploy

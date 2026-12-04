@@ -17,7 +17,11 @@ const TEXT = {
     k_ios: "iOS app", k_group: "TestFlight group", k_hayabuild: "Hayabuild", k_setup: "App Store setup", internal_all: "internal, all builds",
     every_merge: "TestFlight on every merge",
     explain_apple: "It also registers the bundle ID, creates the internal TestFlight group with the team's testers once the app record exists, and registers the app with Hayabuild. Each step only adds what is missing.",
-    s_added: "added", s_present: "already there", s_waiting: "waiting", s_skipped: "not needed"
+    s_added: "added", s_present: "already there", s_waiting: "waiting", s_skipped: "not needed",
+    k_backend: "TYO backend", k_zones: "Cloudflare zones", k_runner: "Deploy runner", k_copy: "Copies shared keys", k_generate: "Generates",
+    k_oauth: "Clerk OAuth app", k_tenant: "Sandbank tenant", k_reason: "Reason", k_backend_run: "TYO run", k_containers: "Containers", containers_yes: "the deploy token also gets Workers Containers and Cloudchamber write",
+    explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
+    b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO"
   },
   zh: {
     label: "产品 token", tab_approve: "批准", tab_tokens: "Token 列表", approve_title: "批准产品 token",
@@ -32,7 +36,11 @@ const TEXT = {
     k_ios: "iOS App", k_group: "TestFlight 组", k_hayabuild: "Hayabuild", k_setup: "App Store 准备", internal_all: "内部，全部构建",
     every_merge: "每次合并发 TestFlight",
     explain_apple: "同时登记 Bundle ID，App 记录建好后建内部 TestFlight 测试组并加入团队的测试员，再把 App 登记到 Hayabuild。每一步都只补缺的部分。",
-    s_added: "已添加", s_present: "已存在", s_waiting: "等待中", s_skipped: "不需要"
+    s_added: "已添加", s_present: "已存在", s_waiting: "等待中", s_skipped: "不需要",
+    k_backend: "TYO 后端", k_zones: "Cloudflare 域名", k_runner: "部署 runner", k_copy: "复制共享 key", k_generate: "生成",
+    k_oauth: "Clerk OAuth 应用", k_tenant: "Sandbank 租户", k_reason: "理由", k_backend_run: "TYO 执行", k_containers: "容器", containers_yes: "部署 token 另加 Workers Containers 和 Cloudchamber 写权限",
+    explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
+    b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行"
   }
 };
 
@@ -127,12 +135,24 @@ function show(r) {
   const tokenPart = r.providers.length > 0;
   const target = tokenPart ? el("span", "mono", r.worker + " → " + r.secretName) : null;
   const a = r.apple;
+  const b = r.backend ? (typeof r.backend === "string" ? JSON.parse(r.backend) : r.backend) : null;
   const steps = r.appleSetup && r.appleSetup.steps ? Object.entries(r.appleSetup.steps).map(([k, v]) => k + ": " + (String(v).startsWith("error") ? v : t("s_" + v))) : null;
   const dl = $("details"); dl.replaceChildren();
   for (const [k, v] of [[t("k_writes"), target], [t("k_providers"), tokenPart ? chips(r.providers) : null], [t("k_valid"), tokenPart ? t("days", { n: r.days }) : null], [t("k_audience"), tokenPart ? r.audience : null],
       [t("k_ios"), a ? el("span", "mono", a.name + " · " + a.bundleId) : null], [t("k_group"), a ? a.group + " (" + t("internal_all") + ")" : null],
       [t("k_hayabuild"), a && a.hayabuild ? el("span", "mono", a.hayabuild.id + " ← " + a.hayabuild.repo + " · " + t("every_merge")) : null],
       [t("k_setup"), steps ? chips(steps) : null],
+      [t("k_backend"), b ? el("span", "mono", "deploy." + b.product + (b.stage ? " + deploy." + b.product + "-stage" : "")) : null],
+      [t("k_zones"), b && b.zones.length ? chips(b.zones) : null],
+      [t("k_runner"), b && (b.repo || b.runner !== "gha-deploy") ? el("span", "mono", (b.repo || "-") + " → " + b.runner) : null],
+      [t("k_containers"), b && b.containers ? t("containers_yes") : null],
+      [t("k_copy"), b && b.copy.length ? chips(b.copy) : null],
+      [t("k_generate"), b && b.generate.length ? chips(b.generate) : null],
+      [t("k_oauth"), b && b.oauthRedirects.length ? el("span", "mono", (b.oauthName || b.product) + ": " + b.oauthRedirects.join(", ")) : null],
+      [t("k_tenant"), b && b.sandbankCredit ? "$" + b.sandbankCredit : null],
+      ["Cloudflare Stream", b && b.stream ? (b.streamWorkers.join(", ") || "token") : null],
+      [t("k_reason"), b ? b.reason : null],
+      [t("k_backend_run"), r.backendRun ? t("b_" + r.backendRun.state) + (r.backendRun.message ? " · " + r.backendRun.message : "") : null],
       [t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_token"), r.token ? el("span", "mono", r.token) : null], [t("k_error"), r.error]]) {
     if (v === null || v === undefined || v === "") continue;
     dl.append(el("dt", "", k));
@@ -140,7 +160,7 @@ function show(r) {
   }
   const pending = r.status === "pending";
   $("buttons").hidden = $("explain").hidden = !pending;
-  $("explain").textContent = (tokenPart ? t("explain") : "") + (a ? (tokenPart ? " " : "") + t("explain_apple") : "");
+  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : ""].filter(Boolean).join(" ");
   $("yes").disabled = $("no").disabled = false;
   $("lookup").hidden = true;
   $("request").hidden = false;

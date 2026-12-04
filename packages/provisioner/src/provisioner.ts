@@ -16,6 +16,7 @@ import { verifyGrantToken } from "../../gateway/src/token";
 import {
   type AppleSpec, AppleSpecError, appleCanonical, AppStoreConnect, ASC_NEW_APP_URL, type AscKey, type Hayabuild, parseAppleSpec, runAppleSetup, type Steps
 } from "./appstore";
+import { backendCanonical, type BackendSpec, BackendSpecError, parseBackendSpec } from "./backend";
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -55,6 +56,8 @@ export interface ProvisionerConfig {
   hayabuild?: Hayabuild | null;
   appleTeamId?: string;
   appleTesters?: string[];
+  // The backend part (src/backend.ts): the sha256 (base64url) of the token the TYO runner pulls approved plans with.
+  backendRunnerTokenHash?: string | null;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -70,6 +73,8 @@ const CHALLENGE_MS = 5 * 60_000;
 const LOCK_MS = 2 * 60_000;
 const APPLE_RETRY_MS = 30 * 60_000;
 const APPLE_GIVE_UP_MS = 14 * 86_400_000;
+const BACKEND_HANDOVER_MS = 7 * 86_400_000;
+const BACKEND_STATES = ["provisioned", "failed", "refused"];
 
 export function requestCode(): string {
   let chars = "";
@@ -94,13 +99,18 @@ export interface Plan {
   days: number;
   audience: string | null;
   apple: AppleSpec | null;
+  backend?: BackendSpec | null;
 }
 
-// A plan without an apple block hashes exactly as before it existed, so requests made then stay approvable.
-export const planHash = (plan: Plan) =>
-  sha256b64(JSON.stringify([
-    plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience, ...(plan.apple ? [appleCanonical(plan.apple)] : [])
-  ]));
+// What the hash covers, in order. A plan without an apple or a backend block hashes exactly as before they existed, so
+// requests made then stay approvable. With a backend block the apple slot is always there (null without one), so the
+// two can never stand in for each other. The TYO runner rebuilds this list from what GET /backend/approved hands it.
+export const planParts = (plan: Plan): unknown[] => [
+  plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience,
+  ...(plan.apple || plan.backend ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
+  ...(plan.backend ? [backendCanonical(plan.backend)] : [])
+];
+export const planHash = (plan: Plan) => sha256b64(JSON.stringify(planParts(plan)));
 
 // What the passkey signs: the action, its target and (for an approval) the exact plan.
 export const actionChallenge = (action: Action, target: string, hash: string, nonce: string) =>
@@ -111,7 +121,11 @@ const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Dat
 interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
   audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
-  decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null;
+  decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null; backend?: string | null;
+}
+
+interface BackendRow {
+  request_id: string; product: string; approval: string; state: string; message: string | null; created_at: number; updated_at: number; until_at: number;
 }
 
 interface SetupRow {
@@ -134,7 +148,7 @@ export class Provisioner {
     // The plan as asked and approved: never today's configuration.
     return {
       product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days,
-      audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null
+      audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null, backend: row.backend ? JSON.parse(row.backend) : null
     };
   }
 
@@ -144,8 +158,17 @@ export class Provisioner {
       id: row.id, status: row.status, product: plan.product, worker: plan.worker, secretName: plan.secretName,
       providers: plan.providers, days: plan.days, audience: plan.audience, note: row.note, requestedBy: row.requested_by,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), decidedAt: iso(row.decided_at), decidedBy: row.decided_by,
-      token: row.token_gid, error: row.error, apple: plan.apple
+      token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null
     };
+  }
+
+  private async backendOf(id: string) {
+    return this.db.prepare("SELECT * FROM backend_runs WHERE request_id = ?").bind(id).first<BackendRow>();
+  }
+
+  private backendView(run: BackendRow | null) {
+    if (!run) return null;
+    return { state: run.state, message: run.message, updatedAt: iso(run.updated_at), handedOverUntil: run.state === "approved" ? iso(run.until_at) : null };
   }
 
   private setupView(setup: SetupRow | null, apple: AppleSpec | null) {
@@ -178,7 +201,7 @@ export class Provisioner {
     return asker;
   }
 
-  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown }) {
+  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown }) {
     const asker = await this.asker(request);
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
@@ -193,24 +216,31 @@ export class Provisioner {
       if (err instanceof AppleSpecError) throw new HttpError(400, "bad_apple", err.message);
       throw err;
     }
-    if (!providers.length && !apple) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple block)");
+    const note = String(body?.note ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
+    let backend: BackendSpec | null;
+    try { backend = parseBackendSpec(body?.backend, { product, reason: note }); } catch (err) {
+      if (err instanceof BackendSpecError) throw new HttpError(400, "bad_backend", err.message);
+      throw err;
+    }
+    if (backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
+    if (!providers.length && !apple && !backend) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple or backend block)");
     const unknown = providers.filter((p) => !this.config.providers.includes(p));
     if (unknown.length) throw new HttpError(400, "provider_not_offered", `Not offered: ${unknown.join(", ")}`);
     const days = Number(body?.days ?? this.config.maxDays);
     if (!Number.isInteger(days) || days < 1 || days > this.config.maxDays) throw new HttpError(400, "bad_days", `days: 1-${this.config.maxDays}`);
-    const note = String(body?.note ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
     const now = this.now();
-    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple };
+    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
       audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
-      decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null
+      decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null,
+      backend: backend ? backendCanonical(backend) : null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple).run();
-    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}`);
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend).run();
+    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
     return { request: this.view(row), code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), notified };
@@ -221,7 +251,10 @@ export class Provisioner {
     if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
     const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first<RequestRow>();
     if (!row) throw new HttpError(404, "not_found", "No such request");
-    return { id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple) };
+    return {
+      id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple),
+      backend: this.backendView(await this.backendOf(row.id))
+    };
   }
 
   // The asker runs the App Store steps again now, e.g. right after it created the app record. Same auth as asking.
@@ -245,7 +278,9 @@ export class Provisioner {
 
   async find(body: { code?: unknown }) {
     const row = await this.byCode(body?.code);
-    return { request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple) } };
+    return {
+      request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple), backendRun: this.backendView(await this.backendOf(row.id)) }
+    };
   }
 
   // Step 1: passkey options with a one-time challenge bound to the action, its target and the plan.
@@ -289,7 +324,7 @@ export class Provisioner {
     const credential = body?.credential as AssertionCredential;
     if (action === "approve" || action === "reject") {
       const row = await this.byCode(body?.code);
-      const approver = await this.passkey(credential, action, row.id, row.plan_hash);
+      const { approver, nonce } = await this.passkeyWithNonce(credential, action, row.id, row.plan_hash);
       if (action === "reject") {
         const { meta } = await this.db.prepare("UPDATE requests SET status = 'rejected', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'")
           .bind(this.now(), approver, row.id).run();
@@ -297,7 +332,7 @@ export class Provisioner {
         await this.audit("reject", row.id, row.product, approver);
         return { request: this.view({ ...row, status: "rejected" }) };
       }
-      return { request: await this.execute(row, approver) };
+      return { request: await this.execute(row, approver, { credential, nonce }) };
     }
     if (action === "revoke") {
       const gid = String(body?.token ?? "");
@@ -328,6 +363,10 @@ export class Provisioner {
   }
 
   private async passkey(credential: AssertionCredential, action: Action, target: string, hash: string): Promise<string> {
+    return (await this.passkeyWithNonce(credential, action, target, hash)).approver;
+  }
+
+  private async passkeyWithNonce(credential: AssertionCredential, action: Action, target: string, hash: string): Promise<{ approver: string; nonce: string }> {
     let signed: string;
     try { signed = String(clientDataOf(credential).challenge ?? ""); } catch (err) { throw new HttpError(400, "passkey_invalid", (err as Error).message); }
     const pending = await this.db.prepare(
@@ -338,7 +377,7 @@ export class Provisioner {
     if (!sameString(signed, await actionChallenge(action, target, hash, pending.nonce))) throw new HttpError(400, "challenge_invalid", "The request changed; ask again");
     try {
       const approver = await verifyAssertion({ credential, challenge: signed, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
-      return `passkey:${approver.name ?? approver.id.slice(0, 8)}`;
+      return { approver: `passkey:${approver.name ?? approver.id.slice(0, 8)}`, nonce: pending.nonce };
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
       throw err;
@@ -358,7 +397,7 @@ export class Provisioner {
 
   // Signs the token, records its id, writes it into the Worker, then revokes the token it replaces. One at a time per
   // Worker and secret.
-  private async execute(row: RequestRow, approver: string) {
+  private async execute(row: RequestRow, approver: string, approval: { credential: AssertionCredential; nonce: string }) {
     await this.checkPlan(row);
     const target = `${row.worker}/${row.secret_name}`;
     const now0 = this.now();
@@ -366,27 +405,34 @@ export class Provisioner {
     const locked = await this.db.prepare("INSERT OR IGNORE INTO locks (target, request_id, expires_at) VALUES (?, ?, ?)").bind(target, row.id, now0 + LOCK_MS).run();
     if (!locked.meta.changes) throw new HttpError(409, "busy", "Another approval for this Worker and secret is running; try again in a minute");
     try {
-      return await this.executeLocked(row, approver);
+      return await this.executeLocked(row, approver, approval);
     } finally {
       await this.db.prepare("DELETE FROM locks WHERE target = ? AND request_id = ?").bind(target, row.id).run();
     }
   }
 
-  private async executeLocked(row: RequestRow, approver: string) {
+  private async executeLocked(row: RequestRow, approver: string, approval: { credential: AssertionCredential; nonce: string }) {
     const key = this.config.signingKey;
     const cf = this.config.cloudflare;
     const plan = this.plan(row);
     if (plan.providers.length && !key) throw new HttpError(503, "signing_not_configured", "The provisioner has no signing key");
     if (plan.providers.length && !cf) throw new HttpError(503, "cloudflare_not_configured", "The provisioner cannot write Worker secrets");
     if (plan.apple && !this.config.asc) throw new HttpError(503, "asc_not_configured", "The provisioner has no App Store Connect key");
+    if (plan.backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
     const now = this.now();
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
     if (claim.meta.changes !== 1) throw new HttpError(409, "not_pending", "This request is no longer waiting");
+    // The backend part goes to the TYO runner first: it does not depend on anything below, and a failed token write must
+    // not keep an approved backend plan from running.
+    const backendRun = plan.backend ? await this.handOver(row, plan.backend, approval) : null;
     if (!plan.providers.length) {
-      await this.audit("approve", row.id, plan.product, approver, `apple ${plan.apple!.bundleId}`);
-      const setup = await this.startSetup(row, plan.apple!);
-      return { ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple) };
+      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : ""].filter(Boolean).join("; "));
+      const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
+      return {
+        ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
+        backendRun: this.backendView(backendRun)
+      };
     }
     const gid = `pg-${randomHex(10)}`;
     const expiresAt = now + plan.days * 86_400_000;
@@ -409,7 +455,7 @@ export class Provisioner {
       await this.publishRevoked();
       await this.audit("write_failed", row.id, plan.product, approver, message);
       console.error(`provision ${row.id}: ${message}`);
-      return this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver });
+      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun) };
     }
     const replaced = await this.db.prepare(
       "UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE worker = ? AND secret_name = ? AND gid != ? AND revoked_at IS NULL RETURNING gid"
@@ -422,7 +468,76 @@ export class Provisioner {
     await this.audit("approve", row.id, plan.product, approver, `${gid} -> ${plan.worker}/${plan.secretName}; replaced ${replaced.results.map((r) => r.gid).join(",") || "none"}`);
     console.log(JSON.stringify({ event: "provisioned", request: row.id, token: gid, product: plan.product, worker: plan.worker, by: approver, replaced: replaced.results.map((r) => r.gid) }));
     const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
-    return { ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple) };
+    return {
+      ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
+      backendRun: this.backendView(backendRun)
+    };
+  }
+
+  // Keeps the approval (the passkey assertion and the challenge's nonce: public data, no secret) for the TYO runner.
+  private async handOver(row: RequestRow, backend: BackendSpec, approval: { credential: AssertionCredential; nonce: string }): Promise<BackendRow> {
+    const now = this.now();
+    const credential = approval.credential;
+    const kept = {
+      nonce: approval.nonce,
+      credential: {
+        id: String(credential?.id ?? credential?.rawId ?? ""),
+        response: {
+          clientDataJSON: String(credential?.response?.clientDataJSON ?? ""), authenticatorData: String(credential?.response?.authenticatorData ?? ""),
+          signature: String(credential?.response?.signature ?? "")
+        }
+      }
+    };
+    await this.db.prepare(
+      "INSERT OR IGNORE INTO backend_runs (request_id, product, approval, state, message, created_at, updated_at, until_at) VALUES (?, ?, ?, 'approved', NULL, ?, ?, ?)"
+    ).bind(row.id, backend.product, JSON.stringify(kept), now, now, now + BACKEND_HANDOVER_MS).run();
+    console.log(JSON.stringify({ event: "backend_approved", request: row.id, product: backend.product }));
+    return (await this.backendOf(row.id))!;
+  }
+
+  // The TYO runner's token (Authorization: Bearer), checked against its hash: nothing else may read approved plans or
+  // report on them.
+  private async runner(request: Request) {
+    const expected = this.config.backendRunnerTokenHash;
+    const auth = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (!expected || !auth || !sameString(await sha256b64(auth), expected)) throw new HttpError(401, "runner_token_required", "Only the TYO runner reads backend plans");
+  }
+
+  // Approved backend plans not yet run, with everything the runner needs to check the owner's passkey itself: the
+  // parts the plan hash covers (planParts), the nonce and the assertion. It trusts none of it until that check passes.
+  async approvedBackends(request: Request) {
+    await this.runner(request);
+    const { results } = await this.db.prepare(
+      "SELECT b.*, r.* FROM backend_runs b JOIN requests r ON r.id = b.request_id WHERE b.state = 'approved' AND b.until_at > ? ORDER BY b.created_at LIMIT 20"
+    ).bind(this.now()).all<BackendRow & RequestRow>();
+    return {
+      challenge: { prefix: "shipkey-provisioner:v1", action: "approve", rpId: this.config.rpId, origin: this.config.origin },
+      plans: results.map((r) => {
+        const plan = this.plan(r);
+        return {
+          id: r.id, product: plan.product, backend: r.backend, parts: planParts(plan), planHash: r.plan_hash, approval: JSON.parse(r.approval),
+          approvedAt: iso(r.decided_at), approvedBy: r.decided_by
+        };
+      })
+    };
+  }
+
+  // The runner's outcome. A plan is run once: after a result it is no longer handed out.
+  async backendResult(request: Request, id: string, body: { state?: unknown; message?: unknown }) {
+    await this.runner(request);
+    if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
+    const state = String(body?.state ?? "");
+    if (!BACKEND_STATES.includes(state)) throw new HttpError(400, "bad_state", `state: ${BACKEND_STATES.join(", ")}`);
+    const message = String(body?.message ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").slice(0, 2000);
+    const { meta } = await this.db.prepare("UPDATE backend_runs SET state = ?, message = ?, updated_at = ? WHERE request_id = ? AND state = 'approved'")
+      .bind(state, message, this.now(), id).run();
+    const run = await this.backendOf(id);
+    if (!run) throw new HttpError(404, "not_found", "No backend plan for this request");
+    if (meta.changes === 1) {
+      await this.audit(`backend_${state}`, id, run.product, "tyo-runner", message);
+      console.log(JSON.stringify({ event: "backend_result", request: id, product: run.product, state }));
+    }
+    return { id, backend: this.backendView(run) };
   }
 
   // The App Store steps of an approved plan: recorded, then run once now; the cron runs what is still waiting.
@@ -557,7 +672,7 @@ export class Provisioner {
         : `${row.requested_by} 申请在 App Store Connect 准备好产品 ${row.product} 的 iOS App，并登记自动发布 TestFlight。`,
       rows: [
         ["产品", plan.product], ["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")],
-        ["有效期", `${plan.days} 天`], ...appleRows(plan.apple, true), ["备注", row.note], ["申请编号", row.id]
+        ["有效期", `${plan.days} 天`], ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -573,7 +688,7 @@ export class Provisioner {
         : `${row.requested_by} asks to set up the iOS app of ${row.product} in App Store Connect and register its TestFlight releases.`,
       rows: [
         ["Product", plan.product], ["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")],
-        ["Valid for", `${plan.days} days`], ...appleRows(plan.apple, false), ["Note", row.note], ["Request", row.id]
+        ["Valid for", `${plan.days} days`], ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,
@@ -606,6 +721,22 @@ function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
     [zh ? "TestFlight 组" : "TestFlight group", `${apple.group}${zh ? "（内部，全部构建）" : " (internal, all builds)"}`]
   ];
   if (apple.hayabuild) rows.push([zh ? "Hayabuild" : "Hayabuild", `${apple.hayabuild.id} ← ${apple.hayabuild.repo} (${apple.hayabuild.scheme})${zh ? "，每次合并发 TestFlight" : ", TestFlight on every merge"}`]);
+  return rows;
+}
+
+// Rows of the request mail that describe the backend part: everything the TYO run will do.
+function backendRows(b: BackendSpec | null, zh: boolean): [string, string][] {
+  if (!b) return [];
+  const rows: [string, string][] = [[zh ? "TYO 后端" : "TYO backend", `deploy.${b.product}${b.stage ? ` + deploy.${b.product}-stage` : ""}`]];
+  if (b.zones.length) rows.push([zh ? "Cloudflare 域名" : "Cloudflare zones", b.zones.join(", ")]);
+  if (b.repo || b.runner !== "gha-deploy") rows.push([zh ? "部署 runner" : "Deploy runner", `${b.repo ?? (zh ? "（不加仓库）" : "(no repository)")} → ${b.runner}`]);
+  if (b.containers) rows.push([zh ? "容器" : "Containers", zh ? "部署 token 另加 Workers Containers 和 Cloudchamber 写权限" : "the deploy token also gets Workers Containers and Cloudchamber write"]);
+  if (b.copy.length) rows.push([zh ? "复制共享 key" : "Copies shared keys", b.copy.join(", ")]);
+  if (b.generate.length) rows.push([zh ? "生成" : "Generates", b.generate.join(", ")]);
+  if (b.oauthRedirects.length) rows.push([zh ? "Clerk OAuth 应用" : "Clerk OAuth app", `${b.oauthName ?? b.product}: ${b.oauthRedirects.join(", ")}`]);
+  if (b.sandbankCredit) rows.push([zh ? "Sandbank 租户" : "Sandbank tenant", `$${b.sandbankCredit}`]);
+  if (b.stream) rows.push(["Cloudflare Stream", b.streamWorkers.join(", ") || (zh ? "只建 token" : "token only")]);
+  rows.push([zh ? "理由" : "Reason", b.reason]);
   return rows;
 }
 
