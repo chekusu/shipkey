@@ -217,6 +217,18 @@ describe("CI signatures", () => {
     expect(signedMessage("x", sha, 1).startsWith("shipkey-sign:v1\n")).toBe(true);
   });
 
+  test("with a CI signing key of its own, signatures are made with it and not with the grant signing key", async () => {
+    const ciKey = await ed25519Pkcs8();
+    const sha = "b".repeat(64);
+    const res = await call("/ci/sign", await oidc(), { name: "setup/claude", sha256: sha }, { CI_SIGNING_KEY: ciKey.pem });
+    expect(res.data.publicKey).toBe(ciKey.x);
+    const key = await crypto.subtle.importKey("raw", b64urlDecode(ciKey.x), { name: "Ed25519" }, false, ["verify"]);
+    expect(await crypto.subtle.verify({ name: "Ed25519" }, key, b64urlDecode(res.data.signature),
+      new TextEncoder().encode(signedMessage("setup/claude", sha, res.data.signedAt)))).toBe(true);
+    // Set but unusable: no signature at all.
+    expect((await call("/ci/sign", await oidc(), { name: "setup/claude", sha256: sha }, { CI_SIGNING_KEY: "not a key" })).status).toBe(503);
+  });
+
   test("refuses names the rule may not sign and malformed input", async () => {
     const token = await oidc();
     expect((await call("/ci/sign", token, { name: "release/app", sha256: "a".repeat(64) })).status).toBe(403);

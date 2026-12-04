@@ -15,12 +15,16 @@ const TEXT = {
     approve_hint: "Your passkey signs this request and exactly these permissions; it cannot approve anything else.",
     grants_title: "Grants", grants_lead: "Every environment and what it holds. Revoking ends its grants and its environment key at once.",
     show_grants: "Show grants with passkey", hours: "{h} h at a time, renewing without you for {d} days", g_gateway: "Model gateway",
-    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
+    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", seal_env: "per environment", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
     done: "{env}: {status}.", done_ok: "{env}: {status}. The session picks it up by itself.",
     envkey_title: "Environment key \u2014 shown only now.",
     envkey_how: "Store it as this environment's network secret for {host} with header x-cloud-env-key. New containers renew with it.",
     th_env: "Environment", th_status: "Status", th_until: "Until", confirm_revoke: "Revoke every grant of {env} and its environment key?",
-    cf_pending: "Cloudflare token pending"
+    cf_pending: "Cloudflare token pending", k_profile: "Profile", enrolled_env: "new, with your code",
+    enroll_title: "A new environment", enroll_lead: "Make a one-time code for it. Its request then reaches you by mail and waits a day; it still needs your approval.",
+    enroll_profile: "profile (optional)", enroll_make: "Make a code with passkey",
+    enroll_done: "Enrolment code \u2014 shown only now, good for one request until {until}.",
+    enroll_how: "Give it to the new environment: cloud-keys sends it with its first request as header x-cloud-enroll-code."
   },
   zh: {
     label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
@@ -31,12 +35,16 @@ const TEXT = {
     approve_hint: "passkey 只签这一个申请和上面这些权限，不能拿去批准别的。",
     grants_title: "授权列表", grants_lead: "所有环境和它们拿到的东西。吊销会立刻结束它的授权和环境密钥。",
     show_grants: "用 passkey 查看", hours: "每次 {h} 小时，{d} 天内自动续期，不用你再批", g_gateway: "模型网关",
-    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
+    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", seal_env: "每个环境一把", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
     done: "{env}：{status}。", done_ok: "{env}：{status}。会话会自己领取。",
     envkey_title: "环境密钥，只显示这一次。",
     envkey_how: "把它存成这个环境的 network secret：host 填 {host}，header 填 x-cloud-env-key。新容器靠它自动续期。",
     th_env: "环境", th_status: "状态", th_until: "到期", confirm_revoke: "吊销 {env} 的所有授权和它的环境密钥？",
-    cf_pending: "Cloudflare token 待删除"
+    cf_pending: "Cloudflare token 待删除", k_profile: "权限档", enrolled_env: "新环境，带着你的登记码",
+    enroll_title: "新环境", enroll_lead: "给它生成一个一次性登记码。它的申请会发邮件通知你，并保留一天；仍然要你批准。",
+    enroll_profile: "权限档（可不填）", enroll_make: "用 passkey 生成登记码",
+    enroll_done: "登记码，只显示这一次，{until} 前可用一次。",
+    enroll_how: "交给新环境：cloud-keys 第一次申请时用 header x-cloud-enroll-code 带上它。"
   }
 };
 
@@ -89,6 +97,12 @@ ${topBar("label")}
   <div class="card">
     <button id="load" class="go" data-i18n="show_grants"></button>
     <div id="grants"></div>
+  </div>
+  <div class="card">
+    <p class="subject" data-i18n="enroll_title"></p>
+    <p class="hint" data-i18n="enroll_lead"></p>
+    <form id="enroll" class="row"><input id="enroll-profile" autocomplete="off" spellcheck="false" maxlength="41" data-i18n-placeholder="enroll_profile" aria-label="Profile"><button data-i18n="enroll_make"></button></form>
+    <div id="enrolled"></div>
   </div>
 </section>
 ${PAGE_FOOTER}
@@ -144,7 +158,9 @@ function grantsOf(m) {
   if (m.jwt) group(t("g_jwt"), m.jwt.audiences);
   for (const p of m.cloudflare || []) group(t("g_cloudflare", { scope: p.scope + (p.bucket ? " " + p.bucket : "") }), p.permissions);
   if (m.tailscale) group(t("g_tailscale"), m.tailscale.tags);
-  if (m.seal) group(t("g_seal"), m.seal.names);
+  // name@version, the versions still opened next to it, and whether each environment has its own.
+  if (m.seal) group(t("g_seal"), (m.seal.names || []).concat((m.seal.keys || []).map((k) =>
+    k.name + "@" + k.version + (k.previous || []).map((old) => " +@" + old.version).join("") + (k.scope === "env" ? " \u00b7 " + t("seal_env") : ""))));
   for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group(t("g_reads", { svc }), keys);
   return box;
 }
@@ -168,10 +184,11 @@ $("find").onsubmit = async (event) => {
     current = await api("/approvals/find", { code: $("code").value });
     $("env").textContent = current.env;
     const known = $("known");
-    known.textContent = t(current.anonymous ? "new_env" : "known_env");
-    known.className = "badge " + (current.anonymous ? "warn" : "ok");
+    known.textContent = t(current.enrolled ? "enrolled_env" : current.anonymous ? "new_env" : "known_env");
+    known.className = "badge " + (current.anonymous && !current.enrolled ? "warn" : "ok");
     rows($("details"), [
       [t("k_asked_for"), current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
+      [t("k_profile"), current.profile ? el("span", "mono", current.profile) : null],
       [t("k_note"), current.note],
       [t("k_from"), current.requestedFrom],
       [t("k_asked"), when(current.createdAt)],
@@ -229,7 +246,7 @@ $("load").onclick = async () => {
     const head = table.insertRow(); for (const h of ["th_env", "th_status", "th_until", ""]) head.append(el("th", "", h ? t(h) : ""));
     for (const g of data.grants) {
       const tr = el("tr");
-      const name = el("td"); name.append(el("div", "mono", g.env), el("div", "muted mono tiny", g.id));
+      const name = el("td"); name.append(el("div", "mono", g.env + (g.profile ? " \u00b7 " + g.profile : "")), el("div", "muted mono tiny", g.id));
       const status = el("td"); status.append(statusBadge(g.status));
       tr.append(name, status, el("td", "muted", when(g.expiresAt || g.renewUntil)));
       const td = el("td");
@@ -253,6 +270,23 @@ $("load").onclick = async () => {
     info.textContent = "manifest " + (data.manifestHash || "missing").slice(0, 12) + " · key " + (data.signingPublicKey ? data.signingPublicKey.slice(0, 12) + "…" : "missing")
       + " · cloudflare " + (data.cloudflare ? "on" : "off") + " · tailscale " + (data.tailscale ? "on" : "off") + " · seal " + (data.seal ? "on" : "off") + " · mail " + (data.mail ? "on" : "off");
     box.replaceChildren(wrap, info);
+  } catch (err) { notice(box, err.message, "bad"); }
+};
+
+$("enroll").onsubmit = async (event) => {
+  event.preventDefault();
+  const box = $("enrolled");
+  const profile = $("enroll-profile").value.trim() || undefined;
+  try {
+    const options = await api("/admin/enroll/options", { profile });
+    const done = await api("/admin/enroll", { profile, credential: await sign(options) });
+    const secret = el("div", "secret");
+    secret.append(el("p", "", t("enroll_done", { until: when(done.expiresAt) })));
+    secret.append(el("pre", "", done.code));
+    const copy = el("button", "small", t("copy"));
+    copy.onclick = () => navigator.clipboard.writeText(done.code).then(() => { copy.textContent = t("copied"); });
+    secret.append(copy, el("p", "hint", t("enroll_how")));
+    box.replaceChildren(secret);
   } catch (err) { notice(box, err.message, "bad"); }
 };
 

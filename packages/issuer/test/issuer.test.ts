@@ -3,7 +3,7 @@ import { verifyGrantToken } from "../../gateway/src/token";
 import { b64urlDecode, importSigningKey } from "../src/crypto";
 import { grantCode } from "../src/grants";
 import worker, { type Env, valueBinding } from "../src/index";
-import { manifestHash, normalizeManifest } from "../src/manifest";
+import { manifestHash, normalizeManifest, sealSpecs } from "../src/manifest";
 import { derToRaw, verifyAssertion } from "../src/webauthn";
 import { ed25519Pkcs8, type Passkey, passkey, rawToDer, sqliteD1 } from "./helpers";
 
@@ -105,6 +105,38 @@ describe("manifest", () => {
     const b = normalizeManifest(JSON.stringify({ gateway: { providers: ["a", "x"] }, read: { keys: { workspace: ["A", "B"] } } }));
     expect(a.read.keys.workspace).toEqual(["A", "B"]);
     expect(await manifestHash(a)).toBe(await manifestHash(b));
+  });
+
+  test("seal keys: seal.names keeps its hash, seal.keys is normalized, and bad ones are refused", async () => {
+    const names = normalizeManifest({ seal: { names: ["b", "a"] } });
+    expect(names.seal).toEqual({ names: ["a", "b"] });
+    expect(JSON.stringify(names)).not.toContain("keys\":[");
+    const keys = normalizeManifest({ seal: { names: ["notes"], keys: [
+      { name: "profile", version: 3, previous: [{ version: 1, until: "2027-01-10" }, { version: 2, until: "2027-01-10T00:00:00+09:00" }] },
+      { name: "cache", scope: "env" }
+    ] } });
+    expect(keys.seal).toEqual({ names: ["notes"], keys: [
+      { name: "cache", version: 1, scope: "env", previous: [] },
+      { name: "profile", version: 3, scope: "shared", previous: [{ version: 2, until: "2027-01-09T15:00:00.000Z" }, { version: 1, until: "2027-01-10T00:00:00.000Z" }] }
+    ] });
+    expect(sealSpecs(keys).map((spec) => `${spec.name}@${spec.version}`)).toEqual(["cache@1", "notes@1", "profile@3"]);
+    // A rotation changes the hash, so every environment is approved again.
+    expect(await manifestHash(normalizeManifest({ seal: { keys: [{ name: "a", version: 2 }] } })))
+      .not.toBe(await manifestHash(normalizeManifest({ seal: { keys: [{ name: "a" }] } })));
+    const bad = (keys: unknown, names?: string[]) => () => normalizeManifest({ seal: { keys, ...(names ? { names } : {}) } });
+    expect(bad([{ name: "a" }], ["a"])).toThrow("both names and keys");
+    expect(bad([{ name: "a" }, { name: "a", version: 2 }])).toThrow("twice");
+    expect(bad([{ name: "A" }])).toThrow("lowercase name");
+    expect(bad([{ name: "a", version: 0 }])).toThrow("whole number");
+    expect(bad([{ name: "a", version: "2" }])).toThrow("whole number");
+    expect(bad([{ name: "a", scope: "team" }])).toThrow("shared or env");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 2, until: "2027-01-10" }] }])).toThrow("lower than the current");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 1 }] }])).toThrow("until must be a date");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 1, until: "soon" }] }])).toThrow("until must be a date");
+    expect(bad([{ name: "a", version: 3, previous: [{ version: 1, until: "2027-01-10" }, { version: 1, until: "2027-01-11" }] }])).toThrow("twice");
+    expect(bad([{ name: "a", versoin: 2 }])).toThrow("versoin is not supported");
+    expect(bad("a")).toThrow("must be a list");
+    expect(bad([])).toThrow("at least one name");
   });
 
   test("refuses what it cannot honour", () => {
@@ -382,6 +414,47 @@ describe("grants", () => {
     expect((await call("GET", "/revoked")).data.revoked).toEqual([]);
   });
 
+  test("with a store, the revoked ids are written there on every revocation and every scheduled run", async () => {
+    const puts: Record<string, string> = {};
+    let up = true;
+    const store = { async put(key: string, value: string) { if (!up) throw new Error("kv down"); puts[key] = value; } };
+    const over = { REVOCATIONS: store, REVOCATION_STORE_KEY: "issuer" };
+    const revokeWith = async (id: string) => {
+      const options = await call("POST", `/grants/${id}/revoke/options`, { body: {}, env: over });
+      return call("POST", `/grants/${id}/revoke`, { body: { credential: await approver.sign(options.data.publicKey.challenge) }, env: over });
+    };
+    const first = await issued();
+    const second = await issued("other-env");
+    const res = await revokeWith(first.grant.id);
+    expect(res.status).toBe(200);
+    expect(res.data.storePending).toBeUndefined();
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [first.grant.id], at: now });
+
+    // The store being down does not undo or refuse the revocation: /revoked has it, and the answer says what is pending.
+    up = false;
+    const late = await revokeWith(second.grant.id);
+    expect(late.status).toBe(200);
+    expect(late.data.storePending).toBe(true);
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([first.grant.id, second.grant.id].sort());
+    expect(JSON.parse(puts.issuer).revoked).toEqual([first.grant.id]);
+
+    // The next scheduled run writes it, and keeps writing: the entry's time is the gateway's sign of life.
+    up = true;
+    now += 15 * 60_000;
+    await worker.scheduled({}, env(over));
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [first.grant.id, second.grant.id].sort(), at: now });
+    now += 12 * 3600_000;
+    await worker.scheduled({}, env(over));
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [], at: now });
+
+    // Unset, the key is "revoked"; without the binding nothing is written and nothing is pending.
+    await worker.scheduled({}, env({ REVOCATIONS: store }));
+    expect(JSON.parse(puts.revoked).revoked).toEqual([]);
+    const third = await issued("third-env");
+    expect((await revoke(third.grant.id)).data.storePending).toBeUndefined();
+    expect(JSON.parse(puts.issuer).revoked).toEqual([]);
+  });
+
   test("revoking also ends the environment's waiting requests", async () => {
     const { grant, envKey } = await issued();
     now += 8 * 86_400_000;
@@ -439,6 +512,50 @@ describe("grants", () => {
     expect((await call("GET", "/jwks.json", { env: { GRANT_SIGNING_KEY: "" } })).data.keys).toEqual([]);
     const other = await request("y");
     expect((await call("POST", `/grants/${other.data.id}/approve/options`, { body: { code: other.data.code }, env: { APPROVERS: "[]" } })).status).toBe(503);
+  });
+
+  test("one JWT per audience, next to the one that names them all until clients have moved", async () => {
+    manifest = { ...MANIFEST, jwt: { audiences: ["registry.test", "git.test"] } };
+    const { grant } = await issued();
+    const payload = (token: string) => JSON.parse(new TextDecoder().decode(b64urlDecode(token.split(".")[1])));
+    expect(Object.keys(grant.jwtTokens).sort()).toEqual(["git.test", "registry.test"]);
+    expect(payload(grant.jwtTokens["git.test"])).toMatchObject({ aud: "git.test", sub: "cloud:claude-dev", grant: grant.id });
+    expect(payload(grant.jwtTokens["registry.test"]).aud).toBe("registry.test");
+    expect(payload(grant.npmToken).aud).toEqual(["git.test", "registry.test"]);
+    expect(grant.jwtToken).toBe(grant.npmToken);
+    // Switched off, only the JWTs for one audience each are issued.
+    const asked = await request("other-env");
+    await approve(asked.data.id, asked.data.code);
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: { JWT_COMBINED: "false" } });
+    expect(got.data).toMatchObject({ status: "issued", jwtToken: null, npmToken: null });
+    expect(Object.keys(got.data.jwtTokens)).toHaveLength(2);
+  });
+
+  test("JWTs and CI signatures can have keys of their own; the JWKS then lists only what signs JWTs", async () => {
+    const jwtKey = await ed25519Pkcs8();
+    const ciKey = await ed25519Pkcs8();
+    const split = { JWT_SIGNING_KEY: jwtKey.pem, CI_SIGNING_KEY: ciKey.pem };
+    const asked = await request();
+    await approve(asked.data.id, asked.data.code);
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: split });
+    // The gateway token is still signed with the grant signing key; the JWT is not.
+    expect(await verifyGrantToken(got.data.gatewayToken, [signing.x], now, "gw.test")).not.toBeNull();
+    const [head, body, sig] = got.data.jwtTokens["registry.test"].split(".");
+    const verifies = async (x: string) => crypto.subtle.verify({ name: "Ed25519" },
+      await crypto.subtle.importKey("raw", b64urlDecode(x), { name: "Ed25519" }, false, ["verify"]), b64urlDecode(sig), new TextEncoder().encode(`${head}.${body}`));
+    expect(await verifies(jwtKey.x)).toBe(true);
+    expect(await verifies(signing.x)).toBe(false);
+    const jwks = await call("GET", "/jwks.json", { env: split });
+    expect(jwks.data.keys.map((key: any) => key.x)).toEqual([jwtKey.x]);
+    expect((await call("GET", "/keys.json", { env: split })).data).toEqual({ gateway: [signing.x], jwt: [jwtKey.x], sign: [ciKey.x] });
+    // One key for everything, as before, when the others are not set.
+    expect((await call("GET", "/keys.json")).data).toEqual({ gateway: [signing.x], jwt: [signing.x], sign: [signing.x] });
+    // A JWT key that is set but unusable signs nothing: never the grant signing key in its place.
+    const asked2 = await request("other-env");
+    await approve(asked2.data.id, asked2.data.code);
+    const broken = await call("GET", `/grants/${asked2.data.id}`, { headers: { "x-grant-claim": asked2.data.claim }, env: { JWT_SIGNING_KEY: "not a key" } });
+    expect(broken.data).toMatchObject({ status: "issued", jwtToken: null, jwtTokens: null, jwt: "not_configured" });
+    expect(broken.data.gatewayToken).toMatch(/^sk1\./);
   });
 
   test("the JWKS also lists retired keys during a rotation", async () => {

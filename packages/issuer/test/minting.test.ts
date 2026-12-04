@@ -29,6 +29,7 @@ let tailscaleDown: boolean;
 let minted: number;
 let onMint: (() => void) | null;
 let deleteDown: boolean;
+let listed: { id: string; name: string; issued_on: string }[];
 const realNow = Date.now;
 const realFetch = globalThis.fetch;
 
@@ -49,6 +50,7 @@ beforeEach(() => {
   minted = 0;
   onMint = null;
   deleteDown = false;
+  listed = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
     const method = init.method ?? "GET";
@@ -71,6 +73,7 @@ beforeEach(() => {
         return ok({ id: url.split("/").pop() });
       }
       if (url.endsWith("/email/sending/send")) return ok({});
+      if (url.includes(`/accounts/${ACCOUNT}/tokens?`) && method === "GET") return ok(new URL(url).searchParams.get("page") === "1" ? listed : []);
     }
     if (url.startsWith("https://ts.test/")) {
       if (tailscaleDown) return new Response("{}", { status: 500 });
@@ -176,7 +179,8 @@ describe("minted credentials", () => {
     const expected = btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     expect(first.data.sealKeys).toEqual({ "browser-profile": expected });
     expect(second.data.sealKeys).toEqual(first.data.sealKeys);
-    expect(first.data.seal).toEqual({ names: ["browser-profile"] });
+    expect(first.data.seal).toEqual({ names: ["browser-profile"], keys: [{ name: "browser-profile", version: 1, scope: "shared", previous: [] }] });
+    expect(first.data.seals).toEqual({ "browser-profile": { version: 1, scope: "shared", key: expected, previous: [] } });
     const third = (await approved("env-three")).asked;
     const other = await call("GET", `/grants/${third.data.id}`, { headers: { "x-grant-claim": third.data.claim }, env: { SEAL_ROOT_KEY: "another-seal-root-key-0123456789abcdef" } });
     expect(other.data.sealKeys["browser-profile"]).not.toBe(expected);
@@ -232,6 +236,94 @@ describe("minted credentials", () => {
     await worker.scheduled({}, env());
     await worker.scheduled({}, env());
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("seal key rotation", () => {
+  const rotated = (keys: unknown[]) => ({ ...MANIFEST, seal: { keys } });
+  const sealOf = (got: { data: any }, name = "browser-profile") => got.data.seals[name];
+
+  test("raising the version gives a new key; version 1 in seal.keys is the key seal.names gave", async () => {
+    const before = await collect((await approved("env-one")).asked);
+    manifest = rotated([{ name: "browser-profile" }]);
+    const same = await collect((await approved("env-two")).asked);
+    expect(same.data.sealKeys).toEqual(before.data.sealKeys);
+    manifest = rotated([{ name: "browser-profile", version: 2 }]);
+    const after = await collect((await approved("env-three")).asked);
+    expect(after.data.sealKeys["browser-profile"]).not.toBe(before.data.sealKeys["browser-profile"]);
+    expect(sealOf(after)).toEqual({ version: 2, scope: "shared", key: after.data.sealKeys["browser-profile"], previous: [] });
+    // Another environment gets the same version 2: it is still a shared key.
+    expect((await collect((await approved("env-four")).asked)).data.sealKeys).toEqual(after.data.sealKeys);
+  });
+
+  test("a rotation needs a new approval: the environment key and a live grant do not carry it over", async () => {
+    const { asked, envKey } = await approved("known-env");
+    const got = await collect(asked);
+    manifest = rotated([{ name: "browser-profile", version: 2 }]);
+    const byKey = await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-env-key": envKey } });
+    const byToken = await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-grant-token": got.data.token } });
+    expect(byKey.data.status).toBe("pending");
+    expect(byToken.data.status).toBe("pending");
+  });
+
+  test("a previous version is handed out, for opening only, until its date and not after", async () => {
+    const v1 = (await collect((await approved("env-one")).asked)).data.sealKeys["browser-profile"];
+    const until = new Date(now + 3 * 86_400_000).toISOString();
+    manifest = rotated([{ name: "browser-profile", version: 2, previous: [{ version: 1, until }] }]);
+    const { asked, envKey } = await approved("env-two");
+    const during = await collect(asked);
+    expect(sealOf(during).previous).toEqual([{ version: 1, key: v1, until }]);
+    expect(during.data.sealKeys["browser-profile"]).toBe(sealOf(during).key);
+    expect(during.data.seal.keys).toEqual([{ name: "browser-profile", version: 2, scope: "shared", previous: [1] }]);
+    // Past the date the same manifest (so no new approval) stops handing the old key out.
+    now += 3 * 86_400_000 + 1;
+    const renewed = await call("POST", "/grants", { body: { env: "env-two" }, headers: { "x-cloud-env-key": envKey } });
+    expect(renewed.data.status).toBe("approved");
+    const later = await collect(renewed);
+    expect(sealOf(later)).toEqual({ ...sealOf(during), previous: [] });
+    expect(later.data.seal.keys[0].previous).toEqual([]);
+  });
+
+  test("a per-environment key: each environment its own, the same across its renewals, new after a revocation", async () => {
+    manifest = rotated([{ name: "browser-profile", scope: "env" }, { name: "shared-notes" }]);
+    const one = await approved("env-one");
+    const first = await collect(one.asked);
+    const second = await approved("env-two");
+    const other = await collect(second.asked);
+    expect(sealOf(first)).toMatchObject({ version: 1, scope: "env" });
+    expect(sealOf(first).key).not.toBe(sealOf(other).key);
+    expect(sealOf(first, "shared-notes").key).toBe(sealOf(other, "shared-notes").key);
+    // Not the shared key of the same name and version either.
+    manifest = rotated([{ name: "browser-profile" }, { name: "shared-notes" }]);
+    const shared = await collect((await approved("env-three")).asked);
+    expect(sealOf(shared).key).not.toBe(sealOf(first).key);
+    manifest = rotated([{ name: "browser-profile", scope: "env" }, { name: "shared-notes" }]);
+
+    const renewed = await collect(await call("POST", "/grants", { body: { env: "env-one" }, headers: { "x-cloud-env-key": one.envKey } }));
+    expect(sealOf(renewed).key).toBe(sealOf(first).key);
+
+    // Revoked and approved again under the same name: a different key, and the other environment keeps its own.
+    expect((await revoke(one.asked.data.id)).status).toBe(200);
+    const again = await collect((await approved("env-one")).asked);
+    expect(sealOf(again).key).not.toBe(sealOf(first).key);
+    expect(sealOf(again, "shared-notes").key).toBe(sealOf(first, "shared-notes").key);
+    const two = await collect(await call("POST", "/grants", { body: { env: "env-two" }, headers: { "x-cloud-env-key": second.envKey } }));
+    expect(sealOf(two).key).toBe(sealOf(other).key);
+    expect(db.sqlite.query("SELECT env, epoch FROM seal_epochs ORDER BY env").all()).toEqual([{ env: "env-one", epoch: 1 }]);
+  });
+
+  test("a grant collected while its environment is revoked is not handed out with the old per-environment key", async () => {
+    manifest = rotated([{ name: "browser-profile", scope: "env" }]);
+    const { asked } = await approved("env-one");
+    // The revocation lands while the claim is minting (after it read the epoch).
+    onMint = () => {
+      onMint = null;
+      db.sqlite.query("UPDATE grants SET status = 'revoked' WHERE id = ?").run(asked.data.id);
+    };
+    const got = await collect(asked);
+    expect(got.data.status).toBe("revoked");
+    expect(got.data.sealKeys).toBeUndefined();
+    expect(got.data.seals).toBeUndefined();
   });
 });
 
@@ -352,7 +444,9 @@ describe("revocation upstreams", () => {
 describe("notices", () => {
   test("an environment approved before mails the owner a link to its request; a stranger does not", async () => {
     const { envKey } = await approved("known-env");
-    expect(calls.filter((c) => c.url.endsWith("/email/sending/send"))).toHaveLength(0);
+    // Approving a new environment is itself reported (an alert), but its request was not mailed.
+    expect(calls.filter((c) => c.url.endsWith("/email/sending/send")).map((c) => c.body.subject)).toEqual(["A new environment was approved: known-env"]);
+    calls.length = 0;
     manifest = { ...MANIFEST, tokenHours: 6 };
     const again = await call("POST", "/grants", { body: { env: "known-env", note: "session 1234" }, headers: { "x-cloud-env-key": envKey } });
     expect(again.data).toMatchObject({ status: "pending", anonymous: false, notified: "sent" });
@@ -421,5 +515,295 @@ describe("pages", () => {
     expect(res.data).toContain("navigator.credentials.get");
     expect(res.data).toContain('$("find").requestSubmit()');
     expect((await call("GET", "/healthz")).data).toEqual({ ok: true, service: "shipkey-issuer" });
+  });
+});
+
+const mails = () => calls.filter((c) => c.url.endsWith("/email/sending/send")).map((c) => c.body.subject as string);
+const ask = (name: string, headers: Record<string, string> = {}) => call("POST", "/grants", { body: { env: name }, headers });
+
+describe("renewals are bounded", () => {
+  test("a grant renews once with its token; a second renewal is refused and reported", async () => {
+    const { asked } = await approved();
+    const grant = (await collect(asked)).data;
+    const first = await ask("dev-env", { "x-cloud-grant-token": grant.token });
+    expect(first.data).toMatchObject({ status: "approved", renewedFrom: grant.id });
+    calls.length = 0;
+    const second = await ask("dev-env", { "x-cloud-grant-token": grant.token });
+    expect(second.status).toBe(409);
+    expect(second.data.error).toBe("already_renewed");
+    expect(mails()).toEqual(["A grant token tried to renew twice: dev-env"]);
+    // The same alert is not mailed again within the hour.
+    expect((await ask("dev-env", { "x-cloud-grant-token": grant.token })).status).toBe(409);
+    expect(mails()).toHaveLength(1);
+    // The renewed grant renews in its turn.
+    const next = (await collect(first)).data;
+    expect((await ask("dev-env", { "x-cloud-grant-token": next.token })).data.status).toBe("approved");
+  });
+
+  test("a renewal nobody collected lapses after an hour and can be asked again", async () => {
+    const { asked } = await approved();
+    const grant = (await collect(asked)).data;
+    const first = await ask("dev-env", { "x-cloud-grant-token": grant.token });
+    now += 61 * 60_000;
+    expect((await collect(first)).data.status).toBe("lapsed");
+    expect((await ask("dev-env", { "x-cloud-grant-token": grant.token })).data.status).toBe("approved");
+    // An approval made with a passkey waits for its session however long it takes.
+    const fresh = await approved("other-env");
+    now += 5 * 3600_000;
+    expect((await collect(fresh.asked)).data.status).toBe("issued");
+  });
+
+  test("an environment holds a limited number of live grants: a loop cannot mint without end", async () => {
+    const { envKey } = await approved();
+    const limit = { MAX_LIVE_GRANTS: "3" };
+    // The approved request itself counts; two more containers fit.
+    for (let i = 0; i < 2; i++) expect((await call("POST", "/grants", { body: { env: "dev-env" }, headers: { "x-cloud-env-key": envKey }, env: limit })).data.status).toBe("approved");
+    calls.length = 0;
+    const over = await call("POST", "/grants", { body: { env: "dev-env" }, headers: { "x-cloud-env-key": envKey }, env: limit });
+    expect(over.status).toBe(429);
+    expect(over.data.error).toBe("too_many_live_grants");
+    expect(mails()).toEqual(["An environment reached a limit: dev-env"]);
+    // Nothing waits for the owner because of it, and nothing was minted.
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM grants WHERE status = 'pending'").get()).toEqual({ n: 0 });
+    expect(minted).toBe(0);
+    // Uncollected renewals lapse, and the environment can ask again.
+    now += 61 * 60_000;
+    expect((await call("POST", "/grants", { body: { env: "dev-env" }, headers: { "x-cloud-env-key": envKey }, env: limit })).data.status).toBe("approved");
+  });
+});
+
+describe("the waiting queue", () => {
+  test("one mail per environment; approving one request approves the others that came with the environment key", async () => {
+    const { envKey } = await approved("known-env");
+    manifest = { ...MANIFEST, tokenHours: 6 };
+    calls.length = 0;
+    const a = await ask("known-env", { "x-cloud-env-key": envKey });
+    const b = await ask("known-env", { "x-cloud-env-key": envKey });
+    const c = await ask("known-env", { "x-cloud-env-key": envKey });
+    expect([a, b, c].map((r) => r.data.notified)).toEqual(["sent", "not_sent_duplicate", "not_sent_duplicate"]);
+    expect(mails()).toEqual(["Grant request from known-env"]);
+    const options = await call("POST", `/grants/${a.data.id}/approve/options`, { body: { code: a.data.code } });
+    const done = await call("POST", `/grants/${a.data.id}/approve`, { body: { code: a.data.code, credential: await owner.sign(options.data.publicKey.challenge) } });
+    expect(done.status).toBe(200);
+    expect(done.data.envKeyValue).toBeUndefined();
+    for (const other of [b, c]) {
+      const got = await collect(other);
+      expect(got.data).toMatchObject({ status: "issued", renewedFrom: `with:${a.data.id}`, approvedBy: "passkey:owner" });
+    }
+  });
+
+  test("a stranger's request is not approved along with another's", async () => {
+    const first = await ask("new-env");
+    const second = await ask("new-env");
+    expect(second.data.env).toBe("new-env-2");
+    const options = await call("POST", `/grants/${first.data.id}/approve/options`, { body: { code: first.data.code } });
+    await call("POST", `/grants/${first.data.id}/approve`, { body: { code: first.data.code, credential: await owner.sign(options.data.publicKey.challenge) } });
+    expect((await collect(second)).data.status).toBe("pending");
+  });
+
+  test("a known environment has its own share of the queue, and its requests lapse after a day", async () => {
+    const { envKey } = await approved("known-env");
+    const other = await approved("other-env");
+    manifest = { ...MANIFEST, tokenHours: 6 };
+    for (let i = 0; i < 10; i++) expect((await ask("known-env", { "x-cloud-env-key": envKey })).status).toBe(201);
+    calls.length = 0;
+    const over = await ask("known-env", { "x-cloud-env-key": envKey });
+    expect(over.status).toBe(429);
+    expect(mails()).toEqual(["An environment reached a limit: known-env"]);
+    // Another environment is not held up by it.
+    const theirs = await ask("other-env", { "x-cloud-env-key": other.envKey });
+    expect(theirs.data.status).toBe("pending");
+    now += 23 * 3600_000;
+    expect((await collect(theirs)).data.status).toBe("pending");
+    now += 2 * 3600_000;
+    expect((await collect(theirs)).data).toMatchObject({ status: "lapsed", endedBy: "timeout" });
+    expect((await ask("known-env", { "x-cloud-env-key": envKey })).status).toBe(201);
+  });
+});
+
+describe("minting apart from the claim", () => {
+  test("with x-grant-partial a Cloudflare failure leaves only the token out; the grant mints it later, once", async () => {
+    const { asked } = await approved();
+    cloudflareDown = true;
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim, "x-grant-partial": "1" } });
+    expect(got.status).toBe(200);
+    expect(got.data).toMatchObject({ status: "issued", cloudflare: "failed", cloudflareToken: null, r2: null, tailscaleAuthKey: "tskey-auth-test" });
+    expect(got.data.gatewayToken).toMatch(/^sk1\./);
+    const mint = (token: string, kind = "cloudflare") => call("POST", `/grants/${asked.data.id}/mint/${kind}`, { headers: { "x-cloud-grant-token": token } });
+    expect((await mint(got.data.token)).status).toBe(502);
+    cloudflareDown = false;
+    expect((await mint("cg_wrong")).status).toBe(401);
+    const done = await mint(got.data.token);
+    expect(done.status).toBe(200);
+    expect(done.data).toMatchObject({ cloudflareToken: "cf-value-1", cloudflareAccountId: ACCOUNT, r2: { accessKeyId: "cf-token-1", buckets: ["browser-profiles"] } });
+    expect((await mint(got.data.token)).status).toBe(409);
+    expect((await mint(got.data.token, "tailscale")).status).toBe(409);
+    expect(minted).toBe(1);
+    // It expires with the grant and is deleted like any other.
+    const body = calls.find((c) => c.method === "POST" && c.url.endsWith("/tokens"))!.body;
+    expect(Date.parse(body.expires_on)).toBe(Math.floor(Date.parse(got.data.expiresAt) / 1000) * 1000);
+    const res = await revoke(asked.data.id);
+    expect(res.data.cloudflarePending).toEqual([]);
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url.split("/").pop())).toContain("cf-token-1");
+  });
+
+  test("a deployment that mints on demand mints nothing at the claim", async () => {
+    const { asked } = await approved();
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: { MINT_ON_DEMAND: "true" } });
+    expect(got.data).toMatchObject({ status: "issued", cloudflare: "on_demand", tailscale: "on_demand", cloudflareToken: null, tailscaleAuthKey: null });
+    expect(minted).toBe(0);
+    const ts = await call("POST", `/grants/${asked.data.id}/mint/tailscale`, { headers: { "x-cloud-grant-token": got.data.token } });
+    expect(ts.data).toEqual({ tailscaleAuthKey: "tskey-auth-test" });
+    const cf = await call("POST", `/grants/${asked.data.id}/mint/cloudflare`, { headers: { "x-cloud-grant-token": got.data.token } });
+    expect(cf.data.cloudflareToken).toBe("cf-value-1");
+    const row = db.sqlite.query("SELECT parts, cf_token_id, ts_key_id FROM grants WHERE id = ?").get(asked.data.id) as any;
+    expect(JSON.parse(row.parts)).toMatchObject({ cloudflare: { tokenId: "cf-token-1" }, tailscale: { keyId: "ts-key-1" } });
+    // A changed manifest mints nothing for grants issued before it.
+    const second = await approved("second-env");
+    const other = await call("GET", `/grants/${second.asked.data.id}`, { headers: { "x-grant-claim": second.asked.data.claim }, env: { MINT_ON_DEMAND: "true" } });
+    manifest = { ...MANIFEST, tokenHours: 6 };
+    expect((await call("POST", `/grants/${second.asked.data.id}/mint/cloudflare`, { headers: { "x-cloud-grant-token": other.data.token } })).status).toBe(409);
+  });
+
+  test("a token minted for a claim whose record was lost is found by its name and deleted", async () => {
+    const { asked } = await approved();
+    await collect(asked);
+    const old = new Date(now - 3600_000).toISOString();
+    listed = [
+      { id: "cf-token-1", name: `grant dev-env ${asked.data.id}`, issued_on: old },             // recorded
+      { id: "cf-lost", name: `grant dev-env ${asked.data.id}`, issued_on: old },                // same grant, no record
+      { id: "cf-fresh", name: `grant dev-env ${asked.data.id}`, issued_on: new Date(now).toISOString() },   // may still be writing
+      { id: "cf-other-issuer", name: "grant dev-env cg-0000000000000000ffff", issued_on: old }, // not our grant
+      { id: "cf-unrelated", name: "deploy token", issued_on: old }
+    ];
+    await worker.scheduled({}, env());
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url.split("/").pop())).toEqual(["cf-lost"]);
+  });
+
+  test("cleanup that keeps failing is mailed, not only logged", async () => {
+    const { asked } = await approved();
+    await collect(asked);
+    deleteDown = true;
+    await revoke(asked.data.id);
+    calls.length = 0;
+    await worker.scheduled({}, env());
+    await worker.scheduled({}, env());
+    expect(mails()).toEqual(["Minted credentials could not be deleted: sweep"]);
+    // Alerts can be switched off by kind.
+    now += 7 * 3600_000;
+    calls.length = 0;
+    await worker.scheduled({}, env({ ALERT_EVENTS: "renewal_refused" }));
+    expect(mails()).toEqual([]);
+  });
+});
+
+const approve = async (asked: { data: any }) => {
+  const options = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
+  return call("POST", `/grants/${asked.data.id}/approve`, { body: { code: asked.data.code, credential: await owner.sign(options.data.publicKey.challenge) } });
+};
+
+describe("manifest profiles", () => {
+  const BROWSER = { tokenHours: 2, renewDays: 1, seal: { names: ["browser-profile"] } };
+  const withProfiles = (browser: unknown = BROWSER) => ({ ...MANIFEST, seal: undefined, profiles: { browser } });
+
+  test("a request for a profile is granted that profile's manifest, and renews into it", async () => {
+    manifest = withProfiles();
+    const asked = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    expect(asked.status).toBe(201);
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data).toMatchObject({ profile: "browser", manifest: { tokenHours: 2, cloudflare: [] } });
+    expect(found.data.manifest.gateway).toBeUndefined();
+    const done = await approve(asked);
+    const got = await collect(asked);
+    expect(got.data).toMatchObject({ status: "issued", profile: "browser" });
+    expect(got.data.gatewayToken).toBeFalsy();
+    expect(got.data.cloudflareToken).toBeFalsy();
+    expect(Object.keys(got.data.sealKeys)).toEqual(["browser-profile"]);
+    // The environment key remembers the profile: a renewal that names none stays in it.
+    const again = await ask("browser-env", { "x-cloud-env-key": done.data.envKeyValue });
+    expect(again.data).toMatchObject({ status: "approved", profile: "browser" });
+    expect((await collect(again)).data.gatewayToken).toBeFalsy();
+  });
+
+  test("an approval for one profile is not one for another, and changing one leaves the others' approvals alone", async () => {
+    manifest = withProfiles();
+    const { envKey } = await approved("plain-env");
+    const browser = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    const browserKey = (await approve(browser)).data.envKeyValue;
+    // The plain environment cannot move itself to the profile without an approval.
+    const moved = await call("POST", "/grants", { body: { env: "plain-env", profile: "browser" }, headers: { "x-cloud-env-key": envKey } });
+    expect(moved.data).toMatchObject({ status: "pending", profile: "browser" });
+    // The profile changes: its environment asks again, the plain one renews as before.
+    manifest = withProfiles({ ...BROWSER, tokenHours: 3 });
+    expect((await ask("plain-env", { "x-cloud-env-key": envKey })).data.status).toBe("approved");
+    expect((await ask("browser-env", { "x-cloud-env-key": browserKey })).data.status).toBe("pending");
+  });
+
+  test("a profile the manifest does not have is refused; one that is removed ends its renewals", async () => {
+    manifest = withProfiles();
+    expect((await call("POST", "/grants", { body: { env: "x-env", profile: "nope" } })).status).toBe(400);
+    expect((await call("POST", "/grants", { body: { env: "x-env", profile: "../x" } })).status).toBe(400);
+    const browser = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    const key = (await approve(browser)).data.envKeyValue;
+    manifest = MANIFEST;
+    const gone = await ask("browser-env", { "x-cloud-env-key": key });
+    expect(gone.status).toBe(409);
+    expect((await collect(browser)).status).toBe(409);
+  });
+});
+
+describe("enrolment codes", () => {
+  const code = async (body: Record<string, unknown> = {}, signer = owner) => {
+    const options = await call("POST", "/admin/enroll/options", { body });
+    return call("POST", "/admin/enroll", { body: { ...body, credential: await signer.sign(options.data.publicKey.challenge) } });
+  };
+
+  test("only an approver makes one; it puts one new environment's request with the known ones, once", async () => {
+    expect((await code({}, stranger)).status).toBe(401);
+    const made = await code();
+    expect(made.status).toBe(200);
+    expect(made.data.code).toMatch(/^ce_/);
+    const stored = await db.prepare("SELECT code_hash FROM enroll_codes").all<{ code_hash: string }>();
+    expect(stored.results.length).toBe(1);
+    expect(stored.results[0].code_hash).not.toBe(made.data.code);
+    calls.length = 0;
+    const asked = await ask("fresh-env", { "x-cloud-enroll-code": made.data.code });
+    expect(asked.status).toBe(201);
+    expect(asked.data).toMatchObject({ status: "pending", notified: "sent" });
+    expect(mails()).toEqual(["Grant request from fresh-env"]);
+    // It still needs the approval, and outlives the strangers' hour.
+    now += 2 * 3600_000;
+    expect((await collect(asked)).data.status).toBe("pending");
+    expect((await approve(asked)).status).toBe(200);
+    expect((await collect(asked)).data.status).toBe("issued");
+    // Used up.
+    expect((await ask("second-env", { "x-cloud-enroll-code": made.data.code })).status).toBe(403);
+  });
+
+  test("an expired code is refused; a code made for a profile asks for that profile", async () => {
+    manifest = { ...MANIFEST, profiles: { browser: { tokenHours: 2, renewDays: 1 } } };
+    const old = await code({ hours: 1 });
+    now += 2 * 3600_000;
+    expect((await ask("late-env", { "x-cloud-enroll-code": old.data.code })).data.error).toBe("enroll_code_invalid");
+    expect((await call("POST", "/admin/enroll/options", { body: { profile: "nope" } })).status).toBe(400);
+    const made = await code({ profile: "browser" });
+    expect(made.data.profile).toBe("browser");
+    const asked = await ask("browser-env", { "x-cloud-enroll-code": made.data.code });
+    expect(asked.data.profile).toBe("browser");
+    // A challenge for one profile does not make a code for another.
+    const options = await call("POST", "/admin/enroll/options", { body: { profile: "browser" } });
+    const swapped = await call("POST", "/admin/enroll", { body: { credential: await owner.sign(options.data.publicKey.challenge) } });
+    expect(swapped.status).toBe(400);
+  });
+
+  test("with ANONYMOUS_REQUESTS=false a new environment needs a code; known ones do not", async () => {
+    const { envKey } = await approved("known-env");
+    const closed = { env: { ANONYMOUS_REQUESTS: "false" } };
+    const refused = await call("POST", "/grants", { body: { env: "new-env" }, ...closed });
+    expect(refused.status).toBe(403);
+    expect(refused.data.error).toBe("enroll_code_required");
+    expect((await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-env-key": envKey }, ...closed })).status).toBe(201);
+    const made = await code();
+    expect((await call("POST", "/grants", { body: { env: "new-env" }, headers: { "x-cloud-enroll-code": made.data.code }, ...closed })).status).toBe(201);
   });
 });

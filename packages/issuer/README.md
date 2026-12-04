@@ -26,11 +26,22 @@ environment                         issuer                                owner 
 - **Renewal.** Inside the approved window and while the manifest is unchanged, a request carrying the current grant's
   token (a running container) or the **environment key** (handed out once at approval; a new container of the same
   environment) is approved at once. Anything else waits for the owner again.
+- **Limits on renewal.** A grant renews **once** with its token: a second renewal of the same grant answers
+  `409 already_renewed` and is reported to the owner, because it means the token is used in two places (or a container
+  retried; it then renews with the environment key). An environment holds at most `MAX_LIVE_GRANTS` (60) live grants
+  at a time; beyond that a request answers `429 too_many_live_grants`, so neither a loop nor a stolen credential can
+  mint without end (Cloudflare caps the tokens of an account). A renewal that was approved by itself and not collected
+  within an hour lapses.
+- **Waiting requests.** A request of an environment approved before waits for a day (`KNOWN_TTL_HOURS`), at most ten
+  per environment. Every new container of an environment asks once when the manifest changes: the owner is mailed
+  once per environment, and approving one request approves the others that came with the same environment key.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
   queue (per client IP and per hour) and lapses after 30 minutes.
-- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key.
-  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses
-  their gateway tokens within about two minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
+- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key,
+  and changes its per-environment seal keys.
+  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire (and written to the
+  `REVOCATIONS` store when the deployment has one), and the gateway refuses their gateway tokens within about two
+  minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
   already handed out cannot be recalled: services that accept it check only the signature and `exp`, so it lives
   until the grant's expiry. Keep `tokenHours` short when the manifest has `jwt`.
 
@@ -40,12 +51,15 @@ Paths are relative to `BASE_PATH` (default: the root).
 
 | | |
 |---|---|
-| `POST /grants` | `{"env", "note"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. |
-| `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. |
+| `POST /grants` | `{"env", "note", "profile"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest; `x-cloud-enroll-code` is a new environment's enrolment code (below). |
+| `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
+| `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
 | `GET /services/<service>/keys/<KEY>` | One value. |
+| `POST /admin/enroll[/options]` | Behind a passkey: `{"profile", "hours"}` → a one-time enrolment `code` for a new environment (24 hours by default, at most 168). |
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
-| `GET /jwks.json` | The issuer's public keys (EdDSA). |
+| `GET /jwks.json` | The public keys the issuer's JWTs verify with (EdDSA). |
+| `GET /keys.json` | Every public key by what it signs, raw base64url: `{"gateway": […], "jwt": […], "sign": […]}`. |
 | `POST /approvals/find` | `{"code"}` → the waiting request with that check code. |
 | `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). Only the approve options, which need the check code, describe the request. |
 | `POST /grants/<id>/<approve\|reject\|revoke>` | `{"code", "credential"}`: the assertion. Approving returns `envKeyValue` once. |
@@ -63,15 +77,22 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `APPROVERS` | `[{"id", "name", "publicKey"}]`: credential id and SPKI public key (base64url) from `/register`. ES256 and Ed25519. |
 | `RP_ID`, `RP_ORIGIN` | The passkeys' relying party, and the approval page's origin (default `https://<RP_ID>`). |
 | `ISSUER_URL` | `iss` of the JWTs. |
-| `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). |
+| `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). Signs gateway tokens, and everything else unless the next two are set. |
+| `JWT_SIGNING_KEY`, `CI_SIGNING_KEY` | Secrets, optional: a key of their own for the JWTs and for `/ci/sign` ("One key per purpose" below). |
+| `JWT_COMBINED` | `false`: no JWT that names every audience, only `jwtTokens` (one per audience). |
 | `GRANT_PREVIOUS_PUBLIC_KEYS` | Public keys still published during a rotation. |
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
-| `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key, so what was sealed with the old ones can no longer be opened. |
+| `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key of every version, so nothing sealed before can be opened. To rotate one key, raise its version in the manifest instead (below). |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
+| `ALERT_EVENTS` | Which alerts are mailed to `NOTIFY_TO` (below). Unset: all but `ci_token`. |
+| `MAX_LIVE_GRANTS`, `KNOWN_TTL_HOURS` | Live grants per environment (default 60); hours a known environment's request waits (default 24). |
+| `ANONYMOUS_REQUESTS` | `false`: a request from an environment the issuer does not know is refused unless it carries an enrolment code. Default: accepted, into the strangers' queue. |
+| `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
+| `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 
@@ -99,19 +120,90 @@ nobody gets more than what was approved.
   ],
   // an ephemeral, pre-approved, reusable auth key with these tags
   "tailscale": { "tags": ["tag:agents"] },
-  // a 32-byte encryption key per name (base64url, under sealKeys.<name>), the same in every grant
-  "seal": { "names": ["browser-profile"] }
+  // a 32-byte encryption key per name (base64url, under sealKeys.<name>); see "Seal keys"
+  "seal": {
+    "names": ["notes"],                                    // version 1, the same in every environment
+    "keys": [
+      { "name": "browser-profile", "version": 2,           // rotated: raise the version
+        "previous": [{ "version": 1, "until": "2027-01-10" }] },   // still opens version 1 until then
+      { "name": "scratch", "scope": "env" }                // a key of its own for each environment
+    ]
+  }
 ```
 
 Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
 expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
+The sweep also lists the account's tokens and deletes any that is named after one of this issuer's grants
+(`grant <env> <grant id>`) but that the grant does not record: a token minted for a claim whose record was lost.
+
+### Profiles
+
+One manifest for every environment means every environment holds everything: the session that only needs the
+browser profile's key also holds the deploy token. A manifest can name profiles, each a whole manifest of its own
+(nothing is inherited, so what a profile gives is read in one place):
+
+```jsonc
+{
+  "tokenHours": 12, "renewDays": 7, "gateway": { "providers": ["openai"] }, "cloudflare": [ ... ],
+  "profiles": {
+    "browser": { "tokenHours": 12, "renewDays": 7, "seal": { "keys": [{ "name": "browser-profile", "scope": "env" }] } },
+    "deploy":  { "tokenHours": 2,  "renewDays": 1, "cloudflare": [ ... ] }
+  }
+}
+```
+
+A request says which it wants: `POST /grants {"env", "profile": "browser"}`. The approval page shows the profile and
+exactly what it gives, and the passkey signs that. The environment key remembers the profile it was approved for:
+renewals that name no profile stay in it, and a request for another profile waits for a new approval. An approval
+for one profile is never one for another, and changing one profile only makes its own environments ask again. A
+request without `profile` from an environment that has none gets the manifest itself, as before.
+
+### Enrolment codes
+
+A new environment's first request is anonymous: anyone on the internet can make one, so it is not mailed, waits an
+hour at most, and shares a small queue with every other stranger. The owner can instead make an enrolment code on
+the approval page (Grants → A new environment; one passkey touch) and hand it to the new environment, which sends it
+as `x-cloud-enroll-code` with its first request. That request is mailed and waits like a known environment's. The
+code is good for one request, expires (24 hours by default), is stored only as a hash, and approves nothing: the
+request still needs the passkey. With `ANONYMOUS_REQUESTS=false` a request without a code or an environment key is
+refused, so strangers cannot fill the queue or the approval page at all.
 
 ### Seal keys
 
 A seal key lets environments keep data in shared storage (an R2 bucket, say) encrypted, so that whoever can read the
-storage but holds no grant learns nothing. The key is HMAC-SHA256 of `shipkey/seal/v1/<name>` under `SEAL_ROOT_KEY`:
-it is stored nowhere, is the same in every grant whose manifest names it, and goes away with the grant. Without the
-secret the grant reports `seal: "not_configured"` and `sealKeys: null`; a client must then refuse to write in plaintext.
+storage but holds no grant learns nothing. Each key is HMAC-SHA256 under `SEAL_ROOT_KEY` of a label made of its name,
+its version and, for a per-environment key, the environment: it is stored nowhere and is the same every time it is
+derived. Without the secret the grant reports `seal: "not_configured"` and `sealKeys: null`; a client must then
+refuse to write in plaintext.
+
+A grant carries, for every name:
+
+```jsonc
+"sealKeys": { "browser-profile": "<current key>" },        // what clients from before versions read
+"seals": { "browser-profile": {
+  "version": 2, "scope": "shared", "key": "<current key>",  // seal with this one, and write the version next to the data
+  "previous": [{ "version": 1, "key": "<old key>", "until": "2027-01-10T00:00:00.000Z" }]   // only for opening old data
+} }
+```
+
+**What a key does not do.** An environment that held a grant keeps the key it was given: ending or revoking the
+grant takes away its access to the storage (the minted Cloudflare token is deleted), not its knowledge of the key.
+And every holder of a shared key can seal data the others will open. So:
+
+- **Rotate** a key when an environment that held it is no longer trusted (revoked after a wrong approval, a
+  compromised container), or on a schedule. Raise `version` in `seal.keys` (a name listed in `seal.names` is version
+  1: move it to `seal.keys`). The manifest's hash changes, so no environment gets the new key by renewing: each one is
+  approved again with a passkey, and one you do not approve never holds it.
+- To keep old data readable through a planned rotation, list the old version under `previous` with a date. Until
+  then grants carry it for opening only; clients seal with the current key, so data is re-sealed as it is next
+  written. After the date the issuer stops handing it out by itself (the manifest does not change, so no new
+  approval), and clients refuse data still sealed with it. After a leak, leave `previous` out: the old data stays
+  closed to everyone and is created again (sign in again).
+- **`"scope": "env"`** gives each environment its own key (the environment's name is part of the label), for data that
+  only that environment reads: no other environment can open it or seal something it will accept. Revoking an
+  environment changes its key for good, also for whoever is approved under the same name later, so what the revoked
+  one sealed cannot be opened again. Use `"shared"` (the default) only for data several environments must read.
+- Version 1 of a shared key is the key issuers before versions gave for that name, so upgrading changes nothing.
 
 ### Tailscale
 
@@ -130,6 +222,22 @@ approving is one passkey touch. Such a request proves which environment asks (it
 stranger's request mails nobody: anyone can ask under any name, so only the asking session shows its code, as a link
 to the same page.
 
+### Alerts
+
+Besides approval notices, the owner is mailed when something happens that should not wait for someone to read the
+Worker's logs. Each alert is sent at most once an hour per environment or rule (cleanup: every six hours).
+
+| | |
+|---|---|
+| `environment_approved` | A request from an environment not approved before was approved. |
+| `renewal_refused` | A grant's token was used to renew a second time. |
+| `limit_reached` | An environment reached its limit of live grants or waiting requests. |
+| `cleanup_pending` | The sweep could not delete minted credentials of ended grants. |
+| `ci_refused` | A GitHub Actions run with a valid OIDC token matched no CI rule. |
+| `ci_token` | A CI run was given a Cloudflare token. Off unless `ALERT_EVENTS` lists it: every deploy would mail. |
+
+`ALERT_EVENTS` (a list, or comma separated) replaces the default set; an empty list mails none.
+
 ### Values
 
 The issuer does not talk to a secret manager at request time. Values grants may read are Worker secrets, written by
@@ -144,7 +252,31 @@ backup: losing it only means rotating.
 
 To rotate: add the new public key to the gateway's `GRANT_PUBLIC_KEYS` and deploy it; put the old public key in
 `GRANT_PREVIOUS_PUBLIC_KEYS` and the new private key in `GRANT_SIGNING_KEY`; after `tokenHours`, remove the old key
-from both. The public key of the current one is `x` in `/jwks.json`.
+from both. The public key of the current one is `gateway` in `/keys.json`.
+
+### One key per purpose
+
+By default one key signs three things: gateway tokens, the JWTs, and `/ci/sign` signatures (the messages differ, so
+one can never pass for another, but whoever has the key can make all three). With `JWT_SIGNING_KEY` and
+`CI_SIGNING_KEY` set, each has its own, and a leak of one leaves the other two intact:
+
+- `/jwks.json` then lists only the JWT key (and `GRANT_PREVIOUS_PUBLIC_KEYS`), so a service that trusts the JWKS does
+  not accept a JWT signed with the gateway key or the CI key.
+- `/keys.json` names all three; `/ci/sign` answers its `publicKey` as before.
+- A key that is set but cannot be read signs nothing (`jwt: "not_configured"`, `/ci/sign` 503); the grant signing key
+  never stands in for it.
+
+Moving an existing deployment: put the current public key in `GRANT_PREVIOUS_PUBLIC_KEYS` (JWT verifiers keep
+accepting tokens issued before), set `JWT_SIGNING_KEY`, and remove the old key from the list after `tokenHours`.
+For `CI_SIGNING_KEY`, whatever verifies the signatures needs the new public key first; a verifier with one pinned key
+should hold two (the current and the next), or it cannot be moved without a gap.
+
+### One JWT per audience
+
+`jwtTokens` holds one JWT per audience of the manifest, each with a single `aud`: a service that receives its own
+cannot present it to another service. `jwtToken` (also `npmToken`) is the JWT that names every audience, kept for
+clients that read it; once they send `jwtTokens[<audience>]` instead, set `JWT_COMBINED=false`. A JWT cannot be
+recalled before it expires; a service that wants revocation to reach it checks its `grant` claim against `/revoked`.
 
 ## CI: GitHub Actions OIDC
 
@@ -154,7 +286,7 @@ A workflow with `permissions: id-token: write` asks GitHub for an OIDC token wit
 | | |
 |---|---|
 | `POST /ci/token` | A Cloudflare API token with the matching rule's policies, for `minutes` (5-60). Each OIDC token buys one (its `jti` is remembered; a second use answers 409). The sweep deletes it once expired. |
-| `POST /ci/sign` | `{"name", "sha256"}` → an Ed25519 signature over `shipkey-sign:v1\n<name>\n<sha256>\n<signedAt>` with the issuer's key (`/jwks.json`), for names the rule lists in `sign`. |
+| `POST /ci/sign` | `{"name", "sha256"}` → an Ed25519 signature over `shipkey-sign:v1\n<name>\n<sha256>\n<signedAt>` with the issuer's signing key (`sign` in `/keys.json`), for names the rule lists in `sign`. |
 
 `CI_RULES` (configuration, so adding one is a reviewed change):
 

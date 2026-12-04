@@ -84,6 +84,21 @@ export async function deleteCloudflareToken(args: { cf: CloudflareIssuer; tokenI
   }
 }
 
+// The account's API tokens, as {id, name, issued_on}: for finding ones this issuer minted and has no record of.
+export async function listCloudflareTokens(args: { cf: CloudflareIssuer; fetchImpl?: Fetch; maxPages?: number }): Promise<{ id: string; name: string; issuedOn: number | null }[]> {
+  const out: { id: string; name: string; issuedOn: number | null }[] = [];
+  for (let page = 1; page <= (args.maxPages ?? 20); page++) {
+    const items: any[] = (await cloudflareCall(args.fetchImpl ?? fetch, args.cf, "GET", `/accounts/${args.cf.accountId}/tokens?per_page=50&page=${page}`)) ?? [];
+    for (const item of items) {
+      if (typeof item?.id !== "string") continue;
+      const issued = Date.parse(String(item.issued_on ?? ""));
+      out.push({ id: item.id, name: String(item.name ?? ""), issuedOn: Number.isFinite(issued) ? issued : null });
+    }
+    if (items.length < 50) break;
+  }
+  return out;
+}
+
 // Bucket-scoped tokens work only through R2's S3 API: the S3 credentials of a token are its id and the SHA-256 (hex)
 // of its value.
 export async function r2Credentials(accountId: string, token: { id: string; value: string }, buckets: string[]) {

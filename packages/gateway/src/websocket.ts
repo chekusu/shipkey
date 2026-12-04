@@ -1,7 +1,8 @@
 // WebSocket APIs (OpenAI Realtime, ElevenLabs streaming, ...). The handshake goes through the same checks as any request
 // (token, provider, revocation list, rules, rate limit: once per connection). The gateway then relays the connection
-// itself instead of handing the provider's socket to the agent, so it can close it when the grant token expires and log
-// how long it lasted. A token revoked while a connection is open does not close it: it ends at the token's expiry.
+// itself instead of handing the provider's socket to the agent, so it can close it when the grant token expires or is
+// revoked, and log how long it lasted. An open connection is checked against the revocation list every few minutes
+// (WS_RECHECK_SECONDS), so a revoked token's connection ends within that time rather than at the token's expiry.
 
 // The parts of a Workers WebSocket the relay uses.
 export interface Socket {
@@ -40,16 +41,23 @@ function shortReason(reason: unknown): string {
 }
 
 export interface RelayLog {
-  closedBy: "agent" | "provider" | "expiry" | "error";
+  closedBy: "agent" | "provider" | "expiry" | "revoked" | "error";
   code: number;
   seconds: number;
   toProvider: number;
   toAgent: number;
 }
 
-// Relays between the agent and the provider's socket until either side closes or the token expires. Returns the 101
-// response for the agent.
-export function relay(upstream: Socket, options: { expiresAt: number; now: () => number; protocol: string | null; log: (entry: RelayLog) => void }): Response {
+// The longest single timer: delays beyond a signed 32-bit number of milliseconds (24.8 days) are not portable (Node
+// fires them at once), and a product token can have a year left.
+export const MAX_TIMER_MS = 2_000_000_000;
+
+// Relays between the agent and the provider's socket until either side closes, the token expires, or `revoked` (asked
+// every recheckMs while the connection is open) says the grant was revoked. Returns the 101 response for the agent.
+export function relay(upstream: Socket, options: {
+  expiresAt: number; now: () => number; protocol: string | null; log: (entry: RelayLog) => void;
+  revoked?: () => Promise<boolean>; recheckMs?: number;
+}): Response {
   const [client, server] = runtime.pair();
   const started = options.now();
   let toProvider = 0;
@@ -79,7 +87,23 @@ export function relay(upstream: Socket, options: { expiresAt: number; now: () =>
   upstream.addEventListener("close", (event) => finish("provider", sendable(event?.code, 1011), shortReason(event?.reason)));
   server.addEventListener("error", () => finish("error", 1011, "agent connection failed"));
   upstream.addEventListener("error", () => finish("error", 1011, "provider connection failed"));
-  timer = runtime.setTimer(() => finish("expiry", 1008, "grant token expired"), Math.max(0, options.expiresAt - options.now()));
+  const recheckMs = options.revoked && (options.recheckMs ?? 0) > 0 ? options.recheckMs! : Infinity;
+  const arm = () => {
+    timer = runtime.setTimer(tick, Math.max(0, Math.min(options.expiresAt - options.now(), recheckMs, MAX_TIMER_MS)));
+  };
+  const tick = () => {
+    timer = null;
+    if (done) return;
+    if (options.now() >= options.expiresAt) return finish("expiry", 1008, "grant token expired");
+    if (recheckMs === Infinity) return arm();
+    // A check that throws counts as "cannot tell", like a revocation list that cannot be read: the connection ends.
+    options.revoked!().catch(() => true).then((revoked) => {
+      if (done) return;
+      if (revoked) finish("revoked", 1008, "grant revoked");
+      else arm();
+    });
+  };
+  arm();
   return runtime.respond(client, options.protocol);
 }
 

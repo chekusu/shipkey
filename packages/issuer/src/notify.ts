@@ -36,20 +36,25 @@ export function approvalLink(approveUrl: string, code: string): string {
   }
 }
 
+export const ENROLLED_REASON = "it came with an enrolment code you made";
+
 const REASONS_ZH: Record<string, string> = {
   "its approval window is over or the manifest changed": "批准的有效期过了，或者授予的权限变了",
-  "its grant cannot be renewed without a new approval": "它的授权不重新批准就续不了期"
+  "its grant cannot be renewed without a new approval": "它的授权不重新批准就续不了期",
+  [ENROLLED_REASON]: "它带着你生成的登记码"
 };
 
 export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en") {
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
   const reason = zh ? REASONS_ZH[notice.reason] ?? notice.reason : notice.reason;
+  // A new environment that came with an enrolment code was never approved before.
+  const fresh = notice.reason === ENROLLED_REASON;
   const parts: MailParts = zh ? {
-    preheader: `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
+    preheader: fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: "授权申请",
     title: `${notice.env} 申请授权`,
-    intro: `一个你之前批准过的环境又来申请了：${reason}。打开申请，用 passkey 批准。`,
+    intro: fresh ? `一个新环境来申请授权：${reason}。打开申请，用 passkey 批准。` : `一个你之前批准过的环境又来申请了：${reason}。打开申请，用 passkey 批准。`,
     rows: [["环境", notice.env], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
@@ -57,10 +62,10 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     outro: "没在等这个申请？不用理它：你不批准就什么都不会发出去，申请过一段时间会自己失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
   } : {
-    preheader: `${notice.env} asks for a grant again (${reason}). One passkey touch to approve.`,
+    preheader: `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
     eyebrow: "grant request",
     title: `${notice.env} asks for a grant`,
-    intro: `An environment you approved before asks again: ${reason}. Open the request and approve it with your passkey.`,
+    intro: `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
     rows: [["Environment", notice.env], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
@@ -77,6 +82,85 @@ export async function sendNotice(mailer: Mailer | null, notice: Notice, approveU
   const { subject, text, html } = noticeMessage(notice, approveUrl, mailer.locale);
   try {
     const res = await fetchImpl(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${mailer.token}`, "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ from: { address: mailer.from, name: mailer.fromName ?? "Grant issuer" }, to: mailer.to, subject, text, html }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000)
+    });
+    return res.ok ? "sent" : `failed_${res.status}`;
+  } catch {
+    return "failed";
+  }
+}
+
+// Alerts: things the owner should hear about without reading the Worker's logs. Each kind can be switched off
+// (ALERT_EVENTS); the same alert (its key) is mailed at most once per quiet time, counted in the alerts table.
+export const ALERT_KINDS = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused", "ci_token"] as const;
+export type AlertKind = (typeof ALERT_KINDS)[number];
+// ci_token is off unless asked for: every deploy would mail.
+export const DEFAULT_ALERTS: AlertKind[] = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused"];
+
+export interface Alert {
+  kind: AlertKind;
+  key: string;                 // what makes this alert the same as an earlier one (an environment, a rule)
+  rows: [string, string][];    // details, label and value
+  quietMs?: number;            // default one hour
+}
+
+const ALERT_TEXT: Record<"en" | "zh", Record<AlertKind, { title: string; intro: string }>> = {
+  en: {
+    environment_approved: { title: "A new environment was approved", intro: "A request from an environment not approved before was approved with a passkey. If that was not you, revoke it on the approval page." },
+    renewal_refused: { title: "A grant token tried to renew twice", intro: "A grant renews once with its token. A second renewal was refused: either a container retried, or the token is used in two places. If you do not recognise it, revoke the environment." },
+    limit_reached: { title: "An environment reached a limit", intro: "Requests of this environment are being refused until its waiting requests or live grants go down." },
+    cleanup_pending: { title: "Minted credentials could not be deleted", intro: "The sweep could not delete these credentials of ended grants. They expire by themselves; the sweep keeps trying." },
+    ci_refused: { title: "A CI run was refused", intro: "A GitHub Actions run with a valid OIDC token asked for credentials and matched no CI rule." },
+    ci_token: { title: "A CI run got a Cloudflare token", intro: "A GitHub Actions run matched a CI rule and was given its short-lived Cloudflare token." }
+  },
+  zh: {
+    environment_approved: { title: "批准了一个新环境", intro: "一个之前没批准过的环境的申请，被 passkey 批准了。如果不是你批的，到审批页吊销它。" },
+    renewal_refused: { title: "有授权 token 想续期两次", intro: "一个授权只能用自己的 token 续期一次。第二次续期被拒绝了：要么是容器重试，要么是 token 同时在两个地方用。认不出来就吊销这个环境。" },
+    limit_reached: { title: "一个环境到了上限", intro: "这个环境的申请现在会被拒绝，直到它的待批申请或有效授权降下来。" },
+    cleanup_pending: { title: "有铸出的凭据没删掉", intro: "清理任务没能删掉这些已结束授权的凭据。它们到期会自己失效，清理任务会继续重试。" },
+    ci_refused: { title: "一次 CI 运行被拒绝", intro: "一次带有效 OIDC token 的 GitHub Actions 运行来要凭据，但没有匹配任何 CI 规则。" },
+    ci_token: { title: "一次 CI 运行拿到了 Cloudflare token", intro: "一次 GitHub Actions 运行匹配了 CI 规则，拿到了它的短期 Cloudflare token。" }
+  }
+};
+
+export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
+  const text = ALERT_TEXT[locale][alert.kind];
+  const zh = locale === "zh";
+  const parts: MailParts = {
+    preheader: text.intro,
+    eyebrow: zh ? "提醒" : "alert",
+    title: text.title,
+    intro: text.intro,
+    rows: alert.rows,
+    footer: zh ? "shipkey 授权签发 · 邮件里没有任何密钥" : "shipkey grant issuer · this mail holds no key"
+  };
+  return { subject: `${text.title}${alert.key ? `: ${alert.key}` : ""}`.slice(0, 160), text: mailText(parts), html: mailHtml(parts, locale) };
+}
+
+interface AlertDb {
+  prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<{ meta: { changes?: number } }> } };
+}
+
+// "sent", "off" (no mailer, or the kind is switched off), "quiet" (sent within its quiet time) or "failed[_<status>]".
+// Never throws: an alert must not fail what it reports on.
+export async function sendAlert(args: {
+  db: AlertDb; mailer: Mailer | null; kinds?: readonly string[]; alert: Alert; now: number; fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const { db, mailer, alert, now } = args;
+  try {
+    console.log(JSON.stringify({ event: "alert", kind: alert.kind, key: alert.key }));
+    if (!mailer || !mailer.to.length || !(args.kinds ?? DEFAULT_ALERTS).includes(alert.kind)) return "off";
+    const { meta } = await db.prepare(
+      `INSERT INTO alerts (key, sent_at) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET sent_at = excluded.sent_at WHERE alerts.sent_at <= ?`
+    ).bind(`${alert.kind}:${alert.key}`, now, now - (alert.quietMs ?? 3_600_000)).run();
+    if (meta.changes !== 1) return "quiet";
+    const { subject, text, html } = alertMessage(alert, mailer.locale);
+    const res = await (args.fetchImpl ?? fetch)(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${mailer.token}`, "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify({ from: { address: mailer.from, name: mailer.fromName ?? "Grant issuer" }, to: mailer.to, subject, text, html }),
