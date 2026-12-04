@@ -13,7 +13,11 @@ const TEXT = {
     tokens_title: "Product tokens", tokens_lead: "Every token this provisioner signed. Revoking stops it at the gateway within a couple of minutes.",
     show_tokens: "Show tokens with passkey", done_ok: "Done: the token is in {worker} as {secret}.", done_failed: "The token could not be written, and was revoked: {error}",
     done: "{product}: {status}.", th_product: "Product", th_target: "Writes into", th_until: "Until",
-    confirm_revoke: "Revoke the token of {product}? Its Worker stops reaching the gateway.", no_tokens: "No product tokens yet."
+    confirm_revoke: "Revoke the token of {product}? Its Worker stops reaching the gateway.", no_tokens: "No product tokens yet.",
+    k_ios: "iOS app", k_group: "TestFlight group", k_hayabuild: "Hayabuild", k_setup: "App Store setup", internal_all: "internal, all builds",
+    every_merge: "TestFlight on every merge",
+    explain_apple: "It also registers the bundle ID, creates the internal TestFlight group with the team's testers once the app record exists, and registers the app with Hayabuild. Each step only adds what is missing.",
+    s_added: "added", s_present: "already there", s_waiting: "waiting", s_skipped: "not needed"
   },
   zh: {
     label: "产品 token", tab_approve: "批准", tab_tokens: "Token 列表", approve_title: "批准产品 token",
@@ -24,7 +28,11 @@ const TEXT = {
     tokens_title: "产品 token", tokens_lead: "provisioner 签过的所有 token。吊销后几分钟内网关就不再接受。",
     show_tokens: "用 passkey 查看", done_ok: "完成：token 已写进 {worker} 的 {secret}。", done_failed: "token 没写进去，已自动吊销：{error}",
     done: "{product}：{status}。", th_product: "产品", th_target: "写入", th_until: "到期",
-    confirm_revoke: "吊销 {product} 的 token？它的 Worker 会立刻用不了网关。", no_tokens: "还没有产品 token。"
+    confirm_revoke: "吊销 {product} 的 token？它的 Worker 会立刻用不了网关。", no_tokens: "还没有产品 token。",
+    k_ios: "iOS App", k_group: "TestFlight 组", k_hayabuild: "Hayabuild", k_setup: "App Store 准备", internal_all: "内部，全部构建",
+    every_merge: "每次合并发 TestFlight",
+    explain_apple: "同时登记 Bundle ID，App 记录建好后建内部 TestFlight 测试组并加入团队的测试员，再把 App 登记到 Hayabuild。每一步都只补缺的部分。",
+    s_added: "已添加", s_present: "已存在", s_waiting: "等待中", s_skipped: "不需要"
   }
 };
 
@@ -116,9 +124,15 @@ function chips(items) { const box = el("div", "chips"); for (const i of items) b
 function show(r) {
   $("product").textContent = r.product;
   $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
-  const target = el("span", "mono", r.worker + " → " + r.secretName);
+  const tokenPart = r.providers.length > 0;
+  const target = tokenPart ? el("span", "mono", r.worker + " → " + r.secretName) : null;
+  const a = r.apple;
+  const steps = r.appleSetup && r.appleSetup.steps ? Object.entries(r.appleSetup.steps).map(([k, v]) => k + ": " + (String(v).startsWith("error") ? v : t("s_" + v))) : null;
   const dl = $("details"); dl.replaceChildren();
-  for (const [k, v] of [[t("k_writes"), target], [t("k_providers"), chips(r.providers)], [t("k_valid"), t("days", { n: r.days })], [t("k_audience"), r.audience],
+  for (const [k, v] of [[t("k_writes"), target], [t("k_providers"), tokenPart ? chips(r.providers) : null], [t("k_valid"), tokenPart ? t("days", { n: r.days }) : null], [t("k_audience"), tokenPart ? r.audience : null],
+      [t("k_ios"), a ? el("span", "mono", a.name + " · " + a.bundleId) : null], [t("k_group"), a ? a.group + " (" + t("internal_all") + ")" : null],
+      [t("k_hayabuild"), a && a.hayabuild ? el("span", "mono", a.hayabuild.id + " ← " + a.hayabuild.repo + " · " + t("every_merge")) : null],
+      [t("k_setup"), steps ? chips(steps) : null],
       [t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_token"), r.token ? el("span", "mono", r.token) : null], [t("k_error"), r.error]]) {
     if (v === null || v === undefined || v === "") continue;
     dl.append(el("dt", "", k));
@@ -126,6 +140,7 @@ function show(r) {
   }
   const pending = r.status === "pending";
   $("buttons").hidden = $("explain").hidden = !pending;
+  $("explain").textContent = (tokenPart ? t("explain") : "") + (a ? (tokenPart ? " " : "") + t("explain_apple") : "");
   $("yes").disabled = $("no").disabled = false;
   $("lookup").hidden = true;
   $("request").hidden = false;
@@ -144,7 +159,8 @@ for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
     try {
       const r = (await withPasskey({ action, code })).request;
       show(r);
-      if (r.status === "approved") notice($("result"), t("done_ok", { worker: r.worker, secret: r.secretName }), "ok");
+      if (r.status === "approved" && r.providers.length) notice($("result"), t("done_ok", { worker: r.worker, secret: r.secretName }), "ok");
+      else if (r.status === "approved") notice($("result"), t("done", { product: r.product, status: status(r.status) }), "ok");
       else if (r.status === "failed") notice($("result"), t("done_failed", { error: r.error || "" }), "bad");
       else notice($("result"), t("done", { product: r.product, status: status(r.status) }));
     } catch (err) { $("yes").disabled = $("no").disabled = false; notice($("result"), err.message, "bad"); }

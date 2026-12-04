@@ -12,6 +12,9 @@ import { randomB64, randomHex, sameString, sha256b64, signGatewayToken, type Sig
 import type { D1Database } from "../../issuer/src/db";
 import { type Approver, type AssertionCredential, AssertionError, clientDataOf, verifyAssertion } from "../../issuer/src/webauthn";
 import { verifyGrantToken } from "../../gateway/src/token";
+import {
+  type AppleSpec, AppleSpecError, appleCanonical, AppStoreConnect, ASC_NEW_APP_URL, type AscKey, type Hayabuild, parseAppleSpec, runAppleSetup, type Steps
+} from "./appstore";
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -44,6 +47,12 @@ export interface ProvisionerConfig {
   approveUrl: string;
   approvers: Approver[];
   mailer: Mailer | null;
+  // The App Store part (src/appstore.ts): the provisioner's own App Store Connect key, the release service, defaults.
+  asc?: AscKey | null;
+  ascApi?: string;
+  hayabuild?: Hayabuild | null;
+  appleTeamId?: string;
+  appleTesters?: string[];
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -57,6 +66,8 @@ const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PENDING_MS = 24 * 3600_000;
 const CHALLENGE_MS = 5 * 60_000;
 const LOCK_MS = 2 * 60_000;
+const APPLE_RETRY_MS = 30 * 60_000;
+const APPLE_GIVE_UP_MS = 14 * 86_400_000;
 
 export function requestCode(): string {
   let chars = "";
@@ -80,10 +91,14 @@ export interface Plan {
   providers: string[];
   days: number;
   audience: string | null;
+  apple: AppleSpec | null;
 }
 
+// A plan without an apple block hashes exactly as before it existed, so requests made then stay approvable.
 export const planHash = (plan: Plan) =>
-  sha256b64(JSON.stringify([plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience]));
+  sha256b64(JSON.stringify([
+    plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience, ...(plan.apple ? [appleCanonical(plan.apple)] : [])
+  ]));
 
 // What the passkey signs: the action, its target and (for an approval) the exact plan.
 export const actionChallenge = (action: Action, target: string, hash: string, nonce: string) =>
@@ -94,7 +109,12 @@ const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Dat
 interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
   audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
-  decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null;
+  decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null;
+}
+
+interface SetupRow {
+  request_id: string; product: string; bundle_id: string; state: string; steps: string; app_id: string | null; attempts: number;
+  created_at: number; updated_at: number; next_at: number; until_at: number; mailed: string | null;
 }
 
 export class Provisioner {
@@ -110,7 +130,10 @@ export class Provisioner {
 
   private plan(row: RequestRow): Plan {
     // The plan as asked and approved: never today's configuration.
-    return { product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days, audience: row.audience ?? null };
+    return {
+      product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days,
+      audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null
+    };
   }
 
   private view(row: RequestRow) {
@@ -119,8 +142,23 @@ export class Provisioner {
       id: row.id, status: row.status, product: plan.product, worker: plan.worker, secretName: plan.secretName,
       providers: plan.providers, days: plan.days, audience: plan.audience, note: row.note, requestedBy: row.requested_by,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), decidedAt: iso(row.decided_at), decidedBy: row.decided_by,
-      token: row.token_gid, error: row.error
+      token: row.token_gid, error: row.error, apple: plan.apple
     };
+  }
+
+  private setupView(setup: SetupRow | null, apple: AppleSpec | null) {
+    if (!setup) return null;
+    return {
+      state: setup.state, steps: JSON.parse(setup.steps) as Steps, appId: setup.app_id, attempts: setup.attempts,
+      updatedAt: iso(setup.updated_at), nextAt: setup.state === "waiting" ? iso(setup.next_at) : null, until: iso(setup.until_at),
+      // What the asker can do while the app record is missing: create it (Apple has no API; see the README), then retry.
+      appRecord: setup.state === "waiting" && JSON.parse(setup.steps).app === "waiting"
+        ? { url: ASC_NEW_APP_URL, bundleId: setup.bundle_id, name: apple?.name, sku: apple?.sku, locale: apple?.locale } : undefined
+    };
+  }
+
+  private async setupOf(id: string) {
+    return this.db.prepare("SELECT * FROM apple_setups WHERE request_id = ?").bind(id).first<SetupRow>();
   }
 
   private async audit(action: string, target: string, product: string | null, actor: string | null, detail = "") {
@@ -129,12 +167,17 @@ export class Provisioner {
   }
 
   // An environment the issuer approved asks for a product token.
-  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown }) {
-    // Also x-shipkey-token: a platform proxy that adds a network secret for this host (Claude's) does not pass
-    // Authorization on.
+  // Also x-shipkey-token: a platform proxy that adds a network secret for this host (Claude's) does not pass
+  // Authorization on.
+  private async asker(request: Request) {
     const auth = (request.headers.get("x-shipkey-token") || request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
     const asker = auth ? await verifyGrantToken(auth, this.config.requesterKeys, this.now(), this.config.requesterAudience || undefined) : null;
     if (!asker) throw new HttpError(401, "grant_token_required", "Send a gateway token from an approved environment (Authorization: Bearer, or x-shipkey-token)");
+    return asker;
+  }
+
+  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown }) {
+    const asker = await this.asker(request);
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
     const secretName = String(body?.secretName ?? "GATEWAY_TOKEN");
@@ -143,24 +186,29 @@ export class Provisioner {
     if (this.config.protectedWorkers.includes(worker)) throw new HttpError(403, "worker_protected", "That Worker is not provisioned here");
     if (!SECRET.test(secretName)) throw new HttpError(400, "bad_secret_name", "secretName: GATEWAY_TOKEN or <PREFIX>_GATEWAY_TOKEN");
     const providers = Array.isArray(body?.providers) ? [...new Set(body.providers.map(String))].sort() : [];
-    if (!providers.length) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs");
+    let apple: AppleSpec | null;
+    try { apple = parseAppleSpec(body?.apple, product, { teamId: this.config.appleTeamId }); } catch (err) {
+      if (err instanceof AppleSpecError) throw new HttpError(400, "bad_apple", err.message);
+      throw err;
+    }
+    if (!providers.length && !apple) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple block)");
     const unknown = providers.filter((p) => !this.config.providers.includes(p));
     if (unknown.length) throw new HttpError(400, "provider_not_offered", `Not offered: ${unknown.join(", ")}`);
     const days = Number(body?.days ?? this.config.maxDays);
     if (!Number.isInteger(days) || days < 1 || days > this.config.maxDays) throw new HttpError(400, "bad_days", `days: 1-${this.config.maxDays}`);
     const note = String(body?.note ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
     const now = this.now();
-    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null };
+    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
       audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
-      decided_at: null, decided_by: null, token_gid: null, error: null
+      decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at).run();
-    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d`);
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple).run();
+    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
     return { request: this.view(row), code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), notified };
@@ -171,7 +219,19 @@ export class Provisioner {
     if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
     const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first<RequestRow>();
     if (!row) throw new HttpError(404, "not_found", "No such request");
-    return { id: row.id, status: row.status, token: row.token_gid, error: row.error };
+    return { id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple) };
+  }
+
+  // The asker runs the App Store steps again now, e.g. right after it created the app record. Same auth as asking.
+  async retry(request: Request, id: string) {
+    await this.asker(request);
+    if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
+    const setup = await this.setupOf(id);
+    const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first<RequestRow>();
+    if (!setup || !row) throw new HttpError(404, "not_found", "This request has no App Store setup");
+    const apple = this.plan(row).apple;
+    if (setup.state !== "waiting") return { id, apple: this.setupView(setup, apple) };
+    return { id, apple: this.setupView(await this.runSetup(setup), apple) };
   }
 
   private async byCode(code: unknown): Promise<RequestRow> {
@@ -182,7 +242,8 @@ export class Provisioner {
   }
 
   async find(body: { code?: unknown }) {
-    return { request: this.view(await this.byCode(body?.code)) };
+    const row = await this.byCode(body?.code);
+    return { request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple) } };
   }
 
   // Step 1: passkey options with a one-time challenge bound to the action, its target and the plan.
@@ -311,24 +372,30 @@ export class Provisioner {
   private async executeLocked(row: RequestRow, approver: string) {
     const key = this.config.signingKey;
     const cf = this.config.cloudflare;
-    if (!key) throw new HttpError(503, "signing_not_configured", "The provisioner has no signing key");
-    if (!cf) throw new HttpError(503, "cloudflare_not_configured", "The provisioner cannot write Worker secrets");
+    const plan = this.plan(row);
+    if (plan.providers.length && !key) throw new HttpError(503, "signing_not_configured", "The provisioner has no signing key");
+    if (plan.providers.length && !cf) throw new HttpError(503, "cloudflare_not_configured", "The provisioner cannot write Worker secrets");
+    if (plan.apple && !this.config.asc) throw new HttpError(503, "asc_not_configured", "The provisioner has no App Store Connect key");
     const now = this.now();
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
     if (claim.meta.changes !== 1) throw new HttpError(409, "not_pending", "This request is no longer waiting");
-    const plan = this.plan(row);
+    if (!plan.providers.length) {
+      await this.audit("approve", row.id, plan.product, approver, `apple ${plan.apple!.bundleId}`);
+      const setup = await this.startSetup(row, plan.apple!);
+      return { ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple) };
+    }
     const gid = `pg-${randomHex(10)}`;
     const expiresAt = now + plan.days * 86_400_000;
     // Recorded before it exists anywhere, so a token whose write fails half way can still be revoked.
     await this.db.prepare(
       "INSERT INTO tokens (gid, request_id, product, worker, secret_name, providers, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(gid, row.id, plan.product, plan.worker, plan.secretName, JSON.stringify(plan.providers), now, expiresAt).run();
-    const token = await signGatewayToken(key, {
+    const token = await signGatewayToken(key!, {
       v: 1, gid, env: `product:${plan.product}`, exp: Math.floor(expiresAt / 1000), p: plan.providers, ...(plan.audience ? { aud: plan.audience } : {})
     });
     try {
-      await putWorkerSecret(this.f, cf, plan.worker, plan.secretName, token);
+      await putWorkerSecret(this.f, cf!, plan.worker, plan.secretName, token);
     } catch (err) {
       const message = (err as Error).message.slice(0, 300);
       await this.db.batch([
@@ -348,7 +415,52 @@ export class Provisioner {
     ]);
     await this.audit("approve", row.id, plan.product, approver, `${gid} -> ${plan.worker}/${plan.secretName}; replaced ${replaced.results.map((r) => r.gid).join(",") || "none"}`);
     console.log(JSON.stringify({ event: "provisioned", request: row.id, token: gid, product: plan.product, worker: plan.worker, by: approver, replaced: replaced.results.map((r) => r.gid) }));
-    return this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver });
+    const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
+    return { ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple) };
+  }
+
+  // The App Store steps of an approved plan: recorded, then run once now; the cron runs what is still waiting.
+  private async startSetup(row: RequestRow, apple: AppleSpec): Promise<SetupRow> {
+    const now = this.now();
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO apple_setups (request_id, product, bundle_id, state, steps, created_at, updated_at, next_at, until_at)
+       VALUES (?, ?, ?, 'waiting', '{}', ?, ?, ?, ?)`
+    ).bind(row.id, row.product, apple.bundleId, now, now, now, now + APPLE_GIVE_UP_MS).run();
+    return this.runSetup((await this.setupOf(row.id))!);
+  }
+
+  private async runSetup(setup: SetupRow): Promise<SetupRow> {
+    const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(setup.request_id).first<RequestRow>();
+    const apple = row ? this.plan(row).apple : null;
+    if (!row || !apple) return setup;
+    const asc = this.config.asc ? new AppStoreConnect(this.f, this.config.asc, this.config.ascApi, this.now) : null;
+    let result;
+    try {
+      result = await runAppleSetup({ spec: apple, product: row.product, requestId: row.id, asc, hayabuild: this.config.hayabuild ?? null, testers: this.config.appleTesters ?? [], f: this.f });
+    } catch (err) {
+      result = { state: "waiting" as const, steps: { ...JSON.parse(setup.steps), error: (err as Error).message.slice(0, 200) }, appId: setup.app_id };
+    }
+    const now = this.now();
+    const state = result.state === "done" ? "done" : now >= setup.until_at ? "failed" : "waiting";
+    const next: SetupRow = {
+      ...setup, state, steps: JSON.stringify(result.steps), app_id: result.appId ?? setup.app_id, attempts: setup.attempts + 1, updated_at: now,
+      next_at: now + APPLE_RETRY_MS
+    };
+    await this.db.prepare("UPDATE apple_setups SET state = ?, steps = ?, app_id = ?, attempts = ?, updated_at = ?, next_at = ? WHERE request_id = ?")
+      .bind(next.state, next.steps, next.app_id, next.attempts, next.updated_at, next.next_at, setup.request_id).run();
+    if (next.state !== setup.state || next.steps !== setup.steps) {
+      await this.audit(`apple_${next.state}`, setup.request_id, setup.product, null, next.steps);
+      console.log(JSON.stringify({ event: "apple_setup", request: setup.request_id, product: setup.product, state: next.state, steps: result.steps }));
+    }
+    // One mail per outcome: done, failed, or waiting on the steps it waits on now.
+    const outcome = `${next.state}:${Object.entries(result.steps).filter(([, v]) => v !== "added" && v !== "present" && v !== "skipped").map(([k]) => k).join(",")}`;
+    // The first run only reports: while the app record is missing the asker usually creates it within minutes.
+    if (outcome !== setup.mailed && (next.state !== "waiting" || setup.attempts >= 1)) {
+      const sent = await this.notifySetup(row, apple, next, result.steps);
+      if (sent) await this.db.prepare("UPDATE apple_setups SET mailed = ? WHERE request_id = ?").bind(outcome, setup.request_id).run();
+      next.mailed = sent ? outcome : setup.mailed;
+    }
+    return next;
   }
 
   // Revoked tokens that have not expired: the gateway refuses them.
@@ -363,6 +475,57 @@ export class Provisioner {
       this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),
       this.db.prepare("UPDATE requests SET status = 'lapsed' WHERE status = 'pending' AND expires_at <= ?").bind(now)
     ]);
+    const { results } = await this.db.prepare("SELECT * FROM apple_setups WHERE state = 'waiting' AND next_at <= ? ORDER BY next_at LIMIT 10").bind(now).all<SetupRow>();
+    for (const setup of results) {
+      try { await this.runSetup(setup); } catch (err) { console.error(`apple setup ${setup.request_id}: ${(err as Error).message}`); }
+    }
+  }
+
+  // The outcome of the App Store steps: done, given up, or still waiting after a retry (with the link to add the app
+  // record by hand when that is what it waits for).
+  private async notifySetup(row: RequestRow, apple: AppleSpec, setup: SetupRow, steps: Steps): Promise<boolean> {
+    const m = this.config.mailer;
+    if (!m || !m.to.length) return false;
+    const zh = m.locale === "zh";
+    const needsApp = steps.app === "waiting";
+    const title = setup.state === "done"
+      ? (zh ? `${apple.name} 的 iOS App 准备好了` : `The iOS app of ${apple.name} is ready`)
+      : setup.state === "failed"
+        ? (zh ? `${apple.name} 的 iOS App 没有准备完` : `The iOS app of ${apple.name} is not fully set up`)
+        : needsApp ? (zh ? `${apple.name} 还缺 App Store Connect 的 App 记录` : `${apple.name} still needs its App Store Connect app record`)
+        : (zh ? `${apple.name} 的 iOS App 还在等` : `The iOS app of ${apple.name} is still waiting`);
+    const intro = setup.state === "done"
+      ? (zh ? "全部完成。下一次合并会自动发 TestFlight 内测。" : "Everything is in place. The next merge goes to TestFlight.")
+      : needsApp
+        ? (zh ? `自动创建 App 记录还没成功。你可以在 App Store Connect 里点「新 App」，按下面的信息填写；建好后 30 分钟内其余步骤自动补完。`
+              : "Creating the app record automatically has not worked yet. Add it in App Store Connect (New App) with the details below; the other steps finish within 30 minutes.")
+        : setup.state === "failed"
+          ? (zh ? "14 天里一直没完成，已停止重试。下面是每一步的结果。" : "It did not finish in 14 days and stopped retrying. Each step is below.")
+          : (zh ? "有的步骤还在等，每 30 分钟重试一次。" : "Some steps are waiting; they are tried again every 30 minutes.");
+    const rows: [string, string][] = [
+      [zh ? "产品" : "Product", row.product], ...appleRows(apple, zh),
+      ...(needsApp ? [["SKU", apple.sku], [zh ? "主要语言" : "Primary language", apple.locale]] as [string, string][] : []),
+      ...(Object.keys(STEP_LABEL) as (keyof Steps)[]).map((k) => [STEP_LABEL[k][zh ? 1 : 0], stepText(steps[k], zh)] as [string, string]),
+      [zh ? "申请编号" : "Request", row.id]
+    ];
+    const parts: MailParts = {
+      preheader: title, eyebrow: zh ? "iOS App 准备" : "iOS app setup", title, intro, rows,
+      ...(needsApp ? { button: { href: ASC_NEW_APP_URL, label: zh ? "打开 App Store Connect" : "Open App Store Connect" } } : {}),
+      outro: zh ? "每一步都先检查再添加，重复执行不会重复创建。" : "Every step checks first and only adds what is missing.",
+      footer: zh ? "shipkey provisioner · 邮件里没有任何密钥" : "shipkey provisioner · this mail holds no key"
+    } as MailParts;
+    try {
+      const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000)
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   private async notify(row: RequestRow): Promise<string> {
@@ -375,10 +538,12 @@ export class Provisioner {
       preheader: `${row.requested_by} 申请给 ${row.product} 一个网关 token。点一下用 passkey 批准。`,
       eyebrow: "产品 token 申请",
       title: `给 ${row.product} 一个网关 token`,
-      intro: `${row.requested_by} 申请给产品 ${row.product} 一个模型网关 token。批准后它会直接写进下面这个 Worker，没有人会看到。`,
+      intro: plan.providers.length
+        ? `${row.requested_by} 申请给产品 ${row.product} 一个模型网关 token。批准后它会直接写进下面这个 Worker，没有人会看到。${plan.apple ? "同时在 App Store Connect 准备好这个 iOS App。" : ""}`
+        : `${row.requested_by} 申请在 App Store Connect 准备好产品 ${row.product} 的 iOS App，并登记自动发布 TestFlight。`,
       rows: [
         ["产品", plan.product], ["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")],
-        ["有效期", `${plan.days} 天`], ["备注", row.note], ["申请编号", row.id]
+        ["有效期", `${plan.days} 天`], ...appleRows(plan.apple, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -389,10 +554,12 @@ export class Provisioner {
       preheader: `${row.requested_by} asks for a gateway token for ${row.product}. One passkey touch to approve.`,
       eyebrow: "product token request",
       title: `A gateway token for ${row.product}`,
-      intro: `${row.requested_by} asks to give the product ${row.product} a token for the model gateway. Approving writes it straight into the Worker below; nobody sees it.`,
+      intro: plan.providers.length
+        ? `${row.requested_by} asks to give the product ${row.product} a token for the model gateway. Approving writes it straight into the Worker below; nobody sees it.${plan.apple ? " It also sets up the iOS app in App Store Connect." : ""}`
+        : `${row.requested_by} asks to set up the iOS app of ${row.product} in App Store Connect and register its TestFlight releases.`,
       rows: [
         ["Product", plan.product], ["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")],
-        ["Valid for", `${plan.days} days`], ["Note", row.note], ["Request", row.id]
+        ["Valid for", `${plan.days} days`], ...appleRows(plan.apple, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,
@@ -416,6 +583,27 @@ export class Provisioner {
     }
   }
 }
+
+// Rows of the request mail and the setup mail that describe the App Store part.
+function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
+  if (!apple) return [];
+  const rows: [string, string][] = [
+    [zh ? "iOS App" : "iOS app", `${apple.name} · ${apple.bundleId}`],
+    [zh ? "TestFlight 组" : "TestFlight group", `${apple.group}${zh ? "（内部，全部构建）" : " (internal, all builds)"}`]
+  ];
+  if (apple.hayabuild) rows.push([zh ? "Hayabuild" : "Hayabuild", `${apple.hayabuild.id} ← ${apple.hayabuild.repo} (${apple.hayabuild.scheme})${zh ? "，每次合并发 TestFlight" : ", TestFlight on every merge"}`]);
+  return rows;
+}
+
+const STEP_LABEL: Record<keyof Steps, [string, string]> = {
+  bundleId: ["Bundle ID", "Bundle ID"], app: ["App record", "App 记录"], group: ["TestFlight group", "TestFlight 组"],
+  testers: ["Testers", "测试员"], hayabuild: ["Hayabuild release", "Hayabuild 发布"]
+};
+const STEP_STATE: Record<string, [string, string]> = {
+  added: ["added", "已添加"], present: ["already there", "已存在"], waiting: ["waiting", "等待中"], skipped: ["not needed", "不需要"]
+};
+export const stepText = (value: string, zh: boolean) =>
+  value.startsWith("error:") ? `${zh ? "出错" : "error"}: ${value.slice(6).trim()}` : (STEP_STATE[value]?.[zh ? 1 : 0] ?? value);
 
 export function approvalLink(approveUrl: string, code: string): string {
   try {

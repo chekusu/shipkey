@@ -6,7 +6,8 @@
 //   GET  {base}/jwks.json             this provisioner's public key (the gateway's GRANT_PUBLIC_KEYS lists it)
 //   GET  {base}/revoked               {"revoked": [...]}: revoked product tokens that have not expired
 //   POST {base}/requests              an approved environment asks for a product token (Bearer: its gateway token)
-//   GET  {base}/requests/<id>         status
+//   GET  {base}/requests/<id>         status (and the App Store setup, when the plan has one)
+//   POST {base}/requests/<id>/retry   the asker runs the App Store steps again now (Bearer: its gateway token)
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
@@ -40,6 +41,17 @@ export interface Env {
   NOTIFY_FROM_NAME?: string;
   NOTIFY_LOCALE?: string;                // "zh" for notices in Chinese (default English)
   NOTIFY_TO?: unknown;
+  // The App Store part (src/appstore.ts), optional.
+  ASC_KEY_ID?: string;                   // App Store Connect API key (Admin or App Manager)
+  ASC_ISSUER_ID?: string;
+  ASC_PRIVATE_KEY?: string;              // secret: the .p8
+  ASC_API?: string;                      // default https://api.appstoreconnect.apple.com
+  APPLE_TEAM_ID?: string;                // default teamId of a release app
+  APPLE_TESTERS?: unknown;               // internal testers (team users' emails); default every Admin and the Account Holder
+  HAYABUILD_API?: string;                // e.g. https://api.haya.build
+  HAYABUILD_OPERATOR_TOKEN?: string;     // secret
+  HAYABUILD_USER_ID?: string;            // the account release apps are registered for
+  HAYABUILD_ASC_KEY?: string;            // the key Hayabuild signs and uploads with (default "chekusu")
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -100,7 +112,8 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
       protectedWorkers: list(env.PROTECTED_WORKERS),
       approvers: parseApprovers(env.APPROVERS),
       maxDays: Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 730 ? maxDays : 365,
-      mailer
+      mailer,
+      appleTesters: list(env.APPLE_TESTERS)
     };
   } catch (err) {
     console.error(`provisioner misconfigured: ${(err as Error).message}`);
@@ -117,6 +130,12 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
     rpId: env.RP_ID,
     origin,
     approveUrl: env.APPROVE_URL || `${origin}${base}/`,
+    asc: env.ASC_KEY_ID && env.ASC_ISSUER_ID && env.ASC_PRIVATE_KEY ? { keyId: env.ASC_KEY_ID, issuerId: env.ASC_ISSUER_ID, privateKey: env.ASC_PRIVATE_KEY } : null,
+    ascApi: env.ASC_API || undefined,
+    appleTeamId: env.APPLE_TEAM_ID || undefined,
+    hayabuild: env.HAYABUILD_API && env.HAYABUILD_OPERATOR_TOKEN && env.HAYABUILD_USER_ID
+      ? { api: env.HAYABUILD_API, token: env.HAYABUILD_OPERATOR_TOKEN, userId: env.HAYABUILD_USER_ID, ascKey: env.HAYABUILD_ASC_KEY || "chekusu" }
+      : null,
     fetchImpl,
     now,
     ...config
@@ -151,6 +170,11 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   const status = path.match(/^\/requests\/([a-z0-9-]+)$/);
   if (status && method === "GET") return json(200, await p.status(status[1]));
+  const retry = path.match(/^\/requests\/([a-z0-9-]+)\/retry$/);
+  if (retry && method === "POST") {
+    if (await limited(env, request, "ask")) return json(429, { error: "rate_limited" });
+    return json(200, await p.retry(request, retry[1]));
+  }
   if (path === "/approvals/find" && method === "POST") {
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
     return json(200, await p.find(await body(request)));
