@@ -37,7 +37,7 @@ describe("apple-app-site-association", () => {
   test("is at the root of the domain under a base path, and links carry the base", async () => {
     const res = await get("/.well-known/apple-app-site-association", { BASE_PATH: "/keys", APPLE_APP_IDS: "ABCDE12345.com.example.shipkey" });
     expect(res.status).toBe(200);
-    expect(res.data.applinks.details[0].components.slice(0, 2)).toEqual([{ "/": "/keys/" }, { "/": "/keys/deploy" }]);
+    expect(res.data.applinks.details[0].components.slice(0, 3)).toEqual([{ "/": "/keys" }, { "/": "/keys/" }, { "/": "/keys/deploy" }]);
   });
 
   test("a malformed app id names nobody", async () => {
