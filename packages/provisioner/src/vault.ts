@@ -49,6 +49,8 @@ export type VaultRead = { value: string } | { error: string };
 export interface VaultReader {
   /** The fields' values, in the order asked. Throws when the vault cannot be read at all (a bad token, say). */
   read(token: string, vault: string, refs: VaultRef[]): Promise<VaultRead[]>;
+  /** Why this kind cannot read a field so named, or null when it can. Asked before a mapping or a plan is taken. */
+  check?(vault: string, ref: VaultRef): string | null;
   /** Puts a value into a field of an item, creating either. Absent when this kind cannot be written. */
   store?(token: string, vault: string, ref: VaultRef, value: string): Promise<void>;
 }
@@ -175,6 +177,12 @@ function sealed(value: unknown, what: string): string {
   return text;
 }
 
+// The field a plan's key is kept in: the one its secret is already read from, when the plan keeps it in that same
+// item; else the item's "credential".
+function planField(mapping: Item[], secret: string, item: string): string {
+  return mapping.find((i) => i.secret === secret && i.item === item)?.field ?? PLAN_FIELD;
+}
+
 export class Vault {
   private readonly now: () => number;
   private readonly f: typeof fetch;
@@ -294,6 +302,11 @@ export class Vault {
       return { item: vaultName(raw?.item, "item"), field: fieldName(raw?.field), secret };
     }).sort((a, b) => (a.secret < b.secret ? -1 : 1));
     if (new Set(items.map((i) => i.secret)).size !== items.length) bad("bad_request", "items: each secret once");
+    if (new Set(items.map((i) => `${i.item}/${i.field}`)).size !== items.length) bad("bad_request", "items: each field is one secret");
+    for (const i of items) {
+      const why = reader.check?.(name, i);
+      if (why) bad("name_unreadable", `${i.secret}: ${why}`);
+    }
     const token = body?.token === undefined || body?.token === null ? null : sealed(body.token, "token");
     if (!token && (!current || current.kind !== kind)) bad("token_required", "A service account token is needed to connect");
     const hash = await sha256b64(JSON.stringify([kind, name, items.map((i) => [i.item, i.field, i.secret]), token ? await sha256b64(token) : null]));
@@ -429,6 +442,14 @@ export class Vault {
     const row = await this.row();
     if (!row) throw new HttpError(409, "vault_not_connected", "Connect a vault first: a plan's key is kept there");
     if (!readers.get(row.kind)?.store || row.can_write === 0) throw new HttpError(409, "vault_read_only", "The service account cannot write to the vault, so there is nowhere to keep a new key");
+    // Where the key will be kept must be a place the sync can read, and no other secret's place: a second key
+    // stored there would replace the first and reach both secrets.
+    const mapping = JSON.parse(row.items) as Item[];
+    const field = planField(mapping, provider.secret, item);
+    const why = readers.get(row.kind)?.check?.(row.name, { item, field });
+    if (why) bad("name_unreadable", why);
+    const taken = mapping.find((i) => i.secret !== provider.secret && i.item === item && i.field === field);
+    if (taken) throw new HttpError(409, "item_taken", `That item's ${field} field already holds ${taken.secret}; keep this key in an item of its own`);
     const hash = await sha256b64(JSON.stringify([provider.id, keyName, item, rotateDays, mode, value ? await sha256b64(value) : null]));
     return { provider, keyName, item, rotateDays, mode, value, hash, vault: row };
   }
@@ -473,9 +494,11 @@ export class Vault {
     let value: string;
     try { value = await openValue(this.root(), KEY_VALUE, sealedValue); } catch { return fail(400, "sealed_invalid", "The key was not sealed to this deployment's configuration key"); }
     if (!value.trim() || value.length > MAX_VALUE) return fail(400, "bad_request", "The key is empty or too long");
-    // The field the secret is already read from, when the plan keeps it in that same item; else the item's "credential".
     const mapping = JSON.parse(row.items) as Item[];
-    const field = mapping.find((i) => i.secret === plan.secret && i.item === plan.item)?.field ?? PLAN_FIELD;
+    const field = planField(mapping, plan.secret, plan.item);
+    // Checked when the plan was signed; the mapping may have changed since (an agent's plan waits for its key).
+    const taken = mapping.find((i) => i.secret !== plan.secret && i.item === plan.item && i.field === field);
+    if (taken) return fail(409, "item_taken", `That item's ${field} field now holds ${taken.secret}`);
     try {
       await reader.store(await openValue(this.root(), VAULT_TOKEN, row.token), row.name, { item: plan.item, field }, value);
     } catch (err) {
