@@ -24,6 +24,7 @@ import { normalizeManifest } from "./manifest";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { registerPage } from "./register";
+import { revokedPublisher } from "./revoked-store";
 import { parseApprovers } from "./webauthn";
 
 export interface Env {
@@ -41,6 +42,8 @@ export interface Env {
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
   REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
+  REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
+  REVOCATION_STORE_KEY?: string;           // the key they are written under; default "revoked"
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
@@ -154,6 +157,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
       ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
       : null,
     sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
+    revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
       ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
       : null,
@@ -324,7 +328,10 @@ export default {
   },
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
-    const pending: Record<string, string[]> = await (await issuerFor(env)).sweep();
+    const issuer = await issuerFor(env);
+    // Before the upkeep, so nothing that fails there keeps the gateway's copy of the list from being renewed.
+    await issuer.publishRevoked();
+    const pending: Record<string, string[]> = await issuer.sweep();
     try {
       pending.ciTokensPending = await (await ciFor(env)).sweep();
     } catch (err) {

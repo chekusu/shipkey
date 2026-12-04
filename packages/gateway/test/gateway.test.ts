@@ -268,6 +268,119 @@ describe("gateway", () => {
     expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 31_000, undefined, 30_000)).toBe(false);
   });
 
+  // A store the signers write to (Workers KV): a second place to read revoked ids, with no HTTP and no issuer.
+  const kv = (entries: Record<string, unknown>, up = () => true) => ({
+    reads: 0,
+    async get(key: string) {
+      this.reads += 1;
+      if (!up()) throw new Error("kv down");
+      return key in entries ? (typeof entries[key] === "string" ? entries[key] as string : JSON.stringify(entries[key])) : null;
+    }
+  });
+
+  test("with a store, an unreachable issuer no longer stops the gateway, and a revocation in the store still does", async () => {
+    revocationUp = false;
+    const store = kv({ issuer: { revoked: ["cg-gone000000000001"], at: Date.now() }, products: { revoked: ["pg-gone"], at: Date.now() } });
+    const over = { REVOCATIONS: store, REVOCATION_STORE_KEYS: '["issuer", "products"]' };
+    const ok = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } }, over);
+    expect(ok.status).toBe(200);
+    for (const gid of ["cg-gone000000000001", "pg-gone"]) {
+      const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token({ gid })}` } }, over);
+      expect(res.status).toBe(401);
+      expect((await res.json()).error).toBe("grant_revoked");
+    }
+    // The store alone is a deployment too: no REVOCATION_URL at all.
+    resetRevocations();
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } }, { ...over, REVOCATION_URL: undefined })).status).toBe(200);
+  });
+
+  test("a grant is refused when either the issuer's list or the store names it", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    revoked = ["cg-http"];
+    const sources = { url: "https://issuer.test/revoked", store: kv({ revoked: { revoked: ["cg-kv"], at: 1_000_000 } }), storeKeys: ["revoked"] };
+    expect(await isRevoked("cg-http", sources, 1_000_000)).toBe(true);
+    expect(await isRevoked("cg-kv", sources, 1_000_000)).toBe(true);
+    expect(await isRevoked("cg-fine", sources, 1_000_000)).toBe(false);
+  });
+
+  test("a store entry that is missing, malformed or long unwritten does not count as a list", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    revocationUp = false;
+    const t0 = 200_000_000;
+    const cases: Record<string, unknown>[] = [
+      { issuer: { revoked: [], at: t0 } },                                               // "products" was never written
+      { issuer: { revoked: [], at: t0 }, products: "not json" },
+      { issuer: { revoked: [], at: t0 }, products: { at: t0 } },
+      { issuer: { revoked: [], at: t0 }, products: { revoked: [] } },                    // no sign of life
+      { issuer: { revoked: [], at: t0 }, products: { revoked: [], at: t0 - 86_400_001 } } // its signer stopped publishing
+    ];
+    for (const entries of cases) {
+      resetRevocations();
+      expect(await isRevoked("cg-a", { url: "https://issuer.test/revoked", store: kv(entries), storeKeys: ["issuer", "products"] }, t0)).toBe(true);
+    }
+    // While the issuer answers, the same broken store changes nothing.
+    revocationUp = true;
+    resetRevocations();
+    expect(await isRevoked("cg-a", { url: "https://issuer.test/revoked", store: kv(cases[0]), storeKeys: ["issuer", "products"] }, t0)).toBe(false);
+    // A deployment may set how long an entry is relied on.
+    revocationUp = false;
+    resetRevocations();
+    expect(await isRevoked("cg-a", { store: kv({ revoked: { revoked: [], at: t0 - 3_600_000 } }), storeKeys: ["revoked"], storeMaxAgeMs: 1_800_000 }, t0)).toBe(true);
+  });
+
+  test("when the issuer and the store are both unreadable the last lists hold for the limit, then everything is refused", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    let storeUp = true;
+    const t0 = 300_000_000;
+    const sources = { url: "https://issuer.test/revoked", store: kv({ revoked: { revoked: [], at: t0 } }, () => storeUp), storeKeys: ["revoked"] };
+    const check = async (at: number) => {
+      const pending: Promise<unknown>[] = [];
+      const answer = await isRevoked("cg-a", sources, at, (p) => pending.push(p));
+      await Promise.all(pending);
+      return answer;
+    };
+    expect(await check(t0)).toBe(false);
+    revocationUp = false;
+    // The issuer alone is down for an hour: the store is read every minute and the gateway keeps answering.
+    for (let minute = 1; minute <= 60; minute += 1) expect(await check(t0 + minute * 61_000)).toBe(false);
+    storeUp = false;
+    const lost = t0 + 60 * 61_000;
+    expect(await check(lost + 890_000)).toBe(false);
+    expect(await check(lost + 901_000)).toBe(true);
+    // Either one coming back is enough.
+    storeUp = true;
+    expect(await check(lost + 970_000)).toBe(false);
+  });
+
+  test("the first list to arrive answers a waiting request: a hanging issuer does not hold it up", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    let release = () => {};
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://issuer.test/revoked") await new Promise<void>((resolve) => { release = resolve; });
+      return inner(input, init);
+    }) as typeof fetch;
+    const pending: Promise<unknown>[] = [];
+    const sources = { url: "https://issuer.test/revoked", store: kv({ revoked: { revoked: ["cg-kv"], at: 400_000_000 } }), storeKeys: ["revoked"] };
+    expect(await isRevoked("cg-kv", sources, 400_000_000, (p) => pending.push(p))).toBe(true);
+    expect(await isRevoked("cg-a", sources, 400_000_000, (p) => pending.push(p))).toBe(false);
+    release();
+    await Promise.all(pending);
+  });
+
+  test("no source at all, or a store whose keys cannot be read from the configuration, refuses everything", async () => {
+    const auth = { headers: { authorization: `Bearer ${await token()}` } };
+    expect((await call("/openai/v1/models", auth, { REVOCATION_URL: undefined })).status).toBe(401);
+    resetRevocations();
+    const store = kv({ revoked: { revoked: [], at: Date.now() } });
+    expect((await call("/openai/v1/models", auth, { REVOCATION_URL: undefined, REVOCATIONS: store, REVOCATION_STORE_KEYS: "[broken" })).status).toBe(401);
+    expect(store.reads).toBe(0);
+    // Unset, the key is "revoked", the signers' default.
+    resetRevocations();
+    expect((await call("/openai/v1/models", auth, { REVOCATION_URL: undefined, REVOCATIONS: store })).status).toBe(200);
+    expect(calls).toHaveLength(1);
+  });
+
   test("paths cannot climb out of the provider's base", () => {
     const q = new URLSearchParams();
     expect(upstreamUrl(PRESETS.openrouter, "/v1/../../x", q)).toBeNull();

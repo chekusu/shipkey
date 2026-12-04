@@ -126,6 +126,42 @@ describe("provisioner", () => {
     expect((await call("GET", "/revoked")).data.revoked.sort()).toEqual([first.data.request.token, second.data.request.token].sort());
   });
 
+  test("with a store, revoked token ids are written there: on a replacement, a revocation, a failed write and every scheduled run", async () => {
+    const puts: Record<string, string> = {};
+    let up = true;
+    const store = { async put(key: string, value: string) { if (!up) throw new Error("kv down"); puts[key] = value; } };
+    const over = { REVOCATIONS: store, REVOCATION_STORE_KEY: "products" };
+    const act = async (action: string, fields: Record<string, unknown>) => {
+      const options = await call("POST", "/actions/options", { action, ...fields }, {}, over);
+      return call("POST", "/actions/act", { action, ...fields, credential: await owner.sign(options.data.publicKey.challenge) }, {}, over);
+    };
+    const stored = () => (JSON.parse(puts.products).revoked as string[]).sort();
+    const first = await act("approve", { code: (await ask()).data.code });
+    expect(puts.products).toBeUndefined();
+    const second = await act("approve", { code: (await ask()).data.code });
+    expect(stored()).toEqual([first.data.request.token]);
+    const revoked = await act("revoke", { token: second.data.request.token });
+    expect(revoked.data).toEqual({ revoked: second.data.request.token });
+    expect(stored()).toEqual([first.data.request.token, second.data.request.token].sort());
+
+    secretStatus = 404;
+    const failed = await act("approve", { code: (await ask({ worker: "other-worker" })).data.code });
+    expect(failed.data.request.status).toBe("failed");
+    expect(stored()).toContain(failed.data.request.token);
+
+    // The store being down does not undo or refuse a revocation; the next scheduled run writes it.
+    secretStatus = 200;
+    const third = await act("approve", { code: (await ask({ worker: "third-worker" })).data.code });
+    up = false;
+    const late = await act("revoke", { token: third.data.request.token });
+    expect(late.data).toEqual({ revoked: third.data.request.token, storePending: true });
+    expect(stored()).not.toContain(third.data.request.token);
+    up = true;
+    await worker.scheduled({}, env(over));
+    expect(stored()).toContain(third.data.request.token);
+    expect(typeof JSON.parse(puts.products).at).toBe("number");
+  });
+
   test("a failed write leaves no usable token behind", async () => {
     secretStatus = 404;
     const asked = await ask();

@@ -30,8 +30,9 @@ environment                         issuer                                owner 
   queue (per client IP and per hour) and lapses after 30 minutes.
 - **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key,
   and changes its per-environment seal keys.
-  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses
-  their gateway tokens within about two minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
+  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire (and written to the
+  `REVOCATIONS` store when the deployment has one), and the gateway refuses their gateway tokens within about two
+  minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
   already handed out cannot be recalled: services that accept it check only the signature and `exp`, so it lives
   until the grant's expiry. Keep `tokenHours` short when the manifest has `jwt`.
 
@@ -73,6 +74,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
+| `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 

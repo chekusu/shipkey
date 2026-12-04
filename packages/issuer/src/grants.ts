@@ -29,6 +29,7 @@ import type { D1Database } from "./db";
 import { type Manifest, ManifestError, manifestHash, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import { type Mailer, sendNotice } from "./notify";
+import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
 export class HttpError extends Error {
@@ -54,6 +55,7 @@ export interface IssuerConfig {
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
   sealRoot?: string | null;             // SEAL_ROOT_KEY: derives the manifest's seal keys when set
   mailer?: Mailer | null;               // approval notices
+  revoked?: RevokedPublisher | null;    // the store the gateway also reads revoked ids from (revoked-store.ts)
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -591,11 +593,19 @@ export class Issuer {
     ]);
     const revoked = updated.results.map((item) => item.id).sort();
     console.log(JSON.stringify({ event: "grants_revoked", env, by, grants: revoked }));
+    // The store first: the gateway may be reading it instead of /revoked right now.
+    const stored = await this.publishRevoked();
     // Their minted credentials go now: Cloudflare tokens, and Tailscale auth keys (no new nodes). One that cannot be
     // deleted stays pending and the sweep retries it.
     const cf = await this.deleteMinted(`env = ? AND status = 'revoked'`, [env]);
     const ts = await this.deleteTailscaleKeys(`env = ? AND status = 'revoked'`, [env]);
-    return { env, revoked, cloudflarePending: cf.pending, tailscalePending: ts };
+    return { env, revoked, cloudflarePending: cf.pending, tailscalePending: ts, ...(stored ? {} : { storePending: true }) };
+  }
+
+  // Writes the revoked ids to the store, when the deployment has one: after every revocation and on every scheduled
+  // run. false when the write failed (the next run writes again).
+  publishRevoked(): Promise<boolean> {
+    return publishRevoked(this.config.revoked, () => this.revokedIds(), this.now(), "issuer");
   }
 
   // Values the grant may read. Its scope is the manifest's read.keys when it was issued; a name taken out of the
