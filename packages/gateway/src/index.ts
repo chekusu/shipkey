@@ -7,11 +7,13 @@
 // providers it may call. The real keys are Worker secrets. See README.md.
 import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
 import { isRevoked, type RevocationSources, type RevocationStore } from "./revocations";
-import { looksLikeGrantToken, verifyGrantToken, type GrantClaims } from "./token";
+import { looksLikeGrantToken, parseKeyRules, verifyGrantToken, type GrantClaims, type KeyRule } from "./token";
 import { isUpgrade, offeredProtocols, relay, runtime, type Socket } from "./websocket";
 
 export interface Env {
-  GRANT_PUBLIC_KEYS: string;   // JSON list, or comma separated, of base64url raw Ed25519 public keys
+  // JSON list (or comma separated) of base64url raw Ed25519 public keys; an entry may be a key rule instead, with what
+  // that key may sign: {"key", "gidPrefix", "maxSeconds", "providers", "audience"} (README.md, "Trusted keys")
+  GRANT_PUBLIC_KEYS: string | unknown[];
   REVOCATION_URL?: string;     // where the issuer publishes revoked grant ids
   REVOCATIONS?: RevocationStore;   // optional KV binding the signers also write their revoked ids to (README.md)
   REVOCATION_STORE_KEYS?: string | string[];   // the store's keys, one per signer (JSON list or comma separated); default "revoked"
@@ -20,6 +22,10 @@ export interface Env {
   GRANT_AUDIENCE?: string;     // when set, a token must name this audience ("aud")
   RENEW_HINT?: string;         // added to the "token invalid" answer: how this deployment's agents renew a token
   REVOCATION_MAX_STALE_SECONDS?: string;   // how long the last revocation list is trusted when the issuer is unreachable
+  WS_RECHECK_SECONDS?: string;             // how often an open WebSocket's grant is checked against the revocation list (default 120; 0: never)
+  // Optional Workers Analytics Engine dataset: one data point per forwarded call, indexed by grant id, for usage
+  // reports and budget alerts (README.md, "Usage").
+  USAGE?: { writeDataPoint(point: { indexes?: string[]; blobs?: string[]; doubles?: number[] }): void };
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };   // optional rate limit binding
   [secret: string]: unknown;   // provider keys, by name (OPENAI_API_KEY, …)
 }
@@ -81,17 +87,19 @@ export function findToken(request: Request, url: URL, routes: Routes, provider?:
   return null;
 }
 
-export function publicKeys(env: Env): string[] {
-  const raw = String(env.GRANT_PUBLIC_KEYS || "").trim();
-  if (!raw) return [];
-  if (raw.startsWith("[")) {
-    try {
-      return (JSON.parse(raw) as unknown[]).filter((item): item is string => typeof item === "string");
-    } catch {
-      return [];
-    }
-  }
-  return raw.split(",").map((item) => item.trim()).filter(Boolean);
+// The trusted keys and their rules, parsed once per isolate and configuration. Throws on a list it does not understand.
+let keysCache: { raw: string; keys: KeyRule[] } | null = null;
+export function publicKeys(env: Env): KeyRule[] {
+  const raw = typeof env.GRANT_PUBLIC_KEYS === "string" ? env.GRANT_PUBLIC_KEYS : JSON.stringify(env.GRANT_PUBLIC_KEYS ?? []);
+  if (!keysCache || keysCache.raw !== raw) keysCache = { raw, keys: parseKeyRules(raw) };
+  return keysCache.keys;
+}
+
+// One data point per forwarded call. Never throws: usage records are a by-product, not a step.
+function recordUsage(env: Env, claims: GrantClaims, provider: string, method: string, status: number, ms: number): void {
+  try {
+    env.USAGE?.writeDataPoint({ indexes: [claims.gid], blobs: [claims.env, provider, method, String(status)], doubles: [1, ms] });
+  } catch { /* not recorded */ }
 }
 
 // Where this deployment reads revoked grant ids: the issuer's URL, the store binding, or both.
@@ -184,6 +192,7 @@ export default {
     let routes: Routes;
     try {
       routes = routesOf(env);
+      publicKeys(env);
     } catch (err) {
       console.error(`gateway misconfigured: ${(err as Error).message}`);
       return json(503, { error: "gateway_misconfigured" });
@@ -223,16 +232,23 @@ export default {
     } catch (err) {
       // Never the error's message: it can quote the URL, and for some providers the URL carries the key.
       console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: 502, error: (err as Error)?.name || "Error", ms: Date.now() - started }));
+      recordUsage(env, claims, name, request.method, 502, Date.now() - started);
       return json(502, { error: "provider_unreachable", provider: name });
     }
     // One line per call: who, what, how it went. Never the key or the token.
     console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: upstream.status, ms: Date.now() - started }));
+    recordUsage(env, claims, name, request.method, upstream.status, Date.now() - started);
     const socket = (upstream as Response & { webSocket?: Socket | null }).webSocket;
     if (socket && isUpgrade(request) && runtime.available()) {
       const protocol = upstream.headers.get("sec-websocket-protocol");
+      const recheck = env.WS_RECHECK_SECONDS === undefined || env.WS_RECHECK_SECONDS === "" ? 120 : Number(env.WS_RECHECK_SECONDS);
+      const maxStale = Number(env.REVOCATION_MAX_STALE_SECONDS);
       return relay(socket, {
         expiresAt: claims.exp * 1000,
-        now: Date.now,
+        now: () => Date.now(),
+        // The same lists and the same rule as for a request: revoked, or no list recent enough to tell.
+        revoked: () => isRevoked(claims.gid, revocationSources(env), Date.now(), undefined, maxStale > 0 ? maxStale * 1000 : undefined),
+        recheckMs: recheck > 0 ? recheck * 1000 : 0,
         protocol: protocol && !(provider.protocolToken && protocol.startsWith(provider.protocolToken)) ? protocol : null,
         log: (entry) => console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, path: target.pathname, websocket: entry }))
       });

@@ -7,14 +7,18 @@
 //     {"revoked": [...], "at": <ms>}. Reading it needs no HTTP request, no issuer and no database, so the gateway keeps
 //     answering while the issuer is down. A deployment without the binding reads the URL alone.
 //
-// A grant is refused when either list names it. Each isolate re-reads both at most once a minute, in the background: a
-// request never waits unless the isolate has no list yet. A revocation therefore reaches every request within about
-// two minutes. As long as one of the two can be read, the gateway knows what is revoked. When neither can, the last
+// A grant is refused when either list names it. Each isolate re-reads both at most once a minute. Lists up to two
+// minutes old answer at once and are refreshed behind the response; older ones (an isolate that sat idle) are refreshed
+// first, so the request waits for the first source to answer (5 s at most) instead of being answered from lists that
+// may predate a revocation. A revocation therefore reaches every request within about three minutes. As long as one
+// of the two can be read, the gateway knows what is revoked. When neither can, the last
 // lists stay in use for a limited time (15 minutes unless the deployment sets another); after that every request is
 // refused (fail closed), since a revocation could have been missed. A read in which both fail is not repeated at
 // once: the next try waits 5 s, then 10, 20, ... up to a minute, so an issuer that is down is not hit by every request.
 
 const FRESH_MS = 60_000;
+// Older than this, a request waits for the refresh instead of being answered from the lists in hand.
+export const WAIT_AFTER_MS = 120_000;
 export const DEFAULT_STALE_LIMIT_MS = 900_000;
 // A signer rewrites its store entry on a schedule even when nothing changed. An entry older than this was left behind
 // by a signer that no longer publishes (its binding was dropped, its schedule is dead): not a list to rely on.
@@ -138,8 +142,9 @@ export async function isRevoked(gid: string, from: string | RevocationSources, n
       void started.done.finally(() => { if (inflight === started) inflight = null; });
     }
     background?.(inflight.done);
-    // Wait only when there is no usable list; otherwise answer from what we have and refresh behind it.
-    if (now - readAt() > staleLimitMs) await inflight.ready;
+    // Wait when there is no usable list, or the ones in hand are old enough that they may predate a revocation;
+    // otherwise answer from what we have and refresh behind it.
+    if (now - readAt() > Math.min(WAIT_AFTER_MS, staleLimitMs)) await inflight.ready;
   }
   if (now - readAt() > staleLimitMs) return true;
   return Boolean(fromUrl?.ids.has(gid) || fromStore?.ids.has(gid));

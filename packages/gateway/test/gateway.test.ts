@@ -175,6 +175,58 @@ describe("gateway", () => {
     expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token({ aud: "other.test" })}` } })).status).toBe(200);
   });
 
+  test("a key rule limits what its key may sign: grant ids, lifetime, providers, audience", async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const productKey = b64urlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
+    const GRANT_PUBLIC_KEYS = JSON.stringify([
+      { key: publicKey, gidPrefix: "cg-", maxSeconds: 12 * 3600, providers: ["openai", "gemini"], audience: "gw.test" },
+      { key: productKey, gidPrefix: "pg-", maxSeconds: 365 * 86400 }
+    ]);
+    const now = Math.floor(Date.now() / 1000);
+    const go = async (path: string, over: Partial<GrantClaims>, key = privateKey) =>
+      (await call(path, { headers: { authorization: `Bearer ${await token(over, key)}` } }, { GRANT_PUBLIC_KEYS })).status;
+    expect(await go("/openai/v1/models", { aud: "gw.test" })).toBe(200);
+    // The environments' key cannot sign a product's grant id, a token that outlives its limit, or one for elsewhere.
+    expect(await go("/openai/v1/models", { aud: "gw.test", gid: "pg-00000000000000000001" })).toBe(401);
+    expect(await go("/openai/v1/models", { aud: "gw.test", exp: now + 30 * 86400 })).toBe(401);
+    expect(await go("/openai/v1/models", { aud: "gw.test", iat: now - 86400, exp: now + 3600 })).toBe(401);
+    expect(await go("/openai/v1/models", { aud: "gw.test", iat: now + 3600, exp: now + 7200 })).toBe(401);
+    expect(await go("/openai/v1/models", { aud: "gw.test", iat: now - 60, exp: now + 3600 })).toBe(200);
+    expect(await go("/openai/v1/models", {})).toBe(401);
+    // A provider the key may not grant is dropped from the token.
+    expect(await go("/fal/x", { aud: "gw.test" })).toBe(403);
+    // The products' key signs long-lived pg- tokens, and nothing that looks like an environment's.
+    expect(await go("/fal/x", { gid: "pg-00000000000000000001", exp: now + 300 * 86400 }, pair.privateKey)).toBe(200);
+    expect(await go("/fal/x", { gid: "cg-test0000000001" }, pair.privateKey)).toBe(401);
+    expect(await go("/fal/x", { gid: "pg-00000000000000000001", exp: now + 400 * 86400 }, pair.privateKey)).toBe(401);
+  });
+
+  test("a key list it does not understand stops the gateway", async () => {
+    const t = await token();
+    for (const GRANT_PUBLIC_KEYS of ["[oops", JSON.stringify([{ key: publicKey, maxSecond: 60 }]), JSON.stringify([{ gidPrefix: "cg-" }]), JSON.stringify([{ key: publicKey, maxSeconds: "60" }])]) {
+      const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { GRANT_PUBLIC_KEYS });
+      expect(res.status).toBe(503);
+    }
+    expect(calls).toHaveLength(0);
+    // Comma separated keys and a JSON variable still work.
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { GRANT_PUBLIC_KEYS: `x, ${publicKey}` })).status).toBe(200);
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { GRANT_PUBLIC_KEYS: [publicKey] })).status).toBe(200);
+  });
+
+  test("an optional usage dataset gets one data point per forwarded call, by grant", async () => {
+    const points: any[] = [];
+    const USAGE = { writeDataPoint: (point: any) => { points.push(point); } };
+    const t = await token();
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { USAGE })).status).toBe(200);
+    expect((await call("/openai/v1/models", {}, { USAGE })).status).toBe(401);
+    expect(points).toHaveLength(1);
+    expect(points[0].indexes).toEqual(["cg-test0000000001"]);
+    expect(points[0].blobs).toEqual(["my-agent", "openai", "GET", "200"]);
+    expect(points[0].doubles[0]).toBe(1);
+    // A dataset that throws does not fail the call.
+    expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { USAGE: { writeDataPoint: () => { throw new Error("full"); } } })).status).toBe(200);
+  });
+
   test("an optional rate limiter counts per grant and provider", async () => {
     const seen: string[] = [];
     const RATE_LIMITER = { limit: async ({ key }: { key: string }) => { seen.push(key); return { success: seen.length < 2 }; } };
@@ -230,9 +282,25 @@ describe("gateway", () => {
     await Promise.all(pending);
     revocationUp = true;
     pending.length = 0;
-    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 180_000, (p) => pending.push(p))).toBe(false);
+    // Older than two minutes, the list may predate a revocation: the request waits for the refresh.
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 180_000, (p) => pending.push(p))).toBe(true);
     await Promise.all(pending);
-    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 181_000)).toBe(true);
+  });
+
+  test("an isolate that sat idle reads the list again before it answers", async () => {
+    const { isRevoked } = await import("../src/revocations");
+    const t0 = 2_000_000;
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0)).toBe(false);
+    revoked = ["cg-a"];
+    // Ten minutes without a request: inside the 15 minutes the old list may be used, but not without asking first.
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 600_000)).toBe(true);
+    // The issuer down at that moment: the old list still answers until it is too old to trust.
+    resetRevocations();
+    revoked = [];
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0)).toBe(false);
+    revocationUp = false;
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 600_000)).toBe(false);
+    expect(await isRevoked("cg-a", "https://issuer.test/revoked", t0 + 901_000)).toBe(true);
   });
 
   test("a failed refresh backs off, and a list too old to trust refuses everything", async () => {
