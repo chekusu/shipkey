@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { Readable } from "stream";
@@ -11,7 +11,7 @@ import { collectPushEntries, replaceWithReferences } from "../../src/commands/pu
 import { parseDotenv } from "../../src/scanner/parsers/dotenv";
 import { setField } from "../../src/commands/set";
 import { syncTarget } from "../../src/commands/sync";
-import { rotateField } from "../../src/commands/rotate";
+import { rotateField, targetsForField } from "../../src/commands/rotate";
 import { ManualRotator } from "../../src/rotators/manual";
 import { readSecretInput } from "../../src/prompt";
 import { configuredSecretRefs } from "../../src/config";
@@ -274,5 +274,60 @@ describe("manual rotation", () => {
       expect(await backend.read(ref("OpenAI", "OPENAI_API_KEY"))).toBe("old");
       expect(synced).toEqual([]);
     }
+  });
+});
+
+describe("review findings", () => {
+  test("push: a reference in this environment's file keeps an older value in a general file from being stored", async () => {
+    const dir = tmp({ ".env": "TOKEN=older-copy\nONLY=general\n", ".env.production": "TOKEN=op://v/Item/app-prod/TOKEN\n" });
+    const prod = collectPushEntries(await scan(dir), "prod", null);
+    expect(prod.entries.map((e) => e.key)).toEqual(["ONLY"]);
+    expect(prod.references).toEqual([{ key: "TOKEN", source: ".env.production" }]);
+    // For another environment the general value is the only one there is.
+    expect(collectPushEntries(await scan(dir), "dev", null).entries.map((e) => e.key).sort()).toEqual(["ONLY", "TOKEN"]);
+  });
+
+  test("push: among files of equal standing a value is still stored, whichever comes first", async () => {
+    for (const files of [
+      { "a/.env": "K=op://v/i/s/K\n", "b/.env": "K=value\n" },
+      { "a/.env": "K=value\n", "b/.env": "K=op://v/i/s/K\n" },
+    ]) {
+      const dir = tmp();
+      for (const [name, content] of Object.entries(files)) {
+        mkdirSync(join(dir, name, ".."), { recursive: true });
+        writeFileSync(join(dir, name), content);
+      }
+      const { entries, references } = collectPushEntries(await scan(dir), "prod", null);
+      expect(entries.map((e) => e.value)).toEqual(["value"]);
+      expect(references).toEqual([]);
+    }
+  });
+
+  test("rotate: a destination that takes the field under another name is synced too", () => {
+    const aliased: ShipkeyConfig = {
+      ...config,
+      targets: { cloudflare: { worker: { OPENAI_KEY: "OPENAI_API_KEY", STRIPE_SECRET_KEY: "not-a-field", OTHER: "STRIPE_SECRET_KEY" } } },
+    };
+    expect(targetsForField(aliased, "OPENAI_API_KEY")).toEqual({ cloudflare: { worker: { OPENAI_KEY: "OPENAI_API_KEY" } } });
+    // Falls back to the name when the value names no field; a name that maps to another field is not this one.
+    expect(targetsForField(aliased, "STRIPE_SECRET_KEY")).toEqual({
+      cloudflare: { worker: { STRIPE_SECRET_KEY: "not-a-field", OTHER: "STRIPE_SECRET_KEY" } },
+    });
+  });
+
+  test("status: a field stored under another provider than the configured one is not counted as stored", async () => {
+    const backend = new MockBackend();
+    await backend.write({ ref: ref("General", "OPENAI_API_KEY"), value: "sk-1" });
+    const dir = tmp({ ".env": "OPENAI_API_KEY=sk-1\n" });
+    const r = await buildStatus(ctx, "prod", {
+      backend,
+      targets: {},
+      ledger: await Ledger.open(join(dir, "l.json")),
+      scanResult: await scan(dir),
+      gitState: async () => null,
+    });
+    expect(r.fields.find((f) => f.field === "OPENAI_API_KEY")!.stored).toBe(false);
+    expect(r.local).toEqual([{ key: "OPENAI_API_KEY", source: ".env", state: "not_in_vault" }]);
+    expect(hasProblems(r)).toBe(true);
   });
 });

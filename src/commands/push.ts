@@ -55,9 +55,9 @@ export function collectPushEntries(
   config: ShipkeyConfig | null,
 ): { entries: PushEntry[]; warnings: string[]; references: { key: string; source: string }[] } {
   const providers = fieldProviders(config);
-  const chosen = new Map<string, PushEntry & { rank: number }>();
+  // Per key, the entry that wins: a value to store, or a reference (nothing to store).
+  const chosen = new Map<string, { rank: number; source: string; entry?: PushEntry }>();
   const warnings: string[] = [];
-  const references: { key: string; source: string }[] = [];
 
   for (const group of result.groups) {
     for (const file of group.files) {
@@ -67,30 +67,34 @@ export function collectPushEntries(
       const rank = fileEnv === null ? 0 : 1;
       for (const v of file.vars) {
         if (!v.value) continue;
-        if (isReference(v.value)) {
-          references.push({ key: v.key, source: file.path });
-          continue;
-        }
         const previous = chosen.get(v.key);
         if (previous && previous.rank > rank) continue;
-        if (previous && previous.rank === rank && previous.value !== v.value) {
+        if (isReference(v.value)) {
+          // A reference in this environment's own file outranks a value in a general file: that value is
+          // an older copy, and storing it would overwrite what the reference points at. Among files of
+          // equal standing a value still wins, since it has not been stored yet.
+          if (!previous || previous.rank < rank || !previous.entry) chosen.set(v.key, { rank, source: file.path });
+          continue;
+        }
+        if (previous?.entry && previous.rank === rank && previous.entry.value !== v.value) {
           warnings.push(`${v.key} differs between ${previous.source} and ${file.path}; using ${file.path}`);
         }
         chosen.set(v.key, {
-          key: v.key,
-          value: v.value,
-          provider: providers.get(v.key) ?? guessProvider(v.key),
-          source: file.path,
           rank,
+          source: file.path,
+          entry: { key: v.key, value: v.value, provider: providers.get(v.key) ?? guessProvider(v.key), source: file.path },
         });
       }
     }
   }
 
-  const entries = [...chosen.values()].map(({ rank: _rank, ...entry }) => entry);
-  // A key that one file gives as a value and another as a reference is still a value to store.
-  const stored = new Set(entries.map((e) => e.key));
-  return { entries, warnings, references: references.filter((r) => !stored.has(r.key)) };
+  const entries: PushEntry[] = [];
+  const references: { key: string; source: string }[] = [];
+  for (const [key, { entry, source }] of chosen) {
+    if (entry) entries.push(entry);
+    else references.push({ key, source });
+  }
+  return { entries, warnings, references };
 }
 
 /**

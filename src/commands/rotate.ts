@@ -20,6 +20,7 @@ function refPointsAt(ref: string, config: ShipkeyConfig, field: string, env: str
 /** Keep only the destinations of a target that carry this field, by name or by inline reference. */
 export function targetsForField(config: ShipkeyConfig, field: string, env = "prod"): Record<string, TargetConfig> {
   const out: Record<string, TargetConfig> = {};
+  const configured = fieldProviders(config);
   for (const [name, targetConfig] of Object.entries(config.targets ?? {})) {
     if (!targetConfig) continue;
     const picked: TargetConfig = {};
@@ -27,8 +28,9 @@ export function targetsForField(config: ShipkeyConfig, field: string, env = "pro
       if (Array.isArray(refs)) {
         if (refs.includes(field)) picked[dest] = [field];
       } else {
-        const entries = Object.entries(refs).filter(
-          ([name, ref]) => name === field || refPointsAt(ref, config, field, env),
+        // As sync reads it: an op:// reference, else the configured field the value names, else the name itself.
+        const entries = Object.entries(refs).filter(([name, ref]) =>
+          ref.startsWith("op://") ? refPointsAt(ref, config, field, env) : (configured.has(ref) ? ref : name) === field,
         );
         if (entries.length) picked[dest] = Object.fromEntries(entries);
       }
