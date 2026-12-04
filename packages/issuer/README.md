@@ -302,6 +302,7 @@ A workflow with `permissions: id-token: write` asks GitHub for an OIDC token wit
   "sign": ["setup/*"],
   "protectedRef": true,          // optional: the ref must be under a branch protection rule or ruleset
   "environment": "production"    // optional: the job must run in this deployment environment
+  // "approval": "passkey"       // optional, for a rule without "sign": each commit's token waits for a passkey (below)
 }]
 ```
 
@@ -320,6 +321,43 @@ the workflow deploys:
   environment required reviewers and each run waits for one of them. Use them for rules that reach the issuer's own
   Worker or anything else an approval is meant to guard.
 - Other scopes are `account`, `zones`, `r2-bucket` (as in the manifest) and `custom` (the API token `resources` as they are).
+
+### Deploy approvals
+
+`"approval": "passkey"` on a rule makes its token wait for the owner: a CI rule trusts a branch, and where agents push
+and merge (often under the owner's own GitHub account, so GitHub's review rules cannot tell them apart), "merged" is
+not the owner's yes. Use it for rules that reach what an approval guards: the issuer's own Worker, a gateway holding
+provider keys.
+
+1. The run asks `POST /ci/token` as usual. Until its commit is approved the answer is `202`
+   `{"status": "approval_pending", "approval", "approveUrl", "retryAfterSeconds"}`; the OIDC token is not used up.
+2. The owner is mailed once per rule and commit, with the link (`ISSUER_URL/deploy#<approval>`, or `DEPLOY_APPROVE_URL`).
+   The page shows the rule, the repository and commit GitHub's token named, what the token may do, and links to the
+   commit and to everything since the last commit a token was handed out for.
+3. The owner approves or rejects with a passkey. The signature covers the rule as configured, the repository and the
+   commit, so it cannot approve another commit or a rule that was widened afterwards.
+4. The run asks again with a fresh OIDC token and gets `200` with the token.
+
+An approval buys one token and is good for an hour; deploying the same commit again asks again. A rejected commit
+never gets a token (it needs a new commit). An unanswered ask lapses after 24 hours; at most five wait per rule. A
+rule with `approval` cannot also sign.
+
+In the workflow, ask in a loop and give up after a while (a later re-run finds the approval if it was given since):
+
+```bash
+for i in $(seq 1 80); do
+  oidc=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://keys.example.com" | jq -r .value)
+  res=$(curl -sS -X POST -H "Authorization: Bearer $oidc" -w '\n%{http_code}' https://keys.example.com/ci/token)
+  code=${res##*$'\n'}; body=${res%$'\n'*}
+  [ "$code" = 202 ] || break
+  [ "$i" = 1 ] && echo "Waiting for a passkey approval: $(echo "$body" | jq -r .approveUrl)"
+  sleep 15
+done
+[ "$code" = 200 ] || { echo "no deploy token: HTTP $code $(echo "$body" | jq -r '.error // empty')"; exit 1; }
+```
+
+The issuer's own deploy should use such a rule too. If the issuer is down it cannot approve its own repair: keep a
+way to deploy it by hand (the account owner's own `wrangler login`), not a stored token.
 
 Pull request events never match, nor events that people without write access can start (`issues`, `issue_comment`,
 `discussion*`, `workflow_run`, ...). With no audience configured the endpoints answer 503. Nothing returns a secret's value.

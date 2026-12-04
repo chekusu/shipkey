@@ -3,7 +3,7 @@ import { parseCiRules, signedMessage } from "../src/ci";
 import { b64urlDecode, b64urlEncode } from "../src/crypto";
 import worker, { type Env } from "../src/index";
 import { GITHUB_ISSUER, resetJwksCache } from "../src/oidc";
-import { ed25519Pkcs8, sqliteD1 } from "./helpers";
+import { ed25519Pkcs8, type Passkey, passkey, sqliteD1 } from "./helpers";
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const AUD = "https://keys.test";
@@ -22,6 +22,8 @@ const RULES = [{
 let rsa: CryptoKeyPair;
 let other: CryptoKeyPair;
 let signing: { pem: string; x: string };
+let approver: Passkey;
+let stranger: Passkey;
 let db: ReturnType<typeof sqliteD1>;
 let calls: { method: string; url: string; body: any }[];
 let now: number;
@@ -33,6 +35,8 @@ beforeAll(async () => {
   rsa = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
   other = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
   signing = await ed25519Pkcs8();
+  approver = await passkey("ES256", "keys.test", AUD);
+  stranger = await passkey("ES256", "keys.test", AUD);
 });
 
 beforeEach(async () => {
@@ -53,6 +57,7 @@ beforeEach(async () => {
     if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-we", name: "Individual Workers Editor" }, { id: "pg-ws", name: "Workers Scripts Write" }]);
     if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") return ok({ id: "ci-token-1", value: "ci-value-1" });
     if (url.includes("/tokens/ci-token-1") && method === "DELETE") return ok({});
+    if (url.endsWith("/email/sending/send")) return ok({});
     return new Response("unexpected", { status: 599 });
   }) as typeof fetch;
 });
@@ -235,5 +240,140 @@ describe("CI signatures", () => {
     expect((await call("/ci/sign", token, { name: "setup/../x", sha256: "a".repeat(64) })).status).toBe(400);
     expect((await call("/ci/sign", token, { name: "setup/claude", sha256: "xyz" })).status).toBe(400);
     expect((await call("/ci/sign", await oidc({ event_name: "pull_request" }), { name: "setup/claude", sha256: "a".repeat(64) })).status).toBe(403);
+  });
+});
+
+describe("deploy approvals", () => {
+  const SHA = "a".repeat(40);
+  const SHA2 = "b".repeat(40);
+  const gated = (over: Record<string, unknown> = {}): Partial<Env> => ({
+    CI_RULES: JSON.stringify([{ ...RULES[0], sign: [], approval: "passkey", ...over }]),
+    APPROVERS: JSON.stringify([{ id: approver.id, name: "owner", publicKey: approver.publicKey }]),
+    NOTIFY_EMAIL_TOKEN: "mail-token", NOTIFY_FROM: "keys@keys.test", NOTIFY_TO: "owner@keys.test"
+  });
+  const ask = async (claims: Record<string, unknown> = {}, over: Partial<Env> = gated()) => {
+    db.sqlite.run("DELETE FROM ci_tokens");   // the Cloudflare stand-in answers the same token id every time
+    return call("/ci/token", await oidc({ sha: SHA, actor: "some-agent", ...claims }), undefined, over);
+  };
+  const decide = async (id: string, action: "approve" | "reject", key: Passkey = approver, over: Partial<Env> = gated()) => {
+    const options = await call(`/ci/approvals/${id}/${action}/options`, null, {}, over);
+    if (options.status !== 200) return options;
+    return call(`/ci/approvals/${id}/${action}`, null, { credential: await key.sign(options.data.publicKey.challenge) }, over);
+  };
+  const mails = () => calls.filter((c) => c.url.endsWith("/email/sending/send"));
+  const minted = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/tokens"));
+
+  test("a gated rule's token waits for a passkey approval of the commit, then is handed out once", async () => {
+    const first = await ask();
+    expect(first.status).toBe(202);
+    expect(first.data).toMatchObject({ status: "approval_pending", rule: "gateway-deploy", sha: SHA, retryAfterSeconds: 15 });
+    expect(first.data.approveUrl).toBe(`${AUD}/deploy#${first.data.approval}`);
+    expect(minted()).toHaveLength(0);
+    // The owner is mailed once, with the link and the commit; asking again (another run, a retry) is the same ask.
+    expect(mails()).toHaveLength(1);
+    expect(mails()[0].body.text).toContain(first.data.approveUrl);
+    expect(mails()[0].body.text).toContain(`https://github.com/acme/infra/commit/${SHA}`);
+    const again = await ask({ run_id: "988" });
+    expect(again.status).toBe(202);
+    expect(again.data.approval).toBe(first.data.approval);
+    expect(mails()).toHaveLength(1);
+
+    const view = await call(`/ci/approvals/${first.data.approval}`, null, {}, gated());
+    expect(view.data).toMatchObject({ status: "pending", rule: "gateway-deploy", ruleCurrent: true, repository: "acme/infra", sha: SHA, previousSha: null, actor: "some-agent", runId: "987", minutes: 30 });
+    expect(view.data.cloudflare[0]).toMatchObject({ scope: "worker", workers: [WORKER] });
+
+    const approved = await decide(first.data.approval, "approve");
+    expect(approved.status).toBe(200);
+    expect(approved.data).toMatchObject({ status: "approved", decidedBy: "passkey:owner" });
+    const token = await ask({ run_id: "988" });
+    expect(token.status).toBe(200);
+    expect(token.data).toMatchObject({ status: "issued", cloudflareToken: "ci-value-1" });
+    expect(minted()).toHaveLength(1);
+    expect(db.sqlite.query("SELECT status, used_run FROM ci_approvals").all()).toEqual([{ status: "used", used_run: "988" }]);
+
+    // The approval bought one token: deploying the same commit again asks again, and names what was deployed last.
+    const redeploy = await ask();
+    expect(redeploy.status).toBe(202);
+    expect(redeploy.data.approval).not.toBe(first.data.approval);
+    expect(minted()).toHaveLength(1);
+    const next = await ask({ sha: SHA2 });
+    expect((await call(`/ci/approvals/${next.data.approval}`, null, {}, gated())).data.previousSha).toBe(SHA);
+  });
+
+  test("an approval is for its own commit, rule and repository, and only from an approver's passkey", async () => {
+    const a = await ask();
+    const b = await ask({ sha: SHA2 });
+    expect(a.data.approval).not.toBe(b.data.approval);
+    // A stranger's passkey uses the challenge up and approves nothing.
+    expect((await decide(a.data.approval, "approve", stranger)).status).toBe(401);
+    // A challenge made for one ask or action does not work for another, nor twice.
+    const options = await call(`/ci/approvals/${a.data.approval}/approve/options`, null, {}, gated());
+    const credential = await approver.sign(options.data.publicKey.challenge);
+    expect((await call(`/ci/approvals/${b.data.approval}/approve`, null, { credential }, gated())).status).toBe(400);
+    expect((await call(`/ci/approvals/${a.data.approval}/reject`, null, { credential }, gated())).status).toBe(400);
+    expect((await call(`/ci/approvals/${a.data.approval}/approve`, null, { credential }, gated())).status).toBe(200);
+    expect((await call(`/ci/approvals/${a.data.approval}/approve`, null, { credential }, gated())).status).toBe(409);
+    // The other commit still waits.
+    expect((await ask({ sha: SHA2 })).status).toBe(202);
+    expect((await ask()).status).toBe(200);
+    expect(minted()).toHaveLength(1);
+    // A grant challenge is not a deploy challenge: the grant endpoints do not know the ask.
+    expect((await call(`/grants/${a.data.approval}/approve/options`, null, {}, gated())).status).not.toBe(200);
+    expect((await call("/ci/approvals/ca-nope", null, {}, gated())).status).toBe(404);
+  });
+
+  test("a rejected commit never gets a token; an unanswered ask and an uncollected approval lapse", async () => {
+    const asked = await ask();
+    expect((await decide(asked.data.approval, "reject")).data).toMatchObject({ status: "rejected", decidedBy: "passkey:owner" });
+    const refused = await ask();
+    expect(refused.status).toBe(403);
+    expect(refused.data.error).toBe("approval_rejected");
+    expect((await decide(asked.data.approval, "approve")).status).toBe(409);
+
+    const other = await ask({ sha: SHA2 });
+    now += 25 * 3_600_000;
+    expect((await call(`/ci/approvals/${other.data.approval}`, null, {}, gated())).data.status).toBe("lapsed");
+    const fresh = await ask({ sha: SHA2 });
+    expect(fresh.status).toBe(202);
+    expect(fresh.data.approval).not.toBe(other.data.approval);
+    expect((await decide(fresh.data.approval, "approve")).status).toBe(200);
+    now += 61 * 60_000;
+    expect((await ask({ sha: SHA2 })).status).toBe(202);
+    expect(minted()).toHaveLength(0);
+  });
+
+  test("a changed rule needs a new approval; two runs cannot both use one", async () => {
+    const asked = await ask();
+    expect((await decide(asked.data.approval, "approve")).status).toBe(200);
+    // The rule now reaches another Worker: what was approved is not what would be handed out.
+    const wider = gated({ cloudflare: [{ scope: "worker", workers: [WORKER, "f".repeat(32)], permissions: ["Individual Workers Editor"] }] });
+    const changed = await ask({}, wider);
+    expect(changed.status).toBe(202);
+    expect(changed.data.approval).not.toBe(asked.data.approval);
+    expect(minted()).toHaveLength(0);
+    expect((await decide(changed.data.approval, "approve", approver, wider)).status).toBe(200);
+    const [one, two] = await Promise.all([ask({ run_id: "1" }, wider), ask({ run_id: "2" }, wider)]);
+    expect([one.status, two.status].sort()).toEqual([200, 202]);
+    expect(minted()).toHaveLength(1);
+  });
+
+  test("the ask is bounded and needs a commit, approvers and a token-only rule", async () => {
+    expect((await ask({ sha: undefined })).status).toBe(401);
+    expect((await ask({}, { ...gated(), APPROVERS: "[]" })).status).toBe(503);
+    for (let i = 0; i < 5; i++) expect((await ask({ sha: String(i).repeat(40) })).status).toBe(202);
+    expect((await ask({ sha: "9".repeat(40) })).status).toBe(429);
+    expect(mails()).toHaveLength(5);
+    expect(() => parseCiRules([{ ...RULES[0], approval: "passkey" }])).toThrow("approval covers");
+    expect(() => parseCiRules([{ ...RULES[0], sign: [], approval: "email" }])).toThrow("approval");
+    // Rules without an approval are untouched: no ask, no wait.
+    expect((await call("/ci/token", await oidc({ sha: SHA }))).status).toBe(200);
+    expect(db.sqlite.query("SELECT COUNT(*) AS n FROM ci_approvals WHERE rule = 'gateway-deploy' AND status = 'pending'").get()).toEqual({ n: 5 });
+  });
+
+  test("the deploy page is served and holds no data", async () => {
+    const res = await worker.fetch(new Request("https://keys.test/deploy"), env());
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await res.text()).toContain("/ci/approvals/");
   });
 });

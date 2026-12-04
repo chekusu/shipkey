@@ -14,11 +14,13 @@
 // with the token. So a deploy token is scoped to the Workers it deploys (scope "worker"), never to every Worker of the
 // account (a token that can overwrite any Worker can read every Worker's secrets, the issuer's included), and a rule
 // can require what GitHub says about the run: a protected ref (protectedRef) and a deployment environment
-// (environment, whose required reviewers approve each run).
+// (environment, whose required reviewers approve each run). Where that is still not the owner's own yes (agents that
+// merge under the owner's GitHub account), "approval": "passkey" makes each commit's token wait for a passkey (deploys.ts).
 
 import { b64urlEncode, type SigningKey, utf8 } from "./crypto";
 import type { D1Database } from "./db";
 import { HttpError } from "./grants";
+import type { ApprovalRow, Deploys } from "./deploys";
 import { type CloudflareIssuer, deleteCloudflareToken, mintCloudflareToken } from "./minters";
 import { type Mailer, sendAlert } from "./notify";
 import { type GithubClaims, OidcError, verifyGithubToken } from "./oidc";
@@ -36,6 +38,7 @@ export interface CiRule {
   sign: string[];            // artifact names it may sign; a trailing * matches a prefix
   protectedRef: boolean;     // the run's ref must be protected (GitHub's ref_protected claim): default false
   environment: string | null; // the job must run in this GitHub deployment environment (the environment claim)
+  approval: "passkey" | null; // "passkey": a token only for a commit an approver said yes to (deploys.ts)
 }
 
 export interface CiPolicy extends Omit<CloudflarePolicy, "scope"> {
@@ -106,6 +109,9 @@ export function parseCiRules(value: unknown): CiRule[] {
     }
     const sign = Array.isArray(raw.sign) ? raw.sign.map(String) : [];
     if (!cloudflare.length && !sign.length) throw new Error(`${where} grants nothing`);
+    if (raw.approval !== undefined && raw.approval !== "passkey") throw new Error(`${where}.approval must be "passkey"`);
+    // Signatures are not gated: a rule that asks for an approval and only signs would look guarded and not be.
+    if (raw.approval === "passkey" && (!cloudflare.length || sign.length)) throw new Error(`${where}: approval covers a Cloudflare token only; give signing a rule of its own`);
     return {
       name,
       repository: str(raw.repository, "repository", /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
@@ -117,7 +123,8 @@ export function parseCiRules(value: unknown): CiRule[] {
       cloudflare,
       sign,
       protectedRef: raw.protectedRef === true,
-      environment: raw.environment ?? null
+      environment: raw.environment ?? null,
+      approval: raw.approval === "passkey" ? "passkey" as const : null
     };
   });
 }
@@ -154,6 +161,7 @@ export interface CiConfig {
   audience: string;
   cloudflare: CloudflareIssuer | null;
   signingKey: SigningKey | null;
+  deploys?: Deploys | null;             // passkey approvals for rules that ask for one
   mailer?: Mailer | null;               // alerts: a refused run, and (when asked for) every token handed out
   alerts?: readonly string[];
   fetchImpl?: typeof fetch;
@@ -195,12 +203,26 @@ export class Ci {
     const now = this.now();
     const expiresAt = now + rule.minutes * 60_000;
     const runId = String(claims.run_id ?? "");
+    // A rule that needs the owner's yes: until this commit has it, the run is told to wait (and its OIDC token is not
+    // used up, so it can ask again with a fresh one).
+    let approval: ApprovalRow | null = null;
+    if (rule.approval) {
+      const deploys = this.config.deploys;
+      if (!deploys) throw new HttpError(503, "approvals_not_configured", "This CI rule needs an approval and the issuer cannot ask for one");
+      const gate = await deploys.gate(rule, claims);
+      if ("pending" in gate) return gate.pending;
+      approval = gate.approved;
+    }
     // One Cloudflare token per OIDC token: a step that can read the OIDC token cannot mint tokens in a loop.
     const jti = typeof claims.jti === "string" && claims.jti ? claims.jti : null;
     if (!jti) throw new HttpError(401, "oidc_token_invalid", "The OIDC token has no jti");
     const used = await this.config.db.prepare("INSERT OR IGNORE INTO ci_used (jti, expires_at) VALUES (?, ?)")
       .bind(jti, Math.max(now, Number(claims.exp) * 1000)).run();
     if (!used.meta?.changes) throw new HttpError(409, "oidc_token_used", "This OIDC token was used already; request a new one");
+    // One token per approval: of two runs that come for it at once, one gets it and the other asks again.
+    if (approval && !(await this.config.deploys!.take(approval, runId))) {
+      throw new HttpError(409, "approval_used", "This commit's approval was used already; ask again for a new one");
+    }
     let minted: { id: string; value: string; missing: string[] };
     try {
       minted = await mintCloudflareToken({
@@ -208,6 +230,7 @@ export class Ci {
       });
     } catch (err) {
       console.error(`ci ${rule.name}: Cloudflare token failed: ${(err as Error).message}`);
+      if (approval) await this.config.deploys!.giveBack(approval).catch(() => {});
       throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token");
     }
     try {
@@ -219,12 +242,13 @@ export class Ci {
       await deleteCloudflareToken({ cf, tokenId: minted.id, fetchImpl: this.config.fetchImpl }).catch(() => {});
       throw err;
     }
-    console.log(JSON.stringify({ event: "ci_token", rule: rule.name, repository: claims.repository, ref: claims.ref, run: runId, until: new Date(expiresAt).toISOString() }));
+    console.log(JSON.stringify({ event: "ci_token", rule: rule.name, repository: claims.repository, ref: claims.ref, run: runId, until: new Date(expiresAt).toISOString(), ...(approval ? { approval: approval.id, sha: approval.sha, by: approval.decided_by } : {}) }));
     await sendAlert({
       db: this.config.db, mailer: this.config.mailer ?? null, kinds: this.config.alerts, now, fetchImpl: this.config.fetchImpl,
       alert: { kind: "ci_token", key: rule.name, rows: [["Rule", rule.name], ["Repository", String(claims.repository)], ["Ref", String(claims.ref)], ["Run", runId], ["Until", new Date(expiresAt).toISOString()]] }
     });
     return {
+      status: "issued" as const,
       rule: rule.name,
       cloudflareToken: minted.value,
       cloudflareAccountId: cf.accountId,

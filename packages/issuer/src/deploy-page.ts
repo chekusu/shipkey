@@ -1,0 +1,194 @@
+// GET {base}/deploy#<approval id>: the deploy approval page. The link is mailed when a CI run asks for the token of a
+// rule with "approval": "passkey" (deploys.ts), and the waiting run prints it. It shows what is asked (the rule, the
+// repository, the commit, what the token may do) with links to the commit and to what changed since the last commit a
+// token was handed out for; approve or reject with a passkey. The page holds no session.
+
+import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+
+const TEXT = {
+  en: {
+    label: "deploy approval", title: "Approve a deploy", lead: "Open the link from the notice, or from the waiting run's log.",
+    eyebrow: "deploy token", k_repo: "Repository", k_ref: "Ref", k_commit: "Commit", k_changes: "Changes", k_workflow: "Workflow",
+    k_run: "Run", k_actor: "Started by", k_asked: "Asked", k_token: "The token may", k_rule: "Rule",
+    see_commit: "this commit on GitHub", see_compare: "everything since the last approved deploy ({sha})", first_deploy: "no earlier approved deploy: read the commit and the files it deploys",
+    see_run: "the run on GitHub", minutes: "for {m} minutes", scope_worker: "change {n} Worker(s): {ids}", scope_other: "{scope}",
+    rule_changed: "The rule changed after this ask. The run must ask again.",
+    hint: "Your passkey signs this rule and this commit only. The token is handed to the waiting run once, and a later deploy asks again.",
+    reject_hint: "Rejecting is final for this commit: it never gets a token.",
+    done_approved: "Approved. The waiting run collects its token within seconds; if the run has given up, run it again within the hour.",
+    done_rejected: "Rejected. This commit will not get a deploy token.",
+    state: "This deploy approval is {status}.", s_used: "used", missing: "No deploy approval in this link."
+  },
+  zh: {
+    label: "部署审批", title: "批准一次部署", lead: "打开通知邮件里的链接，或者等待中的运行日志里打印的链接。",
+    eyebrow: "部署 token", k_repo: "仓库", k_ref: "分支", k_commit: "提交", k_changes: "改动", k_workflow: "workflow",
+    k_run: "运行", k_actor: "触发人", k_asked: "申请时间", k_token: "token 能做什么", k_rule: "规则",
+    see_commit: "在 GitHub 上看这次提交", see_compare: "上次批准的部署（{sha}）以来的全部改动", first_deploy: "之前没有批准过的部署：请看这次提交和它部署的文件",
+    see_run: "在 GitHub 上看这次运行", minutes: "有效 {m} 分钟", scope_worker: "修改 {n} 个 Worker：{ids}", scope_other: "{scope}",
+    rule_changed: "申请之后规则变了，这次运行需要重新申请。",
+    hint: "passkey 只签这条规则和这一次提交。token 只发给等待中的运行一次，下次部署要重新批准。",
+    reject_hint: "拒绝对这次提交是最终的：它再也拿不到 token。",
+    done_approved: "已批准。等待中的运行几秒内会领到 token；如果它已经放弃了，一小时内重新运行一次即可。",
+    done_rejected: "已拒绝。这次提交不会拿到部署 token。",
+    state: "这个部署审批的状态是：{status}。", s_used: "已使用", missing: "链接里没有部署审批编号。"
+  }
+};
+
+export function deployPage(base: string): string {
+  const config = JSON.stringify({ base }).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="en">
+<head>
+${pageHead("Deploy approval")}
+</head>
+<body>
+<main>
+${topBar("label")}
+
+<section>
+  <p class="prompt">deploy --approve</p>
+  <h1 data-i18n="title"></h1>
+  <p class="lead" data-i18n="lead"></p>
+
+  <div id="request" class="card" hidden>
+    <div class="head-row">
+      <span class="prompt" data-i18n="eyebrow"></span><span id="state" class="badge"></span>
+    </div>
+    <p class="subject" id="rule"></p>
+    <dl class="kv" id="details"></dl>
+    <div class="actions" id="actions">
+      <button id="yes" class="go" data-i18n="approve_passkey"></button>
+      <button id="no" class="danger" data-i18n="reject"></button>
+    </div>
+    <p class="hint" data-i18n="hint"></p>
+    <p class="hint" data-i18n="reject_hint"></p>
+  </div>
+
+  <div id="result"></div>
+</section>
+${PAGE_FOOTER}
+</main>
+
+<script>
+const CONFIG = ${config};
+${i18nScript(TEXT)}
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const notice = (text, kind) => { $("result").replaceChildren(el("div", "notice " + (kind || ""), text)); };
+const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+
+async function api(path, body) {
+  const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  return data;
+}
+
+async function sign(options) {
+  const pk = options.publicKey;
+  const credential = await navigator.credentials.get({ publicKey: {
+    challenge: unb64(pk.challenge),
+    rpId: pk.rpId, timeout: pk.timeout, userVerification: pk.userVerification,
+    allowCredentials: pk.allowCredentials.map((c) => ({ type: c.type, id: unb64(c.id), transports: c.transports }))
+  } });
+  return {
+    id: credential.id, rawId: b64(credential.rawId), type: credential.type,
+    response: {
+      clientDataJSON: b64(credential.response.clientDataJSON),
+      authenticatorData: b64(credential.response.authenticatorData),
+      signature: b64(credential.response.signature)
+    }
+  };
+}
+
+// Links go to github.com only, built from the repository and commit GitHub's OIDC token named (never from text a
+// requester chose), and open in a new tab without a referrer.
+const GH = /^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/;
+function link(href, text) {
+  const a = el("a", "", text); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; return a;
+}
+function lines(...nodes) {
+  const box = el("div", "groups");
+  for (const n of nodes) if (n) { const row = el("div"); row.append(n); box.append(row); }
+  return box;
+}
+function tokenMay(d) {
+  if (!d.cloudflare) return el("span", "muted", t("rule_changed"));
+  const box = el("div", "groups");
+  for (const p of d.cloudflare) {
+    const row = el("div");
+    const scope = p.scope === "worker" ? t("scope_worker", { n: p.workers.length, ids: p.workers.map((w) => w.slice(0, 8)).join(", ") })
+      : t("scope_other", { scope: p.scope + (p.bucket ? " " + p.bucket : "") + (p.resources ? " " + Object.keys(p.resources).join(", ") : "") });
+    row.append(el("div", "group-label", scope));
+    const chips = el("div", "chips"); for (const name of p.permissions) chips.append(el("span", "chip", name));
+    row.append(chips); box.append(row);
+  }
+  box.append(el("div", "muted", t("minutes", { m: d.minutes })));
+  return box;
+}
+function rows(dl, pairs) {
+  dl.replaceChildren();
+  for (const [k, v] of pairs) {
+    if (v === null || v === undefined || v === "") continue;
+    dl.append(el("dt", "", k));
+    const dd = el("dd");
+    if (v instanceof Node) dd.append(v); else dd.textContent = String(v);
+    dl.append(dd);
+  }
+}
+
+let current = null;
+function render() {
+  const d = current;
+  const repo = GH.test(d.repository) ? "https://github.com/" + d.repository : null;
+  $("rule").textContent = d.rule;
+  const state = $("state");
+  state.textContent = status(d.status);
+  state.className = "badge " + ({ pending: "warn", approved: "ok", used: "ok", rejected: "bad" }[d.status] || "");
+  rows($("details"), [
+    [t("k_repo"), d.repository],
+    [t("k_ref"), d.ref],
+    [t("k_commit"), lines(el("span", "mono", d.sha), repo ? link(repo + "/commit/" + d.sha, t("see_commit")) : null)],
+    [t("k_changes"), repo && d.previousSha ? link(repo + "/compare/" + d.previousSha + "..." + d.sha, t("see_compare", { sha: d.previousSha.slice(0, 7) })) : el("span", "muted", t("first_deploy"))],
+    [t("k_workflow"), d.workflow],
+    [t("k_run"), repo && /^[0-9]+$/.test(d.runId) ? link(repo + "/actions/runs/" + d.runId, t("see_run")) : d.runId],
+    [t("k_actor"), d.actor],
+    [t("k_asked"), when(d.createdAt)],
+    [t("k_token"), tokenMay(d)]
+  ]);
+  const open = d.status === "pending";
+  $("actions").hidden = !open;
+  $("yes").disabled = !open || !d.ruleCurrent;
+  $("no").disabled = !open;
+  if (!open) notice(t("state", { status: status(d.status) }), d.status === "rejected" ? "bad" : "");
+  else if (!d.ruleCurrent) notice(t("rule_changed"), "warn");
+  $("request").hidden = false;
+}
+
+async function act(action) {
+  $("yes").disabled = $("no").disabled = true;
+  try {
+    const options = await api("/ci/approvals/" + current.id + "/" + action + "/options");
+    current = await api("/ci/approvals/" + current.id + "/" + action, { credential: await sign(options) });
+    render();
+    notice(t(action === "approve" ? "done_approved" : "done_rejected"), action === "approve" ? "ok" : "");
+  } catch (err) {
+    $("yes").disabled = !current.ruleCurrent; $("no").disabled = false;
+    notice(err.message, "bad");
+  }
+}
+$("yes").onclick = () => act("approve");
+$("no").onclick = () => act("reject");
+langListeners.push(() => { if (current) render(); });
+
+const id = decodeURIComponent(location.hash.slice(1));
+if (/^ca-[0-9a-f]{24}$/.test(id)) {
+  api("/ci/approvals/" + id).then((d) => { current = d; render(); }).catch((err) => notice(err.message, "bad"));
+} else notice(t("missing"), "bad");
+</script>
+</body>
+</html>
+`;
+}
