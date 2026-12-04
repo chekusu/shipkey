@@ -19,7 +19,7 @@ const TEXT = {
     explain_apple: "It also registers the bundle ID, creates the internal TestFlight group with the team's testers once the app record exists, and registers the app with Hayabuild. Each step only adds what is missing.",
     s_added: "added", s_present: "already there", s_waiting: "waiting", s_skipped: "not needed",
     k_backend: "TYO backend", k_zones: "Cloudflare zones", k_runner: "Deploy runner", k_copy: "Copies shared keys", k_generate: "Generates",
-    k_oauth: "Clerk OAuth app", k_tenant: "Sandbank tenant", k_reason: "Reason", k_backend_run: "TYO run",
+    k_oauth: "Clerk OAuth app", k_tenant: "Sandbank tenant", k_reason: "Reason", k_backend_run: "TYO run", k_containers: "Containers", containers_yes: "the deploy token also gets Workers Containers and Cloudchamber write",
     explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
     b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO"
   },
@@ -38,7 +38,7 @@ const TEXT = {
     explain_apple: "同时登记 Bundle ID，App 记录建好后建内部 TestFlight 测试组并加入团队的测试员，再把 App 登记到 Hayabuild。每一步都只补缺的部分。",
     s_added: "已添加", s_present: "已存在", s_waiting: "等待中", s_skipped: "不需要",
     k_backend: "TYO 后端", k_zones: "Cloudflare 域名", k_runner: "部署 runner", k_copy: "复制共享 key", k_generate: "生成",
-    k_oauth: "Clerk OAuth 应用", k_tenant: "Sandbank 租户", k_reason: "理由", k_backend_run: "TYO 执行",
+    k_oauth: "Clerk OAuth 应用", k_tenant: "Sandbank 租户", k_reason: "理由", k_backend_run: "TYO 执行", k_containers: "容器", containers_yes: "部署 token 另加 Workers Containers 和 Cloudchamber 写权限",
     explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
     b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行"
   }
@@ -144,7 +144,8 @@ function show(r) {
       [t("k_setup"), steps ? chips(steps) : null],
       [t("k_backend"), b ? el("span", "mono", "deploy." + b.product + (b.stage ? " + deploy." + b.product + "-stage" : "")) : null],
       [t("k_zones"), b && b.zones.length ? chips(b.zones) : null],
-      [t("k_runner"), b && b.repo ? el("span", "mono", b.repo + " → " + b.runner) : null],
+      [t("k_runner"), b && (b.repo || b.runner !== "gha-deploy") ? el("span", "mono", (b.repo || "-") + " → " + b.runner) : null],
+      [t("k_containers"), b && b.containers ? t("containers_yes") : null],
       [t("k_copy"), b && b.copy.length ? chips(b.copy) : null],
       [t("k_generate"), b && b.generate.length ? chips(b.generate) : null],
       [t("k_oauth"), b && b.oauthRedirects.length ? el("span", "mono", (b.oauthName || b.product) + ": " + b.oauthRedirects.join(", ")) : null],

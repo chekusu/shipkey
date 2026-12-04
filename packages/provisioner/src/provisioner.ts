@@ -729,7 +729,8 @@ function backendRows(b: BackendSpec | null, zh: boolean): [string, string][] {
   if (!b) return [];
   const rows: [string, string][] = [[zh ? "TYO 后端" : "TYO backend", `deploy.${b.product}${b.stage ? ` + deploy.${b.product}-stage` : ""}`]];
   if (b.zones.length) rows.push([zh ? "Cloudflare 域名" : "Cloudflare zones", b.zones.join(", ")]);
-  if (b.repo) rows.push([zh ? "部署 runner" : "Deploy runner", `${b.repo} → ${b.runner}`]);
+  if (b.repo || b.runner !== "gha-deploy") rows.push([zh ? "部署 runner" : "Deploy runner", `${b.repo ?? (zh ? "（不加仓库）" : "(no repository)")} → ${b.runner}`]);
+  if (b.containers) rows.push([zh ? "容器" : "Containers", zh ? "部署 token 另加 Workers Containers 和 Cloudchamber 写权限" : "the deploy token also gets Workers Containers and Cloudchamber write"]);
   if (b.copy.length) rows.push([zh ? "复制共享 key" : "Copies shared keys", b.copy.join(", ")]);
   if (b.generate.length) rows.push([zh ? "生成" : "Generates", b.generate.join(", ")]);
   if (b.oauthRedirects.length) rows.push([zh ? "Clerk OAuth 应用" : "Clerk OAuth app", `${b.oauthName ?? b.product}: ${b.oauthRedirects.join(", ")}`]);

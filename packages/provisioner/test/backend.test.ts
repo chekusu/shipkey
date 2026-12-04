@@ -149,3 +149,18 @@ describe("backend plans", () => {
     expect(await sha256b64(JSON.stringify(["acme-app", "acme-app", "GATEWAY_TOKEN", ["openai"], 365, "gw.test"]))).toBe(row.plan_hash);
   });
 });
+
+describe("what the owner sees", () => {
+  test("the mail names every option that changes the TYO run, containers and the runner included", async () => {
+    const sent: any[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+      sent.push(JSON.parse(String(init.body)));
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const asked = await call("POST", "/requests", { product: "probe-ios", note: "x", backend: { containers: true, runner: "gha-image" } }, await asker(),
+      { NOTIFY_EMAIL_TOKEN: "m", NOTIFY_FROM: "keys@test", NOTIFY_TO: "owner@test" });
+    expect(asked.status).toBe(200);
+    expect(sent[0].text).toContain("Workers Containers");
+    expect(sent[0].text).toContain("gha-image");
+  });
+});
