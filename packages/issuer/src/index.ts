@@ -18,8 +18,12 @@
 //   POST {base}/admin/enroll[/options]          a one-time enrolment code for a new environment, behind a passkey
 //   POST {base}/ci/token                        GitHub Actions OIDC -> a short-lived Cloudflare token (ci.ts)
 //   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
+//   GET  {base}/deploy                          the deploy approval page (deploys.ts)
+//   POST {base}/ci/approvals/<id>[/<action>[/options]]   a deploy waiting for a passkey: what is asked, approve | reject
 
-import { Ci, parseCiRules } from "./ci";
+import { Ci, type CiRule, parseCiRules } from "./ci";
+import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
+import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
@@ -57,6 +61,7 @@ export interface Env {
   REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
   REVOCATION_STORE_KEY?: string;           // the key they are written under; default "revoked"
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
+  DEPLOY_APPROVE_URL?: string;             // where deploys are approved; default ISSUER_URL + /deploy
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
@@ -143,17 +148,35 @@ function alertKinds(env: Env): readonly string[] | undefined {
   return list(env.ALERT_EVENTS).filter((kind) => (ALERT_KINDS as readonly string[]).includes(kind));
 }
 
-export async function ciFor(env: Env): Promise<Ci> {
-  let rules;
+function ciRules(env: Env): CiRule[] {
   try {
-    rules = parseCiRules(env.CI_RULES);
+    return parseCiRules(env.CI_RULES);
   } catch (err) {
     console.error(`issuer: ${(err as Error).message}`);
     throw new HttpError(503, "ci_rules_invalid", "CI rules are misconfigured");
   }
+}
+
+// Where a deploy is approved: DEPLOY_APPROVE_URL, or the issuer's own /deploy page.
+export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
+  const issuer = String(env.ISSUER_URL || "").replace(/\/$/, "");
+  return new Deploys({
+    db: env.DB,
+    rules,
+    approvers: parseApprovers(env.APPROVERS),
+    rpId: env.RP_ID,
+    origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
+    approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
+    mailer: mailerOf(env)
+  });
+}
+
+export async function ciFor(env: Env): Promise<Ci> {
+  const rules = ciRules(env);
   return new Ci({
     db: env.DB,
     rules,
+    deploys: rules.some((rule) => rule.approval) ? deploysFor(env, rules) : null,
     audience: env.CI_AUDIENCE || String(env.ISSUER_URL || "").replace(/\/$/, ""),
     cloudflare: cloudflareIssuer(env),
     signingKey: await signingKey(env.CI_SIGNING_KEY || env.GRANT_SIGNING_KEY),
@@ -266,6 +289,9 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/" && method === "GET") {
     return new Response(approvalPage(base, env.RP_NAME || "Grants"), { headers: PAGE_HEADERS });
   }
+  if (path === "/deploy" && method === "GET") {
+    return new Response(deployPage(base), { headers: PAGE_HEADERS });
+  }
   if (path === "/register" && method === "GET") {
     return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), { headers: PAGE_HEADERS });
   }
@@ -312,7 +338,20 @@ async function route(request: Request, env: Env): Promise<Response> {
   if ((path === "/ci/token" || path === "/ci/sign") && method === "POST") {
     if (await limited(env, request, "ci")) return json(429, { error: "rate_limited" });
     const ci = await ciFor(env);
-    return json(200, path === "/ci/token" ? await ci.token(request) : await ci.sign(request, await body(request)));
+    if (path === "/ci/sign") return json(200, await ci.sign(request, await body(request)));
+    const answer = await ci.token(request);
+    // 202 while the commit waits for its approval: the run asks again with a fresh OIDC token.
+    return json(answer.status === "approval_pending" ? 202 : 200, answer, answer.status === "approval_pending" ? { "retry-after": String(answer.retryAfterSeconds) } : {});
+  }
+  const approval = path.match(/^\/ci\/approvals\/([^/]+)(?:\/(approve|reject)(\/options)?)?$/);
+  if (approval && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    const deploys = deploysFor(env);
+    const id = decode(approval[1]);
+    if (!approval[2]) return json(200, await deploys.view(id));
+    const action = approval[2] as DeployAction;
+    if (!DEPLOY_ACTIONS.includes(action)) return json(404, { error: "not_found" });
+    return json(200, approval[3] ? await deploys.actionOptions(id, action) : await deploys.act(id, action, await body(request)));
   }
   if (path === "/admin/list/options" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
@@ -382,6 +421,7 @@ export default {
     const pending: Record<string, string[]> = await issuer.sweep();
     try {
       pending.ciTokensPending = await (await ciFor(env)).sweep();
+      await deploysFor(env).sweep();
     } catch (err) {
       console.error(`issuer: CI sweep skipped: ${(err as Error).message}`);
     }
