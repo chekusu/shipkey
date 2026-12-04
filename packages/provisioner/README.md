@@ -74,6 +74,12 @@ and revokes them.
 `GET /revoked` lists revoked product tokens that have not expired, in the gateway's format. Point the gateway at it,
 or merge it into the issuer's list with the issuer's `REVOCATION_UPSTREAMS`, so the gateway keeps reading one list.
 
+Products run on these tokens for months, so their traffic should not stop when that list cannot be read. Bind the
+gateway's `REVOCATIONS` KV namespace here too and give this provisioner its own `REVOCATION_STORE_KEY` (the issuer
+writes under another): the revoked ids are then written there on every revocation, replacement and failed write, and
+on every scheduled run, and the gateway reads them through its binding (the gateway's README, "Revocation"). A
+revocation whose write to the store fails answers `storePending`; the next scheduled run writes it.
+
 ## Configuration
 
 | Variable | |
@@ -86,6 +92,7 @@ or merge it into the issuer's list with the issuer's `REVOCATION_UPSTREAMS`, so 
 | `PROVIDERS` | Gateway routes a product may be given. |
 | `PROTECTED_WORKERS` | Workers never written to. |
 | `MAX_DAYS` | Longest product token (default 365, at most 730). |
+| `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this provisioner writes its revoked token ids under (default `revoked`; "Revocation" above). |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_PROVISION_TOKEN` | The account, and a token that may write Worker secrets (secret). |
 | `NOTIFY_EMAIL_TOKEN`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_TO` | Approval notices through Cloudflare Email Sending. |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The page follows the browser's language and has a switch. |

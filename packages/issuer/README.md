@@ -28,9 +28,11 @@ environment                         issuer                                owner 
   environment) is approved at once. Anything else waits for the owner again.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
   queue (per client IP and per hour) and lapses after 30 minutes.
-- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key.
-  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire, and the gateway refuses
-  their gateway tokens within about two minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
+- **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key,
+  and changes its per-environment seal keys.
+  Grant tokens stop at once; the ids are published at `/revoked` until the grants expire (and written to the
+  `REVOCATIONS` store when the deployment has one), and the gateway refuses their gateway tokens within about two
+  minutes. Minted Cloudflare tokens and Tailscale keys are deleted. A JWT
   already handed out cannot be recalled: services that accept it check only the signature and `exp`, so it lives
   until the grant's expiry. Keep `tokenHours` short when the manifest has `jwt`.
 
@@ -68,10 +70,11 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
-| `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key, so what was sealed with the old ones can no longer be opened. |
+| `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key of every version, so nothing sealed before can be opened. To rotate one key, raise its version in the manifest instead (below). |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
+| `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 
@@ -99,8 +102,15 @@ nobody gets more than what was approved.
   ],
   // an ephemeral, pre-approved, reusable auth key with these tags
   "tailscale": { "tags": ["tag:agents"] },
-  // a 32-byte encryption key per name (base64url, under sealKeys.<name>), the same in every grant
-  "seal": { "names": ["browser-profile"] }
+  // a 32-byte encryption key per name (base64url, under sealKeys.<name>); see "Seal keys"
+  "seal": {
+    "names": ["notes"],                                    // version 1, the same in every environment
+    "keys": [
+      { "name": "browser-profile", "version": 2,           // rotated: raise the version
+        "previous": [{ "version": 1, "until": "2027-01-10" }] },   // still opens version 1 until then
+      { "name": "scratch", "scope": "env" }                // a key of its own for each environment
+    ]
+  }
 ```
 
 Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
@@ -109,9 +119,39 @@ expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps 
 ### Seal keys
 
 A seal key lets environments keep data in shared storage (an R2 bucket, say) encrypted, so that whoever can read the
-storage but holds no grant learns nothing. The key is HMAC-SHA256 of `shipkey/seal/v1/<name>` under `SEAL_ROOT_KEY`:
-it is stored nowhere, is the same in every grant whose manifest names it, and goes away with the grant. Without the
-secret the grant reports `seal: "not_configured"` and `sealKeys: null`; a client must then refuse to write in plaintext.
+storage but holds no grant learns nothing. Each key is HMAC-SHA256 under `SEAL_ROOT_KEY` of a label made of its name,
+its version and, for a per-environment key, the environment: it is stored nowhere and is the same every time it is
+derived. Without the secret the grant reports `seal: "not_configured"` and `sealKeys: null`; a client must then
+refuse to write in plaintext.
+
+A grant carries, for every name:
+
+```jsonc
+"sealKeys": { "browser-profile": "<current key>" },        // what clients from before versions read
+"seals": { "browser-profile": {
+  "version": 2, "scope": "shared", "key": "<current key>",  // seal with this one, and write the version next to the data
+  "previous": [{ "version": 1, "key": "<old key>", "until": "2027-01-10T00:00:00.000Z" }]   // only for opening old data
+} }
+```
+
+**What a key does not do.** An environment that held a grant keeps the key it was given: ending or revoking the
+grant takes away its access to the storage (the minted Cloudflare token is deleted), not its knowledge of the key.
+And every holder of a shared key can seal data the others will open. So:
+
+- **Rotate** a key when an environment that held it is no longer trusted (revoked after a wrong approval, a
+  compromised container), or on a schedule. Raise `version` in `seal.keys` (a name listed in `seal.names` is version
+  1: move it to `seal.keys`). The manifest's hash changes, so no environment gets the new key by renewing: each one is
+  approved again with a passkey, and one you do not approve never holds it.
+- To keep old data readable through a planned rotation, list the old version under `previous` with a date. Until
+  then grants carry it for opening only; clients seal with the current key, so data is re-sealed as it is next
+  written. After the date the issuer stops handing it out by itself (the manifest does not change, so no new
+  approval), and clients refuse data still sealed with it. After a leak, leave `previous` out: the old data stays
+  closed to everyone and is created again (sign in again).
+- **`"scope": "env"`** gives each environment its own key (the environment's name is part of the label), for data that
+  only that environment reads: no other environment can open it or seal something it will accept. Revoking an
+  environment changes its key for good, also for whoever is approved under the same name later, so what the revoked
+  one sealed cannot be opened again. Use `"shared"` (the default) only for data several environments must read.
+- Version 1 of a shared key is the key issuers before versions gave for that name, so upgrading changes nothing.
 
 ### Tailscale
 

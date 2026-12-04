@@ -135,10 +135,18 @@ export async function signJwt(key: SigningKey, claims: Record<string, unknown>):
   return `${head}.${body}.${await sign(key, `${head}.${body}`)}`;
 }
 
-// A seal key: a stable 32-byte encryption key for one name, derived from the issuer's SEAL_ROOT_KEY secret with
-// HMAC-SHA256. Every grant whose manifest lists the name gets the same key, so what one environment encrypts another
-// can decrypt, and the key is never stored anywhere but the root secret.
-export async function sealKey(root: string, name: string): Promise<string> {
+// A seal key: a 32-byte encryption key for one name, derived from the issuer's SEAL_ROOT_KEY secret with HMAC-SHA256,
+// so it is stored nowhere but in the root secret and is the same every time it is derived.
+//   - version: raising it gives a new key that no earlier grant carried (rotation). Version 1 of a shared key keeps
+//     the label it had before versions existed, so data sealed then still opens.
+//   - env: for a per-environment key, the environment's name and its epoch (raised whenever the environment is
+//     revoked): another environment cannot derive it, and after a revocation the same name gets a new one.
+// The parts cannot run into each other: names and environments are [a-z0-9-], versions and epochs are numbers.
+export async function sealKey(root: string, name: string, opts: { version?: number; env?: { name: string; epoch: number } } = {}): Promise<string> {
+  const version = opts.version ?? 1;
+  const label = version === 1 && !opts.env
+    ? `shipkey/seal/v1/${name}`
+    : `shipkey/seal/v2/${name}/${version}/${opts.env ? `env/${opts.env.name}/${opts.env.epoch}` : "shared"}`;
   const key = await crypto.subtle.importKey("raw", enc.encode(root), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return b64urlEncode(await crypto.subtle.sign("HMAC", key, enc.encode(`shipkey/seal/v1/${name}`)));
+  return b64urlEncode(await crypto.subtle.sign("HMAC", key, enc.encode(label)));
 }

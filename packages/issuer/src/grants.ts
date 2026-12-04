@@ -9,7 +9,7 @@
 //   - with the current grant's token (a running container), or
 //   - with the environment key, handed out once at approval (a new container of the same environment).
 // Revoking ends every live grant of the environment and its environment key; the ids of revoked grants that have not
-// yet expired are published at /revoked for the gateway.
+// yet expired are published at /revoked for the gateway. It also changes the environment's own seal keys.
 //
 // Every state change is one conditional SQL statement (or one batch), so two requests racing each other (a renewal
 // and a revocation, two claims) cannot both win.
@@ -26,9 +26,10 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { type Manifest, ManifestError, manifestHash } from "./manifest";
+import { type Manifest, ManifestError, manifestHash, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import { type Mailer, sendNotice } from "./notify";
+import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
 export class HttpError extends Error {
@@ -54,8 +55,17 @@ export interface IssuerConfig {
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
   sealRoot?: string | null;             // SEAL_ROOT_KEY: derives the manifest's seal keys when set
   mailer?: Mailer | null;               // approval notices
+  revoked?: RevokedPublisher | null;    // the store the gateway also reads revoked ids from (revoked-store.ts)
   fetchImpl?: typeof fetch;
   now?: () => number;
+}
+
+// One name's seal keys in a grant: the current one seals and opens, the previous ones only open.
+export interface SealKeys {
+  version: number;
+  scope: "shared" | "env";
+  key: string;
+  previous: { version: number; key: string; until: string }[];
 }
 
 export const GRANT_ID = /^cg-[a-z0-9]{12,40}$/;
@@ -387,13 +397,31 @@ export class Issuer {
         }
       } else parts.tailscale = "not_configured";
     }
+    // Seal keys: the current version of each name, and the previous versions the manifest still lets open old data.
+    // `sealKeys` is the current key by name (what clients from before versions read); `seals` says which is which.
     let sealKeys: Record<string, string> | null = null;
+    let seals: Record<string, SealKeys> | null = null;
     if (manifest.seal) {
       const root = this.config.sealRoot;
       if (root) {
+        const specs = sealSpecs(manifest);
+        const epoch = specs.some((spec) => spec.scope === "env") ? await this.sealEpoch(row.env) : 0;
         sealKeys = {};
-        for (const name of manifest.seal.names) sealKeys[name] = await sealKey(root, name);
-        parts.seal = { names: manifest.seal.names };
+        seals = {};
+        for (const spec of specs) {
+          const env = spec.scope === "env" ? { name: row.env, epoch } : undefined;
+          const previous = [];
+          for (const old of spec.previous) {
+            if (Date.parse(old.until) > now) previous.push({ version: old.version, key: await sealKey(root, spec.name, { version: old.version, env }), until: old.until });
+          }
+          const key = await sealKey(root, spec.name, { version: spec.version, env });
+          sealKeys[spec.name] = key;
+          seals[spec.name] = { version: spec.version, scope: spec.scope, key, previous };
+        }
+        parts.seal = {
+          names: specs.map((spec) => spec.name),
+          keys: specs.map((spec) => ({ name: spec.name, version: spec.version, scope: spec.scope, previous: seals![spec.name].previous.map((old) => old.version) }))
+        };
       } else parts.seal = "not_configured";
     }
     const token = `cg_${randomB64(32)}`;
@@ -428,8 +456,15 @@ export class Issuer {
       cloudflareAccountId: cloudflare ? cf!.accountId : null,
       tailscaleAuthKey: tailscale?.value ?? null,
       r2: cloudflare && buckets.length ? await r2Credentials(cf!.accountId, cloudflare, buckets) : null,
-      sealKeys
+      sealKeys,
+      seals
     };
+  }
+
+  // The environment's seal epoch: how many times it was revoked. Part of its own (scope "env") seal keys.
+  private async sealEpoch(env: string): Promise<number> {
+    const row = await this.db.prepare("SELECT epoch FROM seal_epochs WHERE env = ?").bind(env).first<{ epoch: number }>();
+    return row?.epoch ?? 0;
   }
 
   private async end(id: string, from: string, to: string, by: string): Promise<void> {
@@ -549,15 +584,28 @@ export class Issuer {
       // Requests of this environment still waiting were made with the key or a grant now revoked, and say "approved
       // before" on the approval page: they end too, so the environment starts over as a new one.
       this.db.prepare("UPDATE grants SET status = 'rejected', ended_at = ?, ended_by = ? WHERE env = ? AND status = 'pending'").bind(now, by, env),
-      this.db.prepare("DELETE FROM env_keys WHERE env = ?").bind(env)
+      this.db.prepare("DELETE FROM env_keys WHERE env = ?").bind(env),
+      // Its own seal keys (scope "env") change: whatever held the old ones, or takes this name next, cannot derive
+      // the new ones, and a grant being collected right now loses the race above before it is handed out.
+      this.db.prepare(
+        "INSERT INTO seal_epochs (env, epoch, changed_at) VALUES (?, 1, ?) ON CONFLICT (env) DO UPDATE SET epoch = epoch + 1, changed_at = excluded.changed_at"
+      ).bind(env, now)
     ]);
     const revoked = updated.results.map((item) => item.id).sort();
     console.log(JSON.stringify({ event: "grants_revoked", env, by, grants: revoked }));
+    // The store first: the gateway may be reading it instead of /revoked right now.
+    const stored = await this.publishRevoked();
     // Their minted credentials go now: Cloudflare tokens, and Tailscale auth keys (no new nodes). One that cannot be
     // deleted stays pending and the sweep retries it.
     const cf = await this.deleteMinted(`env = ? AND status = 'revoked'`, [env]);
     const ts = await this.deleteTailscaleKeys(`env = ? AND status = 'revoked'`, [env]);
-    return { env, revoked, cloudflarePending: cf.pending, tailscalePending: ts };
+    return { env, revoked, cloudflarePending: cf.pending, tailscalePending: ts, ...(stored ? {} : { storePending: true }) };
+  }
+
+  // Writes the revoked ids to the store, when the deployment has one: after every revocation and on every scheduled
+  // run. false when the write failed (the next run writes again).
+  publishRevoked(): Promise<boolean> {
+    return publishRevoked(this.config.revoked, () => this.revokedIds(), this.now(), "issuer");
   }
 
   // Values the grant may read. Its scope is the manifest's read.keys when it was issued; a name taken out of the
