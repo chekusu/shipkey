@@ -70,7 +70,10 @@ export class CloudflareTarget implements SyncTarget {
     return status === "ready";
   }
 
-  installHint(): string {
+  installHint(status?: TargetStatus): string {
+    if (status === "not_authenticated") {
+      return "Wrangler is not signed in.\n  Run: wrangler login (or set CLOUDFLARE_API_TOKEN)";
+    }
     return (
       "Wrangler CLI not found.\n" +
       "  Install: npm i -g wrangler\n" +
@@ -100,7 +103,7 @@ export class CloudflareTarget implements SyncTarget {
         const exitCode = await proc.exited;
 
         if (exitCode !== 0) {
-          result.failed.push({ name: secret.name, error: stderr.trim() });
+          result.failed.push({ name: secret.name, error: stderr.trim() || `wrangler exited with ${exitCode}` });
         } else {
           result.success.push(secret.name);
         }

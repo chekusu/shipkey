@@ -138,7 +138,11 @@ async function detectProjectName(projectRoot: string): Promise<string> {
   try {
     const raw = await readFile(join(projectRoot, "package.json"), "utf-8");
     const pkg = JSON.parse(raw);
-    if (pkg.name && typeof pkg.name === "string") return pkg.name;
+    // "@scope/name" → "name": the project name becomes part of an op:// path, where "/" separates segments.
+    if (pkg.name && typeof pkg.name === "string") {
+      const name = pkg.name.replace(/^@[^/]+\//, "").replace(/\//g, "-");
+      if (name) return name;
+    }
   } catch {
     // no package.json or invalid
   }

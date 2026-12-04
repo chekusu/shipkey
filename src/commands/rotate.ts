@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { resolve, join } from "path";
 import { homedir } from "os";
-import { mkdir, writeFile } from "fs/promises";
+import { mkdir, writeFile, rm } from "fs/promises";
 import { getBackend } from "../backends";
 import type { SecretBackend } from "../backends/types";
 import { loadConfig, configuredSecretRefs } from "../config";
@@ -37,10 +37,9 @@ export function targetsForField(config: ShipkeyConfig, field: string, env = "pro
   return out;
 }
 
-async function saveRecovery(field: string, value: string): Promise<string> {
-  const dir = join(homedir(), ".shipkey", "recovery");
+async function saveRecovery(field: string, value: string, dir = join(homedir(), ".shipkey", "recovery")): Promise<string> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${field}.${new Date().toISOString().replace(/[:.]/g, "-")}`);
+  const file = join(dir, `${field.replace(/[^A-Za-z0-9_.-]/g, "_")}.${new Date().toISOString().replace(/[:.]/g, "-")}`);
   await writeFile(file, value, { mode: 0o600 });
   return file;
 }
@@ -50,9 +49,22 @@ export interface RotateDeps {
   rotator: Rotator;
   syncAll: (targets: Record<string, TargetConfig>) => Promise<number>;
   log?: (line: string) => void;
+  /** Where the new value is kept until the backend has it (default ~/.shipkey/recovery). */
+  recoveryDir?: string;
 }
 
-/** Returns 0 on success. The new value never reaches the log. */
+/**
+ * Returns 0 on success. The new value never reaches the log.
+ *
+ * The steps, and where each one leaves things when it fails:
+ *  1. rotate at the provider   fails: nothing changed.
+ *  2. keep the new value in a recovery file (mode 600). From here on the provider may already have
+ *     dropped the old value, so the new one must not live in memory alone: a crash or Ctrl+C between
+ *     steps 1 and 3 would otherwise lose the only copy.
+ *  3. save to the backend      fails: the recovery file stays and is named.
+ *  4. sync the targets         fails: saved, old value not revoked, `shipkey sync` finishes the job.
+ *  5. revoke the old value     fails: everything uses the new value; the old one is still valid and is named.
+ */
 export async function rotateField(config: ShipkeyConfig, field: string, env: string, deps: RotateDeps): Promise<number> {
   const log = deps.log ?? console.log;
   const spec = config.rotation?.[field];
@@ -72,6 +84,13 @@ export async function rotateField(config: ShipkeyConfig, field: string, env: str
   const result = await deps.rotator.rotate(current, options);
   log(`  ${TICK} ${field}: ${result.note}`);
 
+  let recovery: string | null = null;
+  try {
+    recovery = await saveRecovery(field, result.value, deps.recoveryDir);
+  } catch {
+    // No recovery file (read-only home, say): go on, the backend write below is what matters.
+  }
+
   let saved = false;
   for (let attempt = 1; attempt <= 3 && !saved; attempt++) {
     try {
@@ -79,23 +98,39 @@ export async function rotateField(config: ShipkeyConfig, field: string, env: str
       saved = true;
     } catch (err) {
       if (attempt === 3) {
-        const file = await saveRecovery(field, result.value);
         // The backend's error text can echo its command line, which carries the value: never print it.
         log(`  ${CROSS} could not save the new ${field} to ${deps.backend.name} (error details hidden: they can contain the value)`);
-        log(`    The new value is in ${file} (mode 600). Save it, then delete that file.`);
+        if (recovery) {
+          log(`    The new value is in ${recovery} (mode 600). Save it, then delete that file.`);
+        } else {
+          log(`    It could not be written to a recovery file either. Rotate ${field} again once ${deps.backend.name} works.`);
+        }
         return 1;
       }
     }
   }
   log(`  ${TICK} saved to ${deps.backend.name}`);
+  if (recovery) await rm(recovery, { force: true }).catch(() => {});
 
-  const failed = await deps.syncAll(targetsForField(config, field, env));
+  let failed: number;
+  try {
+    failed = await deps.syncAll(targetsForField(config, field, env));
+  } catch (err) {
+    log(`  ${CROSS} sync stopped: ${err instanceof Error ? err.message : err}`);
+    failed = 1;
+  }
   if (failed > 0) {
     log(`  ${CROSS} ${failed} target(s) did not get the new ${field}; the old one ${result.revokeOld ? "stays valid" : "may already be revoked"}. Run shipkey sync.`);
     return 1;
   }
   if (result.revokeOld) {
-    await result.revokeOld();
+    try {
+      await result.revokeOld();
+    } catch (err) {
+      log(`  ${CROSS} the new ${field} is saved and synced, but the old one could not be revoked: ${err instanceof Error ? err.message : err}`);
+      log(`    The old value still works. Revoke it at the provider.`);
+      return 1;
+    }
     log(`  ${TICK} old ${field} revoked`);
   }
   return 0;

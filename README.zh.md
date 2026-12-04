@@ -48,6 +48,8 @@ npx shipkey setup
 bunx shipkey pull
 ```
 
+npm 包运行在 [Bun](https://bun.sh) 上（启动行是 `#!/usr/bin/env bun`），需要先装 Bun；独立二进制不需要。
+
 或者在 `package.json` 中添加脚本：
 
 ```json
@@ -179,6 +181,8 @@ shipkey scan                   # 扫描并写入配置
 shipkey scan --dry-run         # 预览，不写入文件
 ```
 
+已有的 `shipkey.json` 会被更新而不是覆盖：vault、backend、`rotation`、手写的 targets 和每个字段所在的 provider 都保留，扫描到的新内容追加进去。
+
 检测范围：
 - `.env`、`.env.local`、`.env.example`、`.dev.vars`、`.envrc`
 - GitHub Actions 工作流 secrets
@@ -205,8 +209,10 @@ shipkey push --vault myteam    # 自定义保险库
 shipkey pull                   # 拉取 prod 环境（默认）
 shipkey pull -e dev            # 拉取 dev 环境
 shipkey pull --no-envrc        # 跳过 .envrc 生成
-shipkey pull --no-dev-vars     # 跳过 .dev.vars 生成
+shipkey pull --no-dev-vars     # 不动已有的 .dev.vars
 ```
+
+`push`、`pull`、`list` 的项目名和 vault 取自 `shipkey.json`（`--project`、`--vault` 可覆盖；没有配置时用目录名和 `shipkey`）。`push -e <env>` 会跳过属于其他环境的文件，例如推送 `dev` 时跳过 `.env.production.local`。
 
 按环境生成对应的本地文件：
 
@@ -216,7 +222,9 @@ shipkey pull --no-dev-vars     # 跳过 .dev.vars 生成
 | `prod` | `.env.production.local` | `.dev.vars.production` |
 
 此外还会生成：
-- `.envrc` — 含 `op://` 引用（1Password）或直接值（Bitwarden），配合 direnv 使用
+- `.envrc` — 含 `op://` 引用（1Password）或直接值（Bitwarden），配合 direnv 使用。不是 shipkey 生成的 `.envrc` 不会被改动。
+
+带密钥值的文件以 600 权限写入。根目录有 `wrangler.toml`、`wrangler.jsonc` 或 `wrangler.json` 的项目按 Cloudflare Workers 处理；其他项目只更新已有的 `.dev.vars`，不会新建。
 
 ### `shipkey sync [target] [dir]`
 
@@ -226,7 +234,10 @@ shipkey pull --no-dev-vars     # 跳过 .dev.vars 生成
 shipkey sync                   # 同步所有目标
 shipkey sync github            # 仅 GitHub Actions
 shipkey sync cloudflare        # 仅 Cloudflare Workers
+shipkey sync -e dev            # 同步 dev 环境的值（默认 prod）
 ```
+
+目标位置可以写字段名列表（`["NPM_TOKEN"]`），也可以把目标处用的名字映射到某个字段或 `op://` 引用（`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`）。
 
 支持的目标：
 - **GitHub Actions** — 通过 `gh secret set` 设置仓库 secrets

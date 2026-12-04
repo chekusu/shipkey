@@ -13,6 +13,11 @@ const SKIP_DIRS = new Set([
   ".next",
   ".turbo",
   ".cache",
+  ".wrangler",
+  ".vercel",
+  ".venv",
+  "vendor",
+  "coverage",
 ]);
 
 async function walkForPackageJsons(

@@ -24,4 +24,9 @@ program.addCommand(syncCommand);
 program.addCommand(setupCommand);
 program.addCommand(rotateCommand);
 
-program.parse();
+// Actions are async: wait for them, and show a failure as one line instead of a stack trace.
+program.parseAsync().catch((err) => {
+  console.error(`Error: ${err instanceof Error ? err.message : err}`);
+  if (process.env.SHIPKEY_DEBUG && err instanceof Error) console.error(err.stack);
+  process.exit(1);
+});

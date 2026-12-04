@@ -28,7 +28,8 @@ export class GitHubTarget implements SyncTarget {
     return status === "ready";
   }
 
-  installHint(): string {
+  installHint(status?: TargetStatus): string {
+    if (status === "not_authenticated") return "GitHub CLI (gh) is not signed in.\n  Run: gh auth login";
     return (
       "GitHub CLI (gh) not found or not authenticated.\n" +
       "  Install: brew install gh\n" +
@@ -36,8 +37,9 @@ export class GitHubTarget implements SyncTarget {
     );
   }
 
-  buildCommand(secretName: string, value: string, repo: string): string[] {
-    return ["gh", "secret", "set", secretName, "-b", value, "--repo", repo];
+  /** The value is not among the arguments: `gh secret set` reads it from stdin, and `ps` shows arguments. */
+  buildCommand(secretName: string, repo: string): string[] {
+    return ["gh", "secret", "set", secretName, "--repo", repo];
   }
 
   async sync(
@@ -48,8 +50,9 @@ export class GitHubTarget implements SyncTarget {
 
     for (const secret of secrets) {
       try {
-        const args = this.buildCommand(secret.name, secret.value, repo);
+        const args = this.buildCommand(secret.name, repo);
         const proc = Bun.spawn(args, {
+          stdin: new Response(secret.value).body!,
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -57,7 +60,7 @@ export class GitHubTarget implements SyncTarget {
         const exitCode = await proc.exited;
 
         if (exitCode !== 0) {
-          result.failed.push({ name: secret.name, error: stderr.trim() });
+          result.failed.push({ name: secret.name, error: stderr.trim() || `gh exited with ${exitCode}` });
         } else {
           result.success.push(secret.name);
         }

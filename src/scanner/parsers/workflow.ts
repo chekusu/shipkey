@@ -7,7 +7,8 @@ export interface WorkflowScanResult {
   wranglerCommands: string[];
 }
 
-const SECRETS_RE = /\$\{\{\s*secrets\.([A-Z_][A-Z0-9_]*)\s*\}\}/g;
+// Any `secrets.NAME` inside an expression, e.g. `${{ secrets.A || secrets.B }}`; names are case-insensitive.
+const SECRETS_RE = /\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)/g;
 const WRANGLER_ACTION_RE = /uses:\s*cloudflare\/wrangler-action/g;
 const WRANGLER_COMMAND_RE = /command:\s*(.+)/g;
 
@@ -37,6 +38,8 @@ export async function scanWorkflows(
 
     SECRETS_RE.lastIndex = 0;
     while ((match = SECRETS_RE.exec(content)) !== null) {
+      // GitHub provides these itself; a repository secret cannot carry a GITHUB_ name.
+      if (match[1].startsWith("GITHUB_")) continue;
       secrets.add(match[1]);
       found = true;
     }
@@ -62,8 +65,9 @@ export async function scanWorkflows(
   return { secrets: [...secrets], files, wranglerCommands };
 }
 
-const SSH_RE = /git@github\.com:(.+?)\.git$/;
-const HTTPS_RE = /https:\/\/github\.com\/(.+?)(?:\.git)?$/;
+// git@github.com:owner/repo(.git), ssh://git@github.com/owner/repo(.git), https://[user@]github.com/owner/repo(.git)
+const SSH_RE = /^(?:ssh:\/\/)?git@github\.com[:/](.+?)(?:\.git)?\/?$/;
+const HTTPS_RE = /^https:\/\/(?:[^@/]+@)?github\.com\/(.+?)(?:\.git)?\/?$/;
 
 export async function detectGitRepo(
   projectRoot: string
