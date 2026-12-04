@@ -7,7 +7,8 @@
 //   GET  {base}/services/<service>/env          the values the grant reads, KEY='value' lines (?format=json)
 //   GET  {base}/services/<service>/keys/<KEY>   one value
 //   GET  {base}/revoked                         {"revoked": [grant ids]}: for the gateway's REVOCATION_URL
-//   GET  {base}/jwks.json                       the issuer's public keys
+//   GET  {base}/jwks.json                       the public keys its JWTs verify with
+//   GET  {base}/keys.json                       every public key by purpose: {"gateway", "jwt", "sign"}
 //   POST {base}/approvals/find                  {"code"}: the waiting request with that check code
 //   POST {base}/grants/<id>/<action>/options    WebAuthn options for approve | reject | revoke ({"code"} to approve)
 //   POST {base}/grants/<id>/<action>            {"code", "credential"}: the passkey assertion
@@ -41,6 +42,9 @@ export interface Env {
   APPROVE_URL?: string;
   GATEWAY_AUDIENCE?: string;
   GRANT_SIGNING_KEY?: string;
+  JWT_SIGNING_KEY?: string;                // secret, optional: JWTs get a key of their own (default GRANT_SIGNING_KEY)
+  CI_SIGNING_KEY?: string;                 // secret, optional: /ci/sign gets a key of its own (default GRANT_SIGNING_KEY)
+  JWT_COMBINED?: string;                   // "false": no JWT that names every audience, only one per audience (jwtTokens)
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
   KNOWN_TTL_HOURS?: string;                // how long a known environment's request waits for an approval (default 24)
@@ -111,7 +115,7 @@ function signingKey(text: string | undefined): Promise<SigningKey | null> {
   let key = signingKeys.get(text);
   if (!key) {
     key = importSigningKey(text).catch((err) => {
-      console.error(`issuer: GRANT_SIGNING_KEY unusable: ${(err as Error).message}`);
+      console.error(`issuer: a signing key is unusable: ${(err as Error).message}`);
       return null;
     });
     signingKeys.set(text, key);
@@ -150,7 +154,7 @@ export async function ciFor(env: Env): Promise<Ci> {
     rules,
     audience: env.CI_AUDIENCE || String(env.ISSUER_URL || "").replace(/\/$/, ""),
     cloudflare: cloudflareIssuer(env),
-    signingKey: await signingKey(env.GRANT_SIGNING_KEY),
+    signingKey: await signingKey(env.CI_SIGNING_KEY || env.GRANT_SIGNING_KEY),
     mailer: mailerOf(env),
     alerts: alertKinds(env)
   });
@@ -166,6 +170,9 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     origin,
     issuer: String(env.ISSUER_URL || "").replace(/\/$/, ""),
     signingKey: await signingKey(env.GRANT_SIGNING_KEY),
+    jwtKey: env.JWT_SIGNING_KEY ? await signingKey(env.JWT_SIGNING_KEY) : undefined,
+    ciPublicKey: env.CI_SIGNING_KEY ? (await signingKey(env.CI_SIGNING_KEY))?.x ?? null : undefined,
+    combinedJwt: env.JWT_COMBINED !== "false",
     previousPublicKeys: list(env.GRANT_PREVIOUS_PUBLIC_KEYS),
     gatewayAudience: env.GATEWAY_AUDIENCE || undefined,
     approveUrl: env.APPROVE_URL || undefined,
@@ -284,6 +291,9 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (path === "/jwks.json" && method === "GET") {
     return json(200, await issuer.jwks(), { "cache-control": "public, max-age=300" });
+  }
+  if (path === "/keys.json" && method === "GET") {
+    return json(200, issuer.publicKeys(), { "cache-control": "public, max-age=300" });
   }
   if (path === "/grants" && method === "POST") {
     if (await limited(env, request, "grants")) return json(429, { error: "rate_limited" });

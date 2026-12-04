@@ -46,7 +46,10 @@ export interface IssuerConfig {
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
   issuer: string;                      // "iss" of the JWTs; their keys are at <issuer>/jwks.json
-  signingKey: SigningKey | null;
+  signingKey: SigningKey | null;       // signs gateway tokens (and the JWTs, unless jwtKey is set)
+  jwtKey?: SigningKey | null;          // signs the JWTs, when they have a key of their own (JWT_SIGNING_KEY)
+  ciPublicKey?: string | null;         // the key /ci/sign signs with, for /keys.json
+  combinedJwt?: boolean;               // also issue one JWT naming every audience (default true: older clients read it)
   previousPublicKeys?: string[];       // still published in the JWKS while tokens they signed live
   gatewayAudience?: string;
   approveUrl?: string;                 // where the owner approves, shown to requesters
@@ -421,6 +424,7 @@ export class Issuer {
     const parts: Record<string, unknown> = {};
     let gatewayToken: string | null = null;
     let jwt: string | null = null;
+    let jwtTokens: Record<string, string> | null = null;
     if (manifest.gateway) {
       if (key) {
         const aud = this.config.gatewayAudience;
@@ -429,8 +433,15 @@ export class Issuer {
       } else parts.gateway = "not_configured";
     }
     if (manifest.jwt) {
-      if (key) {
-        jwt = await signJwt(key, { iss: this.config.issuer, sub: `cloud:${row.env}`, aud: manifest.jwt.audiences, grant: id, iat: Math.floor(now / 1000), exp });
+      const jwtKey = this.jwtSigner();
+      if (jwtKey) {
+        // One JWT per audience: a service that receives its own cannot present it to another. The JWT that names
+        // every audience is what clients read before there was one each; a deployment whose clients have moved on
+        // switches it off (JWT_COMBINED=false).
+        const claims = { iss: this.config.issuer, sub: `cloud:${row.env}`, grant: id, iat: Math.floor(now / 1000), exp };
+        jwtTokens = {};
+        for (const audience of manifest.jwt.audiences) jwtTokens[audience] = await signJwt(jwtKey, { ...claims, aud: audience });
+        if (this.config.combinedJwt !== false) jwt = await signJwt(jwtKey, { ...claims, aud: manifest.jwt.audiences });
         parts.jwt = { audiences: manifest.jwt.audiences };
       } else parts.jwt = "not_configured";
     }
@@ -531,6 +542,8 @@ export class Issuer {
       gatewayToken,
       gatewayProviders: gatewayToken ? manifest.gateway!.providers : [],
       jwtToken: jwt,
+      // One per audience, by audience: what a client should send to that service.
+      jwtTokens,
       // The name existing clients read the JWT under (they hand it to a package registry).
       npmToken: jwt,
       cloudflareToken: cloudflare?.value ?? null,
@@ -817,9 +830,30 @@ export class Issuer {
     return results.map((row) => row.id);
   }
 
+  // The key JWTs are signed with: their own when the deployment has one (never the signing key in its place when that
+  // one is set and unusable), else the signing key.
+  private jwtSigner(): SigningKey | null {
+    return this.config.jwtKey === undefined ? this.config.signingKey : this.config.jwtKey;
+  }
+
+  // The keys a JWT of this issuer may be signed with: the JWT key (the signing key, unless JWTs have their own) and the
+  // ones being retired. A deployment with a JWT key of its own does not list its gateway or CI keys here: a service
+  // that trusts this document must not accept a JWT signed with them.
   async jwks() {
-    const xs = [this.config.signingKey?.x, ...(this.config.previousPublicKeys ?? [])].filter((x): x is string => Boolean(x));
+    const xs = [this.jwtSigner()?.x, ...(this.config.previousPublicKeys ?? [])].filter((x): x is string => Boolean(x));
     return { keys: await Promise.all([...new Set(xs)].map(jwkOf)) };
+  }
+
+  // Every public key by what it signs, raw base64url: the gateway's GRANT_PUBLIC_KEYS, JWT verifiers (also at
+  // /jwks.json) and whoever checks /ci/sign signatures.
+  publicKeys() {
+    const gateway = this.config.signingKey?.x ?? null;
+    const one = (x: string | null | undefined) => (x ? [x] : []);
+    return {
+      gateway: one(gateway),
+      jwt: [...new Set([...one(this.jwtSigner()?.x), ...(this.config.previousPublicKeys ?? [])])],
+      sign: one(this.config.ciPublicKey === undefined ? gateway : this.config.ciPublicKey)
+    };
   }
 
   // Deletes the Cloudflare tokens of grants matching `where` that are not deleted yet, all of them, a batch at a time;
@@ -1029,6 +1063,7 @@ export class Issuer {
       manifest,
       manifestHash: hash,
       signingPublicKey: this.config.signingKey?.x ?? null,
+      publicKeys: this.publicKeys(),
       cloudflare: Boolean(this.config.cloudflare),
       tailscale: Boolean(this.config.tailscale),
       seal: Boolean(this.config.sealRoot),

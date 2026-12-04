@@ -57,7 +57,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
 | `GET /services/<service>/keys/<KEY>` | One value. |
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
-| `GET /jwks.json` | The issuer's public keys (EdDSA). |
+| `GET /jwks.json` | The public keys the issuer's JWTs verify with (EdDSA). |
+| `GET /keys.json` | Every public key by what it signs, raw base64url: `{"gateway": […], "jwt": […], "sign": […]}`. |
 | `POST /approvals/find` | `{"code"}` → the waiting request with that check code. |
 | `POST /grants/<id>/<approve\|reject\|revoke>/options` | WebAuthn request options (`{"code"}` to approve). Only the approve options, which need the check code, describe the request. |
 | `POST /grants/<id>/<approve\|reject\|revoke>` | `{"code", "credential"}`: the assertion. Approving returns `envKeyValue` once. |
@@ -75,7 +76,9 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `APPROVERS` | `[{"id", "name", "publicKey"}]`: credential id and SPKI public key (base64url) from `/register`. ES256 and Ed25519. |
 | `RP_ID`, `RP_ORIGIN` | The passkeys' relying party, and the approval page's origin (default `https://<RP_ID>`). |
 | `ISSUER_URL` | `iss` of the JWTs. |
-| `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). |
+| `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). Signs gateway tokens, and everything else unless the next two are set. |
+| `JWT_SIGNING_KEY`, `CI_SIGNING_KEY` | Secrets, optional: a key of their own for the JWTs and for `/ci/sign` ("One key per purpose" below). |
+| `JWT_COMBINED` | `false`: no JWT that names every audience, only `jwtTokens` (one per audience). |
 | `GRANT_PREVIOUS_PUBLIC_KEYS` | Public keys still published during a rotation. |
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
@@ -215,7 +218,31 @@ backup: losing it only means rotating.
 
 To rotate: add the new public key to the gateway's `GRANT_PUBLIC_KEYS` and deploy it; put the old public key in
 `GRANT_PREVIOUS_PUBLIC_KEYS` and the new private key in `GRANT_SIGNING_KEY`; after `tokenHours`, remove the old key
-from both. The public key of the current one is `x` in `/jwks.json`.
+from both. The public key of the current one is `gateway` in `/keys.json`.
+
+### One key per purpose
+
+By default one key signs three things: gateway tokens, the JWTs, and `/ci/sign` signatures (the messages differ, so
+one can never pass for another, but whoever has the key can make all three). With `JWT_SIGNING_KEY` and
+`CI_SIGNING_KEY` set, each has its own, and a leak of one leaves the other two intact:
+
+- `/jwks.json` then lists only the JWT key (and `GRANT_PREVIOUS_PUBLIC_KEYS`), so a service that trusts the JWKS does
+  not accept a JWT signed with the gateway key or the CI key.
+- `/keys.json` names all three; `/ci/sign` answers its `publicKey` as before.
+- A key that is set but cannot be read signs nothing (`jwt: "not_configured"`, `/ci/sign` 503); the grant signing key
+  never stands in for it.
+
+Moving an existing deployment: put the current public key in `GRANT_PREVIOUS_PUBLIC_KEYS` (JWT verifiers keep
+accepting tokens issued before), set `JWT_SIGNING_KEY`, and remove the old key from the list after `tokenHours`.
+For `CI_SIGNING_KEY`, whatever verifies the signatures needs the new public key first; a verifier with one pinned key
+should hold two (the current and the next), or it cannot be moved without a gap.
+
+### One JWT per audience
+
+`jwtTokens` holds one JWT per audience of the manifest, each with a single `aud`: a service that receives its own
+cannot present it to another service. `jwtToken` (also `npmToken`) is the JWT that names every audience, kept for
+clients that read it; once they send `jwtTokens[<audience>]` instead, set `JWT_COMBINED=false`. A JWT cannot be
+recalled before it expires; a service that wants revocation to reach it checks its `grant` claim against `/revoked`.
 
 ## CI: GitHub Actions OIDC
 
@@ -225,7 +252,7 @@ A workflow with `permissions: id-token: write` asks GitHub for an OIDC token wit
 | | |
 |---|---|
 | `POST /ci/token` | A Cloudflare API token with the matching rule's policies, for `minutes` (5-60). Each OIDC token buys one (its `jti` is remembered; a second use answers 409). The sweep deletes it once expired. |
-| `POST /ci/sign` | `{"name", "sha256"}` → an Ed25519 signature over `shipkey-sign:v1\n<name>\n<sha256>\n<signedAt>` with the issuer's key (`/jwks.json`), for names the rule lists in `sign`. |
+| `POST /ci/sign` | `{"name", "sha256"}` → an Ed25519 signature over `shipkey-sign:v1\n<name>\n<sha256>\n<signedAt>` with the issuer's signing key (`sign` in `/keys.json`), for names the rule lists in `sign`. |
 
 `CI_RULES` (configuration, so adding one is a reviewed change):
 
