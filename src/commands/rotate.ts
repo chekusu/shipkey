@@ -4,8 +4,9 @@ import { homedir } from "os";
 import { mkdir, writeFile, rm } from "fs/promises";
 import { getBackend } from "../backends";
 import type { SecretBackend } from "../backends/types";
-import { loadConfig, configuredSecretRefs } from "../config";
-import type { ShipkeyConfig, TargetConfig } from "../config";
+import { loadConfig, configuredSecretRefs, fieldProviders } from "../config";
+import { Ledger } from "../ledger";
+import type { ShipkeyConfig, TargetConfig, RotationConfig } from "../config";
 import { getRotator } from "../rotators";
 import type { Rotator } from "../rotators/types";
 import { TARGETS, syncTarget } from "./sync";
@@ -49,6 +50,8 @@ export interface RotateDeps {
   rotator: Rotator;
   syncAll: (targets: Record<string, TargetConfig>) => Promise<number>;
   log?: (line: string) => void;
+  /** Used instead of the field's `rotation` entry, e.g. for `--manual` on a field that has none. */
+  spec?: RotationConfig;
   /** Where the new value is kept until the backend has it (default ~/.shipkey/recovery). */
   recoveryDir?: string;
 }
@@ -67,7 +70,7 @@ export interface RotateDeps {
  */
 export async function rotateField(config: ShipkeyConfig, field: string, env: string, deps: RotateDeps): Promise<number> {
   const log = deps.log ?? console.log;
-  const spec = config.rotation?.[field];
+  const spec = deps.spec ?? config.rotation?.[field];
   if (!spec) throw new Error(`No rotation configured for ${field} in shipkey.json`);
   const refs = configuredSecretRefs(config, env);
   const ref = refs.get(field);
@@ -133,6 +136,9 @@ export async function rotateField(config: ShipkeyConfig, field: string, env: str
     }
     log(`  ${TICK} old ${field} revoked`);
   }
+  if (result.manualRevoke) {
+    log(`  ! The old ${field} still works. ${result.manualRevoke}.`);
+  }
   return 0;
 }
 
@@ -141,30 +147,43 @@ export const rotateCommand = new Command("rotate")
   .argument("<field>", "field to rotate, e.g. CLOUDFLARE_API_TOKEN")
   .argument("[dir]", "project directory", ".")
   .option("-e, --env <env>", "environment (dev/prod)", "prod")
+  .option("--manual", "you make the new key at the provider and enter it here (for providers without a rotation API)")
   .action(async (field: string, dir: string, opts) => {
     const config = await loadConfig(resolve(dir));
     const backend = getBackend(config.backend);
     if (!(await backend.isAvailable())) {
-      console.error(`Error: ${backend.name} CLI not available.`);
+      console.error(`Error: ${backend.name} CLI not available. Run 'shipkey status' to see what is missing.`);
       process.exit(1);
     }
-    const spec = config.rotation?.[field];
+    const spec: RotationConfig | undefined = opts.manual
+      ? { ...(config.rotation?.[field] ?? {}), rotator: "manual" }
+      : config.rotation?.[field];
     if (!spec) {
-      console.error(`No rotation configured for ${field}. Add it under "rotation" in shipkey.json.`);
+      console.error(
+        `No rotation configured for ${field}. Add it under "rotation" in shipkey.json, or use --manual to enter a new value yourself.`,
+      );
       process.exit(1);
     }
     console.log(`Rotating ${field}...\n`);
+    if (spec.rotator === "manual") {
+      const provider = fieldProviders(config).get(field);
+      const guide = spec.options?.guide_url ?? (provider ? config.providers?.[provider]?.guide_url : undefined);
+      console.log(`  Make a new key${guide ? ` at ${guide}` : " at the provider"}, keep the old one for now, then enter the new one.`);
+    }
     const refMap = configuredSecretRefs(config, opts.env);
+    const ledger = await Ledger.open();
     const code = await rotateField(config, field, opts.env, {
       backend,
+      spec,
       rotator: getRotator(spec.rotator),
       syncAll: async (targets) => {
         let failed = 0;
         for (const [name, targetConfig] of Object.entries(targets)) {
           const target = TARGETS[name];
           if (!target) { console.error(`  ${CROSS} unknown target ${name}`); failed++; continue; }
-          failed += await syncTarget(target, targetConfig, refMap, backend);
+          failed += await syncTarget(target, targetConfig, refMap, backend, { ledger, project: config.project, target: name, env: opts.env });
         }
+        await ledger.save().catch(() => {});
         return failed;
       },
     });

@@ -23,11 +23,13 @@ shipkey 解决所有这些问题。
 # 安装
 curl -fsSL https://shipkey.dev/install.sh | bash
 
-# 扫描项目并启动设置向导
-shipkey setup
+# 找出项目用到的 key，再把它们从 .env 搬进密码管理器
+shipkey scan
+shipkey push --references     # 存入保险库，磁盘上只留 op:// 引用，不留明文
+shipkey status                # 缺什么、哪些只在本地磁盘上、哪些已经过期
 ```
 
-> **提示：** `shipkey setup` 会自动打开一个网页配置向导，连接本地 API 服务，引导你逐步配置每个服务商的密钥并保存到密码管理器（1Password 或 Bitwarden）。
+> **为什么：** key 之所以留在本地 `.env` 里，是因为往密码管理器里一个一个加太麻烦。`shipkey push` 一次全部搬进去；加上 `--references` 再把明文从磁盘上拿掉，编码 agent 和误提交就读不到了。
 
 ### 通过 npm 安装
 
@@ -44,7 +46,7 @@ bun add -d shipkey
 通过 `npx` / `bunx` 运行：
 
 ```bash
-npx shipkey setup
+npx shipkey status
 bunx shipkey pull
 ```
 
@@ -55,7 +57,7 @@ npm 包运行在 [Bun](https://bun.sh) 上（启动行是 `#!/usr/bin/env bun`�
 ```json
 {
   "scripts": {
-    "setup": "shipkey setup",
+    "keys:status": "shipkey status",
     "keys:pull": "shipkey pull",
     "keys:push": "shipkey push"
   }
@@ -66,17 +68,21 @@ npm 包运行在 [Bun](https://bun.sh) 上（启动行是 `#!/usr/bin/env bun`�
 
 ```
 shipkey scan     →  检测 .env 文件、工作流、wrangler 配置
-                    生成 shipkey.json（含 providers 和权限推荐）
+                    生成包含 providers 和权限的 shipkey.json
 
-shipkey setup    →  打开浏览器向导输入 API 密钥
-                    保存到密码管理器 + 按环境写入本地文件
+shipkey push     →  把 .env 里的值搬进密码管理器
+shipkey set      →  单独添加一个 key（输入或管道传入）
 
-shipkey pull     →  从密码管理器恢复所有密钥到本地文件
-                    新电脑数秒就绪
+shipkey status   →  保险库缺什么、哪些只在本地磁盘上、
+                    哪些同步目标还是旧值
 
-shipkey sync     →  推送密钥到 GitHub Actions、Cloudflare Workers
-                    一条命令，所有平台
+shipkey sync     →  把 key 从保险库送到必须存放的地方
+                    （Cloudflare Worker secrets，包括你的 shipkey 网关）
+
+shipkey rotate   →  更换 key，保存，并同步到所有用到它的地方
 ```
+
+CLI 是**运营者**的工具：它能读你的保险库，所以只在你自己的机器上运行，不进 agent 的沙箱。agent 和 CI 通过 [gateway 与 issuer](#给云端-agent-的密钥gateway-与-issuer) 拿短期凭证，而不是你的 key 的副本。
 
 ## 支持的后端
 
@@ -155,22 +161,36 @@ shipkey 会根据环境变量名自动识别 Provider，内置 40+ 个 Provider 
 
 ## 命令
 
-### `shipkey setup [dir]`
+### `shipkey status [dir]`
 
-启动浏览器交互式设置向导。
+查看现状。只显示名字和状态，不显示任何值。
 
 ```bash
-shipkey setup                  # 当前目录，prod 环境
-shipkey setup -e dev           # dev 环境
-shipkey setup --port 3000      # 指定 API 端口
-shipkey setup --no-open        # 不自动打开浏览器
+shipkey status                 # prod
+shipkey status -e dev
+shipkey status --json          # 给脚本用；有待处理的事项时退出码为 1
 ```
 
-向导提供：
-- 每个服务商的分步指南（Cloudflare、AWS、Stripe 等）
-- 根据项目代码自动推断的权限推荐
-- 一键保存到 1Password 或 Bitwarden
-- CLI 状态检查（op/bw、gh、wrangler），附安装指引
+内容包括：
+- 密码管理器的 CLI 和各同步目标的 CLI（`gh`、`wrangler`）是否就绪
+- 配置里有、保险库里还没有的 key
+- 本地 env 文件里**只在本机磁盘上**的 key，或与保险库不一致的 key
+- 带有密钥值却被 git 跟踪、或没被 `.gitignore` 覆盖的 env 文件
+- 每个同步目标：secret 是否存在，是否还是保险库里现在的值（保险库改过之后显示 **stale**）。shipkey 在 `~/.shipkey/synced.json` 里记下上次发送内容的加盐指纹；从别的机器同步的会显示“not known”。
+
+### `shipkey set <FIELD> [dir]`
+
+存入一个 key。值通过不回显的输入或管道传入，绝不作为命令行参数。
+
+```bash
+shipkey set STRIPE_SECRET_KEY              # 提示输入
+pbpaste | shipkey set STRIPE_SECRET_KEY    # 或用管道
+shipkey set MY_KEY --provider Custom -e dev
+```
+
+`shipkey.json` 里还没有的字段会被加进去。
+
+> 浏览器向导 `shipkey setup` 已在 0.4.0 移除：它需要在保险库旁边开一个本地网页服务。`scan`、`push`、`set`、`status` 覆盖了它原来的功能。
 
 ### `shipkey scan [dir]`
 
@@ -199,11 +219,16 @@ shipkey scan --dry-run         # 预览，不写入文件
 shipkey push                   # 推送 prod 环境（默认）
 shipkey push -e dev            # 推送 dev 环境
 shipkey push --vault myteam    # 自定义保险库
+shipkey push --references      # 然后把磁盘上的值换成 op:// 引用
 ```
+
+加上 `--references`（1Password）后，env 文件里每个已推送的值会被替换成它的 `op://` 引用。用 `op run --env-file .env -- <命令>` 运行，命令照常拿到值，文件里不再有密钥。只有和刚存入的值相同的才会被替换，引用也不会被当成值再推回去。
 
 ### `shipkey pull [dir]`
 
 从密码管理器拉取密钥并生成本地 env 文件。
+
+> **对网关能代理的 key 来说是旧用法。** pull 下来的是长期有效、明文落盘的 key。模型和媒体 API 建议让 agent 和本地工具用短期令牌走[网关](#给云端-agent-的密钥gateway-与-issuer)。`pull` 留给网关代理不了的（数据库地址、webhook 密钥等），或者改用 `push --references` 加 `op run`。
 
 ```bash
 shipkey pull                   # 拉取 prod 环境（默认）
@@ -240,8 +265,8 @@ shipkey sync -e dev            # 同步 dev 环境的值（默认 prod）
 目标位置可以写字段名列表（`["NPM_TOKEN"]`），也可以把目标处用的名字映射到某个字段或 `op://` 引用（`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`）。
 
 支持的目标：
-- **GitHub Actions** — 通过 `gh secret set` 设置仓库 secrets
-- **Cloudflare Workers** — 通过 `wrangler secret put` 设置密钥
+- **Cloudflare Workers** — 通过 `wrangler secret put` 设置 secrets。网关的服务商 key 也是这样从保险库进入网关 Worker 的：把它们列在网关的名字下面。
+- **GitHub Actions**（旧用法）— 通过 `gh secret set` 设置仓库 secrets。存进去的 secret 是长期副本；issuer 的 CI 规则可以让工作流不存 secret 就拿到短期凭证。只对 issuer 发不了的 secret 保留这种用法。
 
 设置 `OP_SERVICE_ACCOUNT_TOKEN`（1Password 服务账号）后，shipkey 不需要桌面 App，可在服务器上无人值守运行。服务账号只授权该机器需要的保险库；不要把它放进 AI agent 的容器。
 

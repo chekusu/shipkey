@@ -23,11 +23,13 @@ shipkey がすべて解決します。
 # インストール
 curl -fsSL https://shipkey.dev/install.sh | bash
 
-# プロジェクトをスキャンしてセットアップウィザードを起動
-shipkey setup
+# プロジェクトが使うキーを見つけ、.env からパスワードマネージャーへ移す
+shipkey scan
+shipkey push --references     # 保管庫に保存し、ディスクには値の代わりに op:// 参照を残す
+shipkey status                # 足りないもの、このディスクにしかないもの、古くなったもの
 ```
 
-> **ヒント：** `shipkey setup` を実行すると、ローカル API サーバーに接続されたウェブウィザードが自動的に開き、各プロバイダのキー設定をパスワードマネージャー（1Password または Bitwarden）と連携してステップバイステップでガイドします。
+> **なぜ：** キーがローカルの `.env` に残るのは、パスワードマネージャーに一つずつ追加するのが面倒だからです。`shipkey push` は全部を一度に移します。`--references` を付けると平文もディスクから消え、コーディングエージェントや誤コミットから読めなくなります。
 
 ### npm でインストール
 
@@ -44,7 +46,7 @@ bun add -d shipkey
 `npx` / `bunx` で実行：
 
 ```bash
-npx shipkey setup
+npx shipkey status
 bunx shipkey pull
 ```
 
@@ -55,7 +57,7 @@ npm パッケージは [Bun](https://bun.sh) で動きます（起動行は `#!/
 ```json
 {
   "scripts": {
-    "setup": "shipkey setup",
+    "keys:status": "shipkey status",
     "keys:pull": "shipkey pull",
     "keys:push": "shipkey push"
   }
@@ -66,17 +68,21 @@ npm パッケージは [Bun](https://bun.sh) で動きます（起動行は `#!/
 
 ```
 shipkey scan     →  .env ファイル、ワークフロー、wrangler 設定を検出
-                    providers と権限推奨を含む shipkey.json を生成
+                    providers と権限を含む shipkey.json を生成
 
-shipkey setup    →  ブラウザウィザードで API キーを入力
-                    パスワードマネージャー + 環境別ローカルファイルに保存
+shipkey push     →  .env の値をパスワードマネージャーへ移す
+shipkey set      →  キーを一つ追加（入力またはパイプ）
 
-shipkey pull     →  パスワードマネージャーからすべてのキーをローカルファイルに復元
-                    新しいマシンが数秒で準備完了
+shipkey status   →  保管庫に足りないもの、このディスクにしかないもの、
+                    古い値のままの同期先
 
-shipkey sync     →  GitHub Actions、Cloudflare Workers にシークレットを送信
-                    1コマンドですべてのプラットフォームに
+shipkey sync     →  保管庫から、キーが置かれるべき場所へ送る
+                    （Cloudflare Worker secrets。shipkey ゲートウェイを含む）
+
+shipkey rotate   →  キーを入れ替え、保存し、使われている場所すべてに同期
 ```
+
+CLI は**運用者**の道具です。保管庫を読めるので、自分のマシンでだけ動かし、エージェントのサンドボックスには入れません。エージェントと CI は、キーの写しではなく [gateway と issuer](#クラウドエージェント向けの鍵gateway-と-issuer) から短命な認証情報を受け取ります。
 
 ## 対応バックエンド
 
@@ -155,22 +161,36 @@ shipkeyは環境変数名からプロバイダーを自動検出します。40�
 
 ## コマンド
 
-### `shipkey setup [dir]`
+### `shipkey status [dir]`
 
-ブラウザベースのインタラクティブセットアップウィザードを起動。
+現状を表示します。名前と状態だけで、値は出しません。
 
 ```bash
-shipkey setup                  # カレントディレクトリ、prod 環境
-shipkey setup -e dev           # dev 環境
-shipkey setup --port 3000      # API ポートを指定
-shipkey setup --no-open        # ブラウザを自動で開かない
+shipkey status                 # prod
+shipkey status -e dev
+shipkey status --json          # スクリプト用。対応が必要なとき終了コード 1
 ```
 
-ウィザードの機能：
-- 各プロバイダのステップバイステップガイド（Cloudflare、AWS、Stripe など）
-- プロジェクトコードから自動推論された権限の推奨
-- ワンクリックで 1Password または Bitwarden に保存
-- CLI ステータスチェック（op/bw、gh、wrangler）とインストール手順
+表示するもの：
+- パスワードマネージャーの CLI と各同期先の CLI（`gh`、`wrangler`）が使えるか
+- 設定にあって保管庫にまだないキー
+- ローカルの env ファイルにあって**このディスクにしかない**キー、保管庫と値が違うキー
+- 値を含むのに git に追跡されている、または `.gitignore` に入っていない env ファイル
+- 同期先ごと：シークレットがあるか、保管庫の現在の値のままか（保管庫が変わると **stale**）。shipkey は最後に送った値のソルト付き指紋を `~/.shipkey/synced.json` に覚えています。別のマシンから同期したものは「not known」と表示されます。
+
+### `shipkey set <FIELD> [dir]`
+
+キーを一つ保存します。値はエコーなしの入力かパイプで渡し、コマンドライン引数にはしません。
+
+```bash
+shipkey set STRIPE_SECRET_KEY              # 入力を求める
+pbpaste | shipkey set STRIPE_SECRET_KEY    # またはパイプ
+shipkey set MY_KEY --provider Custom -e dev
+```
+
+`shipkey.json` にまだないフィールドは追加されます。
+
+> ブラウザウィザード `shipkey setup` は 0.4.0 で削除しました。保管庫の隣にローカルのウェブサーバーを立てる必要があったためです。`scan`、`push`、`set`、`status` が同じ役割を果たします。
 
 ### `shipkey scan [dir]`
 
@@ -199,11 +219,16 @@ shipkey scan --dry-run         # プレビューのみ（書き込みなし）
 shipkey push                   # prod 環境をプッシュ（デフォルト）
 shipkey push -e dev            # dev 環境をプッシュ
 shipkey push --vault myteam    # カスタム保管庫
+shipkey push --references      # その後ディスク上の値を op:// 参照に置き換える
 ```
+
+`--references`（1Password）を付けると、push した値は env ファイルの中で `op://` 参照に置き換わります。`op run --env-file .env -- <コマンド>` で実行すればコマンドは値を受け取り、ファイルにシークレットは残りません。保存した値と同じものだけを置き換え、参照が値として push し直されることはありません。
 
 ### `shipkey pull [dir]`
 
 パスワードマネージャーからシークレットを取得してローカル env ファイルを生成。
+
+> **ゲートウェイが扱えるキーには旧方式です。** pull したキーは、ディスク上の平文で長命なシークレットです。モデルやメディアの API は、エージェントやローカルのツールから短命なトークンで[ゲートウェイ](#クラウドエージェント向けの鍵gateway-と-issuer)経由で呼んでください。`pull` はゲートウェイが扱えないもの（データベース URL、webhook シークレットなど）に使うか、`push --references` と `op run` に切り替えてください。
 
 ```bash
 shipkey pull                   # prod 環境を取得（デフォルト）
@@ -240,8 +265,8 @@ shipkey sync -e dev            # dev 環境の値を同期（既定は prod）
 同期先にはフィールド名のリスト（`["NPM_TOKEN"]`）か、同期先で使う名前からフィールドまたは `op://` 参照への対応（`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`）を書けます。
 
 対応ターゲット：
-- **GitHub Actions** — `gh secret set` でリポジトリシークレットを設定
-- **Cloudflare Workers** — `wrangler secret put` でシークレットを設定
+- **Cloudflare Workers** — `wrangler secret put` でシークレットを設定。ゲートウェイのプロバイダーキーも、ゲートウェイの名前の下に並べればこの方法で保管庫から Worker に入ります。
+- **GitHub Actions**（旧方式）— `gh secret set` でリポジトリシークレットを設定。保存したシークレットは長命な写しです。issuer の CI ルールなら、保存なしでワークフローに短命な認証情報を渡せます。issuer が発行できないものにだけ使ってください。
 
 ### `shipkey list [dir]`
 

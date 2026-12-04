@@ -74,4 +74,16 @@ export class GitHubTarget implements SyncTarget {
 
     return result;
   }
+
+  async listSecrets(repo: string): Promise<string[] | null> {
+    try {
+      const proc = Bun.spawn(["gh", "secret", "list", "--repo", repo, "--json", "name"], { stdout: "pipe", stderr: "pipe" });
+      const stdout = await new Response(proc.stdout).text();
+      if ((await proc.exited) !== 0) return null;
+      const parsed = JSON.parse(stdout);
+      return Array.isArray(parsed) ? parsed.map((s: { name?: string }) => s.name).filter((n): n is string => !!n) : null;
+    } catch {
+      return null;
+    }
+  }
 }
