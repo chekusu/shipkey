@@ -329,6 +329,10 @@ describe("deploy approvals", () => {
     expect(refused.status).toBe(403);
     expect(refused.data.error).toBe("approval_rejected");
     expect((await decide(asked.data.approval, "approve")).status).toBe(409);
+    // Cleanup never forgets a rejection.
+    now += 120 * 86_400_000;
+    await worker.scheduled({}, env(gated()));
+    expect((await ask()).data.error).toBe("approval_rejected");
 
     const other = await ask({ sha: SHA2 });
     now += 25 * 3_600_000;
@@ -374,6 +378,9 @@ describe("deploy approvals", () => {
     const res = await worker.fetch(new Request("https://keys.test/deploy"), env());
     expect(res.status).toBe(200);
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
-    expect(await res.text()).toContain("/ci/approvals/");
+    const html = await res.text();
+    expect(html).toContain("/ci/approvals/");
+    // Deployed tree against asked tree (two dots), not from their merge base.
+    expect(html).toContain('d.previousSha + ".." + d.sha');
   });
 });

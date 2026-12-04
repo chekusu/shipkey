@@ -103,6 +103,8 @@ async function sign(options) {
   };
 }
 
+// The "changes" link is a two-dot comparison: the deployed tree against the asked one, so a rollback or a rewritten
+// branch shows what it removes (three dots would compare from the merge base and could show nothing).
 // Links go to github.com only, built from the repository and commit GitHub's OIDC token named (never from text a
 // requester chose), and open in a new tab without a referrer.
 const GH = /^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/;
@@ -151,7 +153,7 @@ function render() {
     [t("k_repo"), d.repository],
     [t("k_ref"), d.ref],
     [t("k_commit"), lines(el("span", "mono", d.sha), repo ? link(repo + "/commit/" + d.sha, t("see_commit")) : null)],
-    [t("k_changes"), repo && d.previousSha ? link(repo + "/compare/" + d.previousSha + "..." + d.sha, t("see_compare", { sha: d.previousSha.slice(0, 7) })) : el("span", "muted", t("first_deploy"))],
+    [t("k_changes"), repo && d.previousSha ? link(repo + "/compare/" + d.previousSha + ".." + d.sha, t("see_compare", { sha: d.previousSha.slice(0, 7) })) : el("span", "muted", t("first_deploy"))],
     [t("k_workflow"), d.workflow],
     [t("k_run"), repo && /^[0-9]+$/.test(d.runId) ? link(repo + "/actions/runs/" + d.runId, t("see_run")) : d.runId],
     [t("k_actor"), d.actor],

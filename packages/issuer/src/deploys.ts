@@ -314,7 +314,8 @@ export class Deploys {
 
   async sweep(): Promise<void> {
     await this.lapse();
-    // Decided and lapsed asks are kept three months (the last used one gives the next ask its "what changed").
-    await this.db.prepare("DELETE FROM ci_approvals WHERE status IN ('lapsed', 'rejected') AND created_at <= ?").bind(this.now() - 90 * 86_400_000).run();
+    // Lapsed asks go after three months. Rejections stay: they are what keeps a rejected commit from asking again.
+    // Used ones stay too (the last gives the next ask its "what changed").
+    await this.db.prepare("DELETE FROM ci_approvals WHERE status = 'lapsed' AND created_at <= ?").bind(this.now() - 90 * 86_400_000).run();
   }
 }
