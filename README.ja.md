@@ -375,6 +375,24 @@ Cloudflare アカウント、[Wrangler](https://developers.cloudflare.com/worker
 すべての設定項目、トークン形式、既知の制限（例：開いた WebSocket は再検証されない、発行済みの JWT は期限前に
 取り消せない）は、それぞれの README に記載されています。
 
+### エージェント用プラグイン
+
+[プラグイン](plugins/shipkey/README.md)を入れると、コーディングエージェントがあなた自身のデプロイを使います。issuer にグラントを
+申請し、確認コードと承認リンク、QR コードを表示します（リンクはスマートフォンで
+[shipkey アプリ](https://github.com/chekusu/shipkey-ios)を開きます）。パスキーで承認すると、エージェントのコマンドは gateway
+経由で実行されます。デプロイが「Waiting for a passkey approval」で止まったときも、そのリンクを渡します。本物のキーが
+エージェントの環境に入ることはありません。
+
+```
+/plugin install shipkey --marketplace chekusu/shipkey         # Claude Code 2.1.275 以降
+/plugin marketplace add chekusu/shipkey                       # それ以前：続けて /plugin install shipkey@shipkey
+codex plugin marketplace add chekusu/shipkey                  # Codex：続けて codex plugin add shipkey@shipkey
+gemini extensions install https://github.com/chekusu/shipkey  # Gemini CLI
+```
+
+インストール後、issuer のアドレスをエージェントに伝えてください。ほかのエージェントはスクリプトを直接実行できます：
+`node plugins/shipkey/skills/shipkey/shipkey-agent.mjs --help`。
+
 ## 必要な環境
 
 - [Bun](https://bun.sh) ランタイム

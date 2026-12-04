@@ -1,5 +1,5 @@
 node_modules/
 dist/
-shipkey
+/shipkey
 *.log
 .DS_Store
