@@ -8,7 +8,8 @@
 //   "read": { "keys": { "<service>": ["NAME", ...] } },   // values handed out in plaintext (GET /services/<service>/env)
 //   "gateway": { "providers": ["openai", ...] },          // a gateway token for these providers
 //   "jwt": { "audiences": ["registry.example.com"] },     // an EdDSA JWT for services that trust this issuer
-//   "cloudflare": [...], "tailscale": {...}               // reserved for credential minters (not issued yet)
+//   "cloudflare": [...], "tailscale": {...}               // minted credentials (README)
+//   "seal": { "names": ["browser-profile"] }               // a stable encryption key per name (derived, never stored)
 // }
 
 import { sha256b64 } from "./crypto";
@@ -28,6 +29,7 @@ export interface Manifest {
   tailscale?: { tags: string[] };
   jwt?: { audiences: string[] };
   gateway?: { providers: string[] };
+  seal?: { names: string[] };
 }
 
 export class ManifestError extends Error {}
@@ -86,6 +88,9 @@ export function normalizeManifest(input: unknown): Manifest {
   const providers = names(o.gateway?.providers, "gateway.providers");
   if (providers.some((name) => !/^[a-z0-9][a-z0-9-]{0,40}$/.test(name))) fail("gateway.providers must be provider names");
   if (o.gateway && !providers.length) fail("gateway needs at least one provider");
+  const seals = names(o.seal?.names, "seal.names");
+  if (seals.some((name) => !SERVICE.test(name))) fail("seal.names must be lowercase names");
+  if (o.seal && !seals.length) fail("seal needs at least one name");
   return {
     version: 1,
     tokenHours: hours,
@@ -95,7 +100,8 @@ export function normalizeManifest(input: unknown): Manifest {
     // Left out when unused, so adding a section later does not change the hash of manifests without it.
     ...(tags.length ? { tailscale: { tags } } : {}),
     ...(audiences.length ? { jwt: { audiences } } : {}),
-    ...(providers.length ? { gateway: { providers } } : {})
+    ...(providers.length ? { gateway: { providers } } : {}),
+    ...(seals.length ? { seal: { names: seals } } : {})
   };
 }
 
