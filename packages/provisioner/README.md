@@ -34,6 +34,33 @@ GET  /provision/requests/<id>   -> {"status": "pending" | "approved" | "rejected
 
 `worker` defaults to `product`, `secretName` to `GATEWAY_TOKEN`, `days` to `MAX_DAYS`. A request lapses after 24 hours.
 
+## An iOS app (optional)
+
+A request may carry an `apple` block instead of, or as well as, `providers`. After the approval the provisioner makes
+what an iOS app needs before its first TestFlight build, with its own App Store Connect key (`ASC_*`):
+
+```
+POST /provision/requests
+{"product": "acme-app", "providers": [], "apple": {
+  "bundleId": "com.acme.app", "name": "Acme", "sku": "com.acme.app", "locale": "en-US", "group": "Internal",
+  "hayabuild": {"id": "acme-app-ios", "repo": "acme/app", "project": "Acme.xcodeproj", "scheme": "Acme", "teamId": "ABCDE12345",
+                "prepare": "xcodegen generate", "releasePaths": ["App/**", "project.yml"]}}}
+```
+
+1. Registers the bundle ID.
+2. Looks for the app record. **Apple has no API that creates one**, so the setup waits for it: the asker creates it
+   (for example from a browser session already signed in to App Store Connect) and calls `POST /requests/<id>/retry`.
+   `GET /requests/<id>` shows `apple.appRecord` with the fields to fill in while it waits. If it is still missing after
+   a retry, the owner gets one mail with a link.
+3. Creates the internal TestFlight group (all builds) and adds the testers (`APPLE_TESTERS`, or every Admin and the
+   Account Holder of the team). Without a group an upload succeeds and nobody sees the build.
+4. With `hayabuild`, registers the app with Hayabuild (`PUT /ci/operator/release-apps/<id>`), agent uploads and a
+   TestFlight upload on every merge on. A missing route or token waits.
+
+Every step looks first and only adds what is missing. What waits is tried again on every cron run (30 minutes) for
+14 days; the owner gets a mail when it is done or gives up. The block is part of the approved plan (and of the passkey
+challenge); a plan without one hashes as before.
+
 ## Approving
 
 The notice links to the approval page with the check code in the URL fragment. The page shows the plan (product,
@@ -63,6 +90,10 @@ or merge it into the issuer's list with the issuer's `REVOCATION_UPSTREAMS`, so 
 | `NOTIFY_EMAIL_TOKEN`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_TO` | Approval notices through Cloudflare Email Sending. |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The page follows the browser's language and has a switch. |
 | `PROVISION_SIGNING_KEY` | Ed25519 private key, PKCS#8 (secret). Its public key is at `/jwks.json`. |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY` | App Store Connect API key, Admin or App Manager (the `.p8` is a secret). Without it `apple` requests cannot be approved. |
+| `ASC_API` | Default `https://api.appstoreconnect.apple.com`. |
+| `APPLE_TEAM_ID`, `APPLE_TESTERS` | Default team of a release app; internal testers (emails of team users). |
+| `HAYABUILD_API`, `HAYABUILD_OPERATOR_TOKEN`, `HAYABUILD_USER_ID`, `HAYABUILD_ASC_KEY` | Where release apps are registered, the operator token (secret), for whom, and with which of Hayabuild's keys (default `chekusu`). |
 
 ## Deploy
 
