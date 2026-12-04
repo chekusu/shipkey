@@ -1,6 +1,7 @@
-// The grant manifest: what every grant gives. One manifest for all environments, so they all hold the same
-// permissions. An approval signs the manifest's hash: a changed manifest needs a new approval, and a renewal is
-// only automatic while the manifest is the one that was approved.
+// The grant manifest: what a grant gives. One manifest for all environments, so they all hold the same permissions,
+// unless it has profiles: named manifests of their own, for environments that need more or less than the others. An
+// approval signs the hash of the manifest it is for: a changed manifest needs a new approval, and a renewal is only
+// automatic while the manifest is the one that was approved. Changing one profile leaves the others' approvals alone.
 //
 // {
 //   "tokenHours": 12,                 // how long one grant's credentials live (1-72)
@@ -13,6 +14,7 @@
 //             "keys": [{ "name": "browser-profile", "version": 2,          // ... with a version: raising it rotates the key
 //                        "previous": [{ "version": 1, "until": "2027-01-10" }],   // older ones, to open old data until a date
 //                        "scope": "env" }] }                                // "env": each environment gets its own key
+//   "profiles": { "browser": { ...a whole manifest... } }  // what a request with {"profile": "browser"} is for
 // }
 
 import { sha256b64 } from "./crypto";
@@ -44,6 +46,8 @@ export interface SealKeySpec {
 }
 
 export class ManifestError extends Error {}
+// The profile asked for is not in the manifest (any more).
+export class ProfileError extends ManifestError {}
 
 function fail(message: string): never {
   throw new ManifestError(`manifest: ${message}`);
@@ -166,6 +170,40 @@ export function normalizeManifest(input: unknown): Manifest {
   };
 }
 
-export async function manifestHash(manifest: Manifest): Promise<string> {
-  return sha256b64(JSON.stringify(normalizeManifest(manifest)));
+export const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,40}$/;
+
+function manifestObject(input: unknown): Record<string, any> {
+  let m = input;
+  if (typeof m === "string") {
+    try { m = JSON.parse(m); } catch { fail("not JSON"); }
+  }
+  if (!m || typeof m !== "object" || Array.isArray(m)) fail("not an object");
+  return m as Record<string, any>;
+}
+
+// The profiles a manifest names (besides itself, the profile "").
+export function profileNames(input: unknown): string[] {
+  const profiles = manifestObject(input).profiles;
+  if (profiles === undefined || profiles === null) return [];
+  if (typeof profiles !== "object" || Array.isArray(profiles)) fail("profiles must be an object");
+  const names = Object.keys(profiles);
+  for (const name of names) if (!PROFILE_NAME.test(name)) fail(`profiles: "${name}" is not a profile name`);
+  return names.sort();
+}
+
+// The manifest of a profile: "" is the manifest itself; a name, the whole manifest under profiles.<name> (nothing is
+// inherited, so what a profile gives is all in one place).
+export function profileManifest(input: unknown, profile = ""): Manifest {
+  if (!profile) return normalizeManifest(input);
+  const o = manifestObject(input);
+  if (!PROFILE_NAME.test(profile) || !profileNames(o).includes(profile)) throw new ProfileError(`manifest: no profile "${profile.slice(0, 41)}"`);
+  if (o.profiles[profile]?.profiles !== undefined) fail(`profiles.${profile} cannot have profiles of its own`);
+  return normalizeManifest(o.profiles[profile]);
+}
+
+// What an approval signs. For a profile the name is part of it, so an approval for one profile is never one for
+// another that happens to give the same; the manifest itself (profile "") hashes as it always did.
+export async function manifestHash(manifest: Manifest, profile = ""): Promise<string> {
+  const text = JSON.stringify(normalizeManifest(manifest));
+  return sha256b64(profile ? `profile:${profile}\n${text}` : text);
 }

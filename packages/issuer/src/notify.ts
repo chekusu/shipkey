@@ -36,20 +36,25 @@ export function approvalLink(approveUrl: string, code: string): string {
   }
 }
 
+export const ENROLLED_REASON = "it came with an enrolment code you made";
+
 const REASONS_ZH: Record<string, string> = {
   "its approval window is over or the manifest changed": "批准的有效期过了，或者授予的权限变了",
-  "its grant cannot be renewed without a new approval": "它的授权不重新批准就续不了期"
+  "its grant cannot be renewed without a new approval": "它的授权不重新批准就续不了期",
+  [ENROLLED_REASON]: "它带着你生成的登记码"
 };
 
 export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en") {
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
   const reason = zh ? REASONS_ZH[notice.reason] ?? notice.reason : notice.reason;
+  // A new environment that came with an enrolment code was never approved before.
+  const fresh = notice.reason === ENROLLED_REASON;
   const parts: MailParts = zh ? {
-    preheader: `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
+    preheader: fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: "授权申请",
     title: `${notice.env} 申请授权`,
-    intro: `一个你之前批准过的环境又来申请了：${reason}。打开申请，用 passkey 批准。`,
+    intro: fresh ? `一个新环境来申请授权：${reason}。打开申请，用 passkey 批准。` : `一个你之前批准过的环境又来申请了：${reason}。打开申请，用 passkey 批准。`,
     rows: [["环境", notice.env], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
@@ -57,10 +62,10 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     outro: "没在等这个申请？不用理它：你不批准就什么都不会发出去，申请过一段时间会自己失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
   } : {
-    preheader: `${notice.env} asks for a grant again (${reason}). One passkey touch to approve.`,
+    preheader: `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
     eyebrow: "grant request",
     title: `${notice.env} asks for a grant`,
-    intro: `An environment you approved before asks again: ${reason}. Open the request and approve it with your passkey.`,
+    intro: `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
     rows: [["Environment", notice.env], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
