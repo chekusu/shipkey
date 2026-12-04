@@ -1,0 +1,363 @@
+// Paired devices: the approval app on the owner's phone (chekusu/shipkey-ios).
+//
+//   POST {base}/devices/pair/options     {"publicKey", "name"}: WebAuthn options whose challenge names the device's key
+//   POST {base}/devices/pair             {"publicKey", "name", "credential"}: an approver's passkey pairs the device
+//   POST {base}/devices/<id>/remove[/options]   an approver's passkey removes a device (a lost phone)
+//   POST {base}/app/inbox                signed by the device: what waits for an approval; also reports its push token
+//   POST {base}/app/unpair               signed by the device: forget this device
+//   GET  {base}/pair                     the pairing page (pair-page.ts)
+//
+// What a device may do: list the requests that are also mailed (with their check codes, as the mail has them), list
+// the deploy approvals that wait, and receive a push when one arrives. It cannot approve: every decision still needs
+// an approver's passkey signature over the request itself. So a stolen device key shows what waits and nothing more,
+// and an approver removes the device.
+//
+// A device signs each /app request with its key (ECDSA P-256, SHA-256, DER) over
+//   "shipkey-app:v1\n<METHOD>\n<path>\n<x-shipkey-time>\n<base64url SHA-256 of the body>"
+// and sends x-shipkey-device, x-shipkey-time (unix ms, within five minutes) and x-shipkey-signature (base64url).
+//
+// Pushes go to APNs with a provider token (APNS_KEY, APNS_KEY_ID; the team is the app id's prefix). A push names
+// the request and holds no check code and no secret; the app reads the inbox to show it.
+
+import { b64urlDecode, b64urlEncode, randomB64, sha256, sha256b64 } from "./crypto";
+import type { D1Database } from "./db";
+import { HttpError } from "./grants";
+import { type Approver, AssertionError, type AssertionCredential, clientDataOf, derToRaw, verifyAssertion } from "./webauthn";
+
+const CHALLENGE_TTL_MS = 5 * 60_000;
+const CLOCK_SKEW_MS = 5 * 60_000;
+const MAX_DEVICES = 20;
+const DAY = 86_400_000;
+
+export interface PushKey {
+  key: string;      // the .p8 from Apple (PKCS#8 PEM)
+  keyId: string;
+  host?: string;    // tests
+}
+
+export interface DevicesConfig {
+  db: D1Database;
+  approvers: Approver[];
+  rpId: string;
+  origin: string;
+  apps: string[];                 // "<team id>.<bundle id>": the apps whose devices may register a push token
+  push?: PushKey | null;
+  knownTtlMs?: number;            // how long a known environment's request waits (as the issuer's)
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+export interface DeviceRow {
+  id: string;
+  name: string;
+  public_key: string;
+  paired_by: string;
+  created_at: number;
+  last_seen_at: number | null;
+  push_token: string | null;
+  push_environment: string | null;
+  bundle_id: string | null;
+}
+
+// What a push says. The app has the words (loc keys), so each phone shows them in its own language.
+export interface PushNote {
+  kind: "grant" | "deploy";
+  id: string;
+  subject: string;                // the environment, or the rule
+  detail: string;                 // the note, or the repository and commit
+  urgent?: boolean;               // a CI run is waiting
+}
+
+const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Date(ms).toISOString() : null);
+
+// What a passkey signs to pair or remove a device: the action, the device's key (its hash), its name and a one-time
+// nonce. Its own prefix, so it can stand in for no grant or deploy challenge.
+export function deviceChallenge(action: "pair" | "remove", keyHash: string, name: string, nonce: string): Promise<string> {
+  return sha256b64(`shipkey-issuer:device:v1\n${action}\n${keyHash}\n${name}\n${nonce}`);
+}
+
+export async function deviceId(publicKey: string): Promise<string> {
+  const hash = await sha256(b64urlDecode(publicKey));
+  return `dv-${[...hash.subarray(0, 10)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function cleanName(value: unknown): string {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 60);
+}
+
+async function importDeviceKey(publicKey: string): Promise<CryptoKey> {
+  try {
+    const spki = b64urlDecode(publicKey);
+    if (spki.length !== 91) throw new Error("not a P-256 key");
+    return await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  } catch {
+    throw new HttpError(400, "device_key_invalid", "The device key must be a P-256 public key (SPKI, base64url)");
+  }
+}
+
+const providerTokens = new Map<string, { token: string; at: number }>();
+
+// Apple's provider token: an ES256 JWT, good for an hour; made again after 40 minutes.
+async function providerToken(push: PushKey, team: string, now: number): Promise<string> {
+  const cacheKey = `${push.keyId}:${team}`;
+  const cached = providerTokens.get(cacheKey);
+  if (cached && now - cached.at < 40 * 60_000) return cached.token;
+  const der = Uint8Array.from(atob(push.key.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const part = (value: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(value)));
+  const head = `${part({ alg: "ES256", kid: push.keyId })}.${part({ iss: team, iat: Math.floor(now / 1000) })}`;
+  const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(head));
+  const token = `${head}.${b64urlEncode(signature)}`;
+  providerTokens.set(cacheKey, { token, at: now });
+  return token;
+}
+
+export function pushPayload(note: PushNote) {
+  return {
+    aps: {
+      alert: {
+        "title-loc-key": note.kind === "deploy" ? "push.deploy.title" : "push.grant.title",
+        "title-loc-args": [note.subject],
+        "loc-key": note.detail ? "push.body.detail" : note.kind === "deploy" ? "push.deploy.body" : "push.grant.body",
+        "loc-args": note.detail ? [note.detail] : []
+      },
+      sound: "default",
+      "thread-id": note.kind,
+      ...(note.urgent ? { "interruption-level": "time-sensitive" } : {})
+    },
+    shipkey: { kind: note.kind, id: note.id }
+  };
+}
+
+export class Devices {
+  private readonly db: D1Database;
+  private readonly now: () => number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(private readonly config: DevicesConfig) {
+    this.db = config.db;
+    this.now = config.now ?? Date.now;
+    this.fetchImpl = config.fetchImpl ?? (((...args: Parameters<typeof fetch>) => fetch(...args)) as typeof fetch);
+  }
+
+  private view(row: DeviceRow, self?: string) {
+    return {
+      id: row.id,
+      name: row.name,
+      pairedBy: row.paired_by,
+      createdAt: iso(row.created_at),
+      lastSeenAt: iso(row.last_seen_at),
+      push: Boolean(row.push_token),
+      ...(self ? { current: row.id === self } : {})
+    };
+  }
+
+  private async options(action: "pair" | "remove", publicKey: string, name: string, target: string) {
+    if (!this.config.approvers.length) throw new HttpError(503, "no_approvers", "No approvers are configured");
+    const now = this.now();
+    const nonce = randomB64(32);
+    const challenge = await deviceChallenge(action, await sha256b64(b64urlDecode(publicKey)), name, nonce);
+    await this.db.batch([
+      this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),
+      this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(challenge, nonce, `device-${action}`, target, now + CHALLENGE_TTL_MS)
+    ]);
+    return {
+      publicKey: {
+        challenge,
+        rpId: this.config.rpId,
+        timeout: CHALLENGE_TTL_MS,
+        userVerification: "required",
+        allowCredentials: this.config.approvers.map((approver) => ({ type: "public-key", id: approver.id }))
+      }
+    };
+  }
+
+  // The signed assertion for a device action. The challenge is used up whether or not the signature verifies.
+  private async approved(action: "pair" | "remove", publicKey: string, name: string, target: string, credential: AssertionCredential): Promise<Approver> {
+    let signed: string;
+    try {
+      signed = String(clientDataOf(credential).challenge ?? "");
+    } catch (err) {
+      throw new HttpError(400, "passkey_invalid", (err as Error).message);
+    }
+    const pending = await this.db.prepare(
+      "DELETE FROM challenges WHERE challenge = ? AND action = ? AND grant_id = ? AND expires_at > ? RETURNING nonce"
+    ).bind(signed, `device-${action}`, target, this.now()).first<{ nonce: string }>();
+    if (!pending) throw new HttpError(400, "challenge_invalid", "Ask for a new passkey challenge");
+    try {
+      return await verifyAssertion({
+        credential,
+        challenge: await deviceChallenge(action, await sha256b64(b64urlDecode(publicKey)), name, pending.nonce),
+        rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers
+      });
+    } catch (err) {
+      if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
+      throw err;
+    }
+  }
+
+  async pairOptions(body: { publicKey?: unknown; name?: unknown }) {
+    const publicKey = String(body?.publicKey ?? "");
+    await importDeviceKey(publicKey);
+    const id = await deviceId(publicKey);
+    return { device: { id, name: cleanName(body?.name) }, ...(await this.options("pair", publicKey, cleanName(body?.name), id)) };
+  }
+
+  async pair(body: { publicKey?: unknown; name?: unknown; credential?: AssertionCredential }) {
+    const publicKey = String(body?.publicKey ?? "");
+    await importDeviceKey(publicKey);
+    const name = cleanName(body?.name);
+    const id = await deviceId(publicKey);
+    const approver = await this.approved("pair", publicKey, name, id, body?.credential ?? {});
+    const now = this.now();
+    const count = await this.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE id <> ?").bind(id).first<{ n: number }>();
+    if (Number(count?.n ?? 0) >= MAX_DEVICES) throw new HttpError(409, "too_many_devices", "Remove a device before pairing another");
+    await this.db.prepare(
+      `INSERT INTO devices (id, name, public_key, paired_by, created_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, paired_by = excluded.paired_by`
+    ).bind(id, name, publicKey, approver.name ?? approver.id, now).run();
+    console.log(JSON.stringify({ event: "device_paired", device: id, by: approver.name ?? approver.id }));
+    return { device: this.view((await this.row(id))!) };
+  }
+
+  private row(id: string): Promise<DeviceRow | null> {
+    return this.db.prepare("SELECT * FROM devices WHERE id = ?").bind(id).first<DeviceRow>();
+  }
+
+  async removeOptions(id: string) {
+    const row = await this.row(id);
+    if (!row) throw new HttpError(404, "device_unknown", "No such device");
+    return this.options("remove", row.public_key, row.name, id);
+  }
+
+  async remove(id: string, body: { credential?: AssertionCredential }) {
+    const row = await this.row(id);
+    if (!row) throw new HttpError(404, "device_unknown", "No such device");
+    const approver = await this.approved("remove", row.public_key, row.name, id, body?.credential ?? {});
+    await this.db.prepare("DELETE FROM devices WHERE id = ?").bind(id).run();
+    console.log(JSON.stringify({ event: "device_removed", device: id, by: approver.name ?? approver.id }));
+    return { removed: id };
+  }
+
+  // The device a signed /app request comes from. `text` is the body exactly as it was sent.
+  async authenticate(request: Request, text: string): Promise<DeviceRow> {
+    const refuse = () => new HttpError(401, "device_unauthorized", "This request is not signed by a paired device");
+    const id = request.headers.get("x-shipkey-device") ?? "";
+    const time = request.headers.get("x-shipkey-time") ?? "";
+    const signature = request.headers.get("x-shipkey-signature") ?? "";
+    if (!/^dv-[0-9a-f]{20}$/.test(id) || !/^\d{13}$/.test(time) || !signature) throw refuse();
+    if (Math.abs(this.now() - Number(time)) > CLOCK_SKEW_MS) throw new HttpError(401, "device_clock", "The request's time is too far from the server's");
+    const row = await this.row(id);
+    if (!row) throw refuse();
+    const message = `shipkey-app:v1\n${request.method}\n${new URL(request.url).pathname}\n${time}\n${await sha256b64(text)}`;
+    let ok = false;
+    try {
+      const key = await importDeviceKey(row.public_key);
+      ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, derToRaw(b64urlDecode(signature)), new TextEncoder().encode(message));
+    } catch {
+      ok = false;
+    }
+    if (!ok) throw refuse();
+    return row;
+  }
+
+  // What waits for the owner, for a paired device: the grant requests that are mailed (never a stranger's), with
+  // their check codes, and the deploy approvals. The call also keeps the device's push token current.
+  async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown }) {
+    const now = this.now();
+    const sets = ["last_seen_at = ?"];
+    const values: unknown[] = [now];
+    if (body?.pushToken !== undefined) {
+      const token = body.pushToken === null ? null : String(body.pushToken).toLowerCase();
+      if (token !== null) {
+        if (!/^[0-9a-f]{64,200}$/.test(token)) throw new HttpError(400, "push_token_invalid", "The push token must be the APNs device token in hex");
+        const bundle = String(body?.bundleId ?? "");
+        if (!this.config.apps.some((app) => app.slice(app.indexOf(".") + 1) === bundle)) {
+          throw new HttpError(403, "app_not_named", "This deployment does not name that app (APPLE_APP_IDS)");
+        }
+        sets.push("push_token = ?", "push_environment = ?", "bundle_id = ?");
+        values.push(token, body?.pushEnvironment === "development" ? "development" : "production", bundle);
+      } else {
+        sets.push("push_token = NULL", "push_environment = NULL", "bundle_id = NULL");
+      }
+    }
+    await this.db.prepare(`UPDATE devices SET ${sets.join(", ")} WHERE id = ?`).bind(...values, device.id).run();
+    const [grants, deploys, devices] = await Promise.all([
+      this.db.prepare(
+        `SELECT id, env, note, code, profile, requested_from, created_at, enrolled FROM grants
+         WHERE status = 'pending' AND (anonymous = 0 OR enrolled = 1) AND created_at > ? ORDER BY created_at DESC LIMIT 50`
+      ).bind(now - (this.config.knownTtlMs ?? DAY)).all<{ id: string; env: string; note: string; code: string; profile: string | null; requested_from: string; created_at: number; enrolled: number }>(),
+      this.db.prepare(
+        `SELECT id, rule, repository, ref, sha, workflow, run_id, actor, created_at, expires_at FROM ci_approvals
+         WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 50`
+      ).bind(now).all<{ id: string; rule: string; repository: string; ref: string; sha: string; workflow: string; run_id: string; actor: string; created_at: number; expires_at: number }>(),
+      this.db.prepare("SELECT * FROM devices ORDER BY created_at").all<DeviceRow>()
+    ]);
+    return {
+      device: this.view((await this.row(device.id)) ?? device, device.id),
+      pushConfigured: Boolean(this.config.push),
+      grants: grants.results.map((row) => ({
+        id: row.id, env: row.env, note: row.note, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
+        requestedFrom: row.requested_from, createdAt: iso(row.created_at)
+      })),
+      deploys: deploys.results.map((row) => ({
+        id: row.id, rule: row.rule, repository: row.repository, ref: row.ref, sha: row.sha, workflow: row.workflow,
+        runId: row.run_id, actor: row.actor, createdAt: iso(row.created_at), expiresAt: iso(row.expires_at)
+      })),
+      devices: devices.results.map((row) => this.view(row, device.id))
+    };
+  }
+
+  async unpair(device: DeviceRow) {
+    await this.db.prepare("DELETE FROM devices WHERE id = ?").bind(device.id).run();
+    console.log(JSON.stringify({ event: "device_unpaired", device: device.id }));
+    return { removed: device.id };
+  }
+
+  // Tells every paired device with a push token. "sent" when at least one push was accepted, "off" without a key or
+  // a device, else "failed". Never throws: a push is a courtesy, like the mail. A token Apple no longer knows is dropped.
+  async push(note: PushNote): Promise<string> {
+    const push = this.config.push;
+    if (!push) return "off";
+    try {
+      const { results } = await this.db.prepare("SELECT * FROM devices WHERE push_token IS NOT NULL").all<DeviceRow>();
+      if (!results.length) return "off";
+      const now = this.now();
+      const payload = JSON.stringify(pushPayload(note));
+      const outcomes = await Promise.all(results.map(async (device) => {
+        const app = this.config.apps.find((item) => item.slice(item.indexOf(".") + 1) === device.bundle_id);
+        if (!app) return false;
+        const host = push.host ?? (device.push_environment === "development" ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com");
+        try {
+          const res = await this.fetchImpl(`${host}/3/device/${device.push_token}`, {
+            method: "POST",
+            headers: {
+              authorization: `bearer ${await providerToken(push, app.slice(0, app.indexOf(".")), now)}`,
+              "apns-topic": device.bundle_id!,
+              "apns-push-type": "alert",
+              "apns-priority": "10",
+              "apns-expiration": String(Math.floor(now / 1000) + (note.urgent ? 3600 : 86_400)),
+              "apns-collapse-id": note.id.slice(0, 64),
+              "content-type": "application/json"
+            },
+            body: payload,
+            signal: AbortSignal.timeout(10_000)
+          });
+          if (res.status === 410 || (res.status === 400 && /BadDeviceToken|DeviceTokenNotForTopic/.test(await res.clone().text()))) {
+            await this.db.prepare("UPDATE devices SET push_token = NULL WHERE id = ? AND push_token = ?").bind(device.id, device.push_token).run();
+          }
+          if (!res.ok) console.error(`issuer: push to ${device.id}: HTTP ${res.status}`);
+          return res.ok;
+        } catch (err) {
+          console.error(`issuer: push to ${device.id}: ${(err as Error).message}`);
+          return false;
+        }
+      }));
+      return outcomes.some(Boolean) ? "sent" : "failed";
+    } catch (err) {
+      console.error(`issuer: push: ${(err as Error).message}`);
+      return "failed";
+    }
+  }
+}

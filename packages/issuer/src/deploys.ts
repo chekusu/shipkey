@@ -17,6 +17,7 @@
 // deploy of the same commit asks again. A rejected commit stays rejected. Nothing here is a secret: the id in the
 // link only shows what is asked, and only a passkey decides.
 
+import type { PushNote } from "./devices";
 import { type MailParts, mailHtml, mailText } from "./brand";
 import type { CiRule } from "./ci";
 import { randomB64, randomHex, sha256b64 } from "./crypto";
@@ -64,6 +65,7 @@ export interface DeploysConfig {
   origin: string;
   approveUrl?: string;                 // the deploy approval page ({issuer}/deploy), mailed and shown to the run
   mailer?: Mailer | null;
+  push?: (note: PushNote) => Promise<string>;   // tells the paired devices (devices.ts)
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -175,7 +177,11 @@ export class Deploys {
     if (row.status === "approved") return { approved: row };
     // Only the run whose insert made the ask mails about it.
     if (inserted.meta?.changes === 1 && row.id === id) {
-      const notified = await this.notify(row);
+      let notified = await this.notify(row);
+      if (this.config.push) {
+        const pushed = await this.config.push({ kind: "deploy", id, subject: rule.name, detail: `${row.repository} ${sha.slice(0, 7)}`, urgent: true });
+        if (pushed === "sent" && notified !== "sent") notified = "pushed";
+      }
       await this.db.prepare("UPDATE ci_approvals SET notified = ? WHERE id = ?").bind(notified, id).run();
       console.log(JSON.stringify({ event: "deploy_asked", approval: id, rule: rule.name, repository: row.repository, sha, run: row.run_id, notified }));
     }
