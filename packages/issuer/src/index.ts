@@ -2,7 +2,8 @@
 // their owner approves them with a passkey. See README.md.
 //
 //   POST {base}/grants                          ask for a grant (or renew with x-cloud-grant-token / x-cloud-env-key)
-//   GET  {base}/grants/<id>                     collect it once approved (x-grant-claim: <claim>)
+//   GET  {base}/grants/<id>                     collect it once approved (x-grant-claim: <claim>; x-grant-partial: 1)
+//   POST {base}/grants/<id>/mint/<kind>         cloudflare | tailscale: a credential the claim left out (grant token)
 //   GET  {base}/services/<service>/env          the values the grant reads, KEY='value' lines (?format=json)
 //   GET  {base}/services/<service>/keys/<KEY>   one value
 //   GET  {base}/revoked                         {"revoked": [grant ids]}: for the gateway's REVOCATION_URL
@@ -21,6 +22,7 @@ import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { normalizeManifest } from "./manifest";
+import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { registerPage } from "./register";
@@ -41,6 +43,10 @@ export interface Env {
   GRANT_SIGNING_KEY?: string;
   GRANT_PREVIOUS_PUBLIC_KEYS?: unknown;
   ANONYMOUS_TTL_MINUTES?: string;
+  KNOWN_TTL_HOURS?: string;                // how long a known environment's request waits for an approval (default 24)
+  MAX_LIVE_GRANTS?: string;                // live grants one environment may hold at a time (default 60)
+  MINT_ON_DEMAND?: string;                 // "true": Cloudflare token and Tailscale key only when asked (POST /grants/<id>/mint/<kind>)
+  ALERT_EVENTS?: unknown;                  // which alerts are mailed (list or comma separated; notify.ts ALERT_KINDS)
   REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
   REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
   REVOCATION_STORE_KEY?: string;           // the key they are written under; default "revoked"
@@ -118,6 +124,19 @@ function cloudflareIssuer(env: Env) {
   return env.CLOUDFLARE_ISSUER_TOKEN && env.CLOUDFLARE_ACCOUNT_ID ? { api, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_ISSUER_TOKEN } : null;
 }
 
+function mailerOf(env: Env): Mailer | null {
+  const api = String(env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4").replace(/\/$/, "");
+  return env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
+    ? { api, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
+    : null;
+}
+
+// ALERT_EVENTS: unset means the default kinds; set, exactly the kinds it lists (an empty list: none).
+function alertKinds(env: Env): readonly string[] | undefined {
+  if (env.ALERT_EVENTS === undefined || env.ALERT_EVENTS === null) return undefined;
+  return list(env.ALERT_EVENTS).filter((kind) => (ALERT_KINDS as readonly string[]).includes(kind));
+}
+
 export async function ciFor(env: Env): Promise<Ci> {
   let rules;
   try {
@@ -131,13 +150,14 @@ export async function ciFor(env: Env): Promise<Ci> {
     rules,
     audience: env.CI_AUDIENCE || String(env.ISSUER_URL || "").replace(/\/$/, ""),
     cloudflare: cloudflareIssuer(env),
-    signingKey: await signingKey(env.GRANT_SIGNING_KEY)
+    signingKey: await signingKey(env.GRANT_SIGNING_KEY),
+    mailer: mailerOf(env),
+    alerts: alertKinds(env)
   });
 }
 
 export async function issuerFor(env: Env): Promise<Issuer> {
   const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
-  const cloudflareApi = String(env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4").replace(/\/$/, "");
   return new Issuer({
     db: env.DB,
     manifest: () => normalizeManifest(env.GRANT_MANIFEST),
@@ -150,17 +170,17 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     gatewayAudience: env.GATEWAY_AUDIENCE || undefined,
     approveUrl: env.APPROVE_URL || undefined,
     anonymousTtlMs: Number(env.ANONYMOUS_TTL_MINUTES) > 0 ? Number(env.ANONYMOUS_TTL_MINUTES) * 60_000 : undefined,
-    cloudflare: env.CLOUDFLARE_ISSUER_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
-      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_ISSUER_TOKEN }
-      : null,
+    knownTtlMs: Number(env.KNOWN_TTL_HOURS) > 0 ? Number(env.KNOWN_TTL_HOURS) * 3_600_000 : undefined,
+    maxLiveGrants: Number(env.MAX_LIVE_GRANTS) > 0 ? Math.floor(Number(env.MAX_LIVE_GRANTS)) : undefined,
+    mintOnDemand: env.MINT_ON_DEMAND === "true",
+    alerts: alertKinds(env),
+    cloudflare: cloudflareIssuer(env),
     tailscale: env.TAILSCALE_OAUTH_CLIENT_ID && env.TAILSCALE_OAUTH_CLIENT_SECRET
       ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
       : null,
     sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
     revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
-    mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
-      ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
-      : null,
+    mailer: mailerOf(env),
     value: (service, key) => {
       const value = env[valueBinding(service, key)];
       return typeof value === "string" ? value : null;
@@ -290,7 +310,13 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   let match = path.match(/^\/grants\/([^/]+)$/);
   if (match && method === "GET") {
-    return json(200, await issuer.claim(decode(match[1]), request.headers.get("x-grant-claim") ?? ""));
+    const partial = request.headers.get("x-grant-partial") === "1" || url.searchParams.get("partial") === "1";
+    return json(200, await issuer.claim(decode(match[1]), request.headers.get("x-grant-claim") ?? "", partial));
+  }
+  match = path.match(/^\/grants\/([^/]+)\/mint\/(cloudflare|tailscale)$/);
+  if (match && method === "POST") {
+    if (await limited(env, request, "grants")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.mint(request, decode(match[1]), match[2] as "cloudflare" | "tailscale"));
   }
   match = path.match(/^\/grants\/([^/]+)\/(approve|reject|revoke)(\/options)?$/);
   if (match && method === "POST") {
