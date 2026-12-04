@@ -6,7 +6,7 @@ import { configuredSecretRefs, fieldProviders, resolveProjectContext } from "../
 import type { ShipkeyConfig } from "../config";
 import { scan } from "../scanner";
 import type { ScanResult } from "../scanner/types";
-import { guessProvider } from "../providers";
+import { itemTitle } from "@shipkey/core";
 import { Ledger, ledgerKey } from "../ledger";
 import type { SyncTarget, TargetStatus } from "../targets/types";
 import { collectPushEntries, isReference } from "./push";
@@ -75,14 +75,17 @@ export async function buildStatus(
     }
   }
 
+  // A key counts as stored only under the provider it is read from: the same field name under another
+  // item is not what sync and rotate will find.
+  const at = (provider: string, field: string) => `${itemTitle(provider)}\u0000${field}`;
   const stored = new Set<string>();
   if (ready) {
-    for (const ref of await backend.list(ctx.project, env, ctx.vault)) stored.add(ref.field);
+    for (const ref of await backend.list(ctx.project, env, ctx.vault)) stored.add(at(ref.provider, ref.field));
   }
 
   const providers = fieldProviders(ctx.config);
   for (const [field, provider] of providers) {
-    report.fields.push({ provider, field, stored: stored.has(field) });
+    report.fields.push({ provider, field, stored: stored.has(at(provider, field)) });
   }
 
   // Local env files against the vault: what has not been moved in yet, and what has changed since.
@@ -90,19 +93,13 @@ export async function buildStatus(
   for (const { key, source } of references) report.local.push({ key, source, state: "reference" });
   for (const entry of entries) {
     let state: LocalState = "not_in_vault";
-    if (ready && stored.has(entry.key)) {
+    if (ready && stored.has(at(entry.provider, entry.key))) {
       try {
-        const value = await backend.read({
-          vault: ctx.vault,
-          provider: providers.get(entry.key) ?? guessProvider(entry.key),
-          project: ctx.project,
-          env,
-          field: entry.key,
-        });
+        const value = await backend.read({ vault: ctx.vault, provider: entry.provider, project: ctx.project, env, field: entry.key });
         state = value === entry.value ? "in_vault" : "differs";
       } catch {
-        // Stored under another provider than expected: the listing says it is there, so do not call it missing.
-        state = "in_vault";
+        // Listed but not readable: it cannot be said to be safely in the vault.
+        state = "not_in_vault";
       }
     }
     report.local.push({ key: entry.key, source: entry.source, state });
