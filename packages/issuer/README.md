@@ -67,6 +67,11 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
 | `GET /register` | A page that creates an approver passkey and shows what to add to `APPROVERS`. |
 | `GET /.well-known/apple-app-site-association` | At the domain's root: the apps in `APPLE_APP_IDS`, for passkeys (`webcredentials`) and approval links (`applinks`). `404` when none is configured. |
+| `GET /pair` | The pairing page: says how to pair the app, and pairs a device key with a passkey when the app opens it. |
+| `POST /devices/pair/options`, `POST /devices/pair` | `{"publicKey", "name"[, "credential"]}`: an approver's passkey pairs a device (its P-256 key, SPKI base64url). |
+| `POST /devices/<id>/remove[/options]` | An approver's passkey removes a paired device. |
+| `POST /app/inbox` | Signed by a paired device: the requests and deploy approvals that wait, and the paired devices. Its body may report the device's push token (`pushToken`, `bundleId`, `pushEnvironment`). |
+| `POST /app/unpair` | Signed by a paired device: forget it. |
 | `GET /.well-known/shipkey.json` | At the domain's root: what this deployment is (name, relying party, origin, where the API is), for an app that pairs with it. |
 | `GET /healthz` | Says the issuer is up. |
 
@@ -95,6 +100,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
+| `APNS_KEY` (secret), `APNS_KEY_ID` | Optional. Apple's push key (`.p8`) and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
@@ -296,6 +302,29 @@ a domain that names the app, and the app for a domain it was built with:
 The issuer then serves `/.well-known/apple-app-site-association` (at the root of the domain, whatever `BASE_PATH`
 is). Naming an app lets it *ask* for an approver's passkey on a device where the approver uses it, as a page on the
 domain can; it approves nothing by itself. List only apps you built or trust as you trust the approval page.
+
+### Paired devices
+
+The app pairs with the deployment so that it is told when a request waits and can list what is waiting:
+
+1. The app makes a P-256 key on the phone and asks `POST /devices/pair/options` with its public key and a name.
+2. The owner signs with an approver passkey. The challenge is a hash of the device's key, its name and a one-time
+   nonce, so the signature pairs that key and nothing else. An app that may not use the domain's passkeys opens
+   `/pair#k=<key>&n=<name>` in its in-app browser instead, and the page does the same.
+3. From then on the device signs its requests to `/app/*` with that key: ECDSA over
+   `"shipkey-app:v1\n<METHOD>\n<path>\n<time>\n<base64url SHA-256 of the body>"`, sent as `x-shipkey-signature`
+   (DER, base64url) with `x-shipkey-device` and `x-shipkey-time` (unix milliseconds, within five minutes).
+
+A paired device sees what the notice mails say: the waiting requests of environments approved before (and enrolled
+ones) with their check codes, and the waiting deploy approvals. A stranger's request is never listed. A device cannot
+approve, reject or revoke: those still take an approver's passkey signature over the request. A lost phone is removed
+with `POST /devices/<id>/remove` (a passkey), or unpairs itself with `POST /app/unpair`.
+
+With `APNS_KEY` (Apple's `.p8`, a Worker secret) and `APNS_KEY_ID`, every paired device that reported a push token
+gets a push where a mail is sent; the team id is the prefix of the app id in `APPLE_APP_IDS`, and the topic is its
+bundle id. A push names the request and carries no check code; its words are localisation keys
+(`push.grant.title`, `push.deploy.title`, …), so the phone shows them in its own language. Deploy approvals are
+sent as time sensitive. Without the key, devices still pair and read their inbox.
 
 ## CI: GitHub Actions OIDC
 

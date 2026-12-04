@@ -29,6 +29,7 @@ import {
 import type { D1Database } from "./db";
 import { type Manifest, ManifestError, manifestHash, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
+import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
@@ -65,6 +66,7 @@ export interface IssuerConfig {
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
   sealRoot?: string | null;             // SEAL_ROOT_KEY: derives the manifest's seal keys when set
   mailer?: Mailer | null;               // approval notices
+  push?: (note: PushNote) => Promise<string>;   // tells the paired devices (devices.ts)
   revoked?: RevokedPublisher | null;    // the store the gateway also reads revoked ids from (revoked-store.ts)
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -407,7 +409,7 @@ export class Issuer {
       `SELECT
          SUM(CASE WHEN status = 'pending' AND (anonymous = 0 OR enrolled = 1) THEN 1 ELSE 0 END) AS known,
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? THEN 1 ELSE 0 END) AS same_env,
-         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND notified = 'sent' THEN 1 ELSE 0 END) AS same_env_mailed,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND notified IN ('sent', 'pushed') THEN 1 ELSE 0 END) AS same_env_mailed,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 THEN 1 ELSE 0 END) AS strangers,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
          SUM(CASE WHEN anonymous = 1 AND enrolled = 0 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
@@ -429,10 +431,15 @@ export class Issuer {
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
-    const notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
+    let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from,
       reason: enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
+    // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
+    if (this.config.push && !notified.startsWith("not_sent")) {
+      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: note });
+      if (pushed === "sent" && notified !== "sent") notified = "pushed";
+    }
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
     console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, enrolled: Boolean(enrolled), profile, notified }));
     return done();

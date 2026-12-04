@@ -20,11 +20,13 @@
 //   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
 //   GET  {base}/deploy                          the deploy approval page (deploys.ts)
 //   POST {base}/ci/approvals/<id>[/<action>[/options]]   a deploy waiting for a passkey: what is asked, approve | reject
+//   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
 
 import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
+import { Devices } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
@@ -34,6 +36,7 @@ import { profileManifest, profileNames } from "./manifest";
 import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
+import { pairPage } from "./pair-page";
 import { registerPage } from "./register";
 import { revokedPublisher } from "./revoked-store";
 import { parseApprovers } from "./webauthn";
@@ -67,6 +70,8 @@ export interface Env {
   DEPLOY_APPROVE_URL?: string;             // where deploys are approved; default ISSUER_URL + /deploy
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   APPLE_APP_IDS?: unknown;                 // "<team id>.<bundle id>" of the apps that may approve here (app.ts); default none
+  APNS_KEY?: string;                       // secret: Apple's .p8 push key (PKCS#8 PEM); with APNS_KEY_ID, paired devices get pushes
+  APNS_KEY_ID?: string;                    // that key's id (10 characters)
   APPLE_APP_LINK_PATHS?: unknown;          // more paths whose links open in those apps, e.g. "/provision/*"
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
@@ -162,6 +167,21 @@ function ciRules(env: Env): CiRule[] {
   }
 }
 
+// Paired devices (devices.ts). Without APNS_KEY and APNS_KEY_ID they still pair and read their inbox; nothing is pushed.
+export function devicesFor(env: Env): Devices {
+  let apps: string[] = [];
+  try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
+  return new Devices({
+    db: env.DB,
+    approvers: parseApprovers(env.APPROVERS),
+    rpId: env.RP_ID,
+    origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
+    apps,
+    push: env.APNS_KEY && env.APNS_KEY_ID ? { key: env.APNS_KEY, keyId: env.APNS_KEY_ID } : null,
+    knownTtlMs: Number(env.KNOWN_TTL_HOURS) > 0 ? Number(env.KNOWN_TTL_HOURS) * 3_600_000 : undefined
+  });
+}
+
 // Where a deploy is approved: DEPLOY_APPROVE_URL, or the issuer's own /deploy page.
 export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
   const issuer = String(env.ISSUER_URL || "").replace(/\/$/, "");
@@ -172,7 +192,8 @@ export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
     rpId: env.RP_ID,
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
-    mailer: mailerOf(env)
+    mailer: mailerOf(env),
+    push: (note) => devicesFor(env).push(note)
   });
 }
 
@@ -220,6 +241,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
     revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     mailer: mailerOf(env),
+    push: (note) => devicesFor(env).push(note),
     value: (service, key) => {
       const value = env[valueBinding(service, key)];
       return typeof value === "string" ? value : null;
@@ -336,6 +358,27 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (path === "/register" && method === "GET") {
     return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), { headers: PAGE_HEADERS });
+  }
+  if (path === "/pair" && method === "GET") {
+    return new Response(pairPage(base), { headers: PAGE_HEADERS });
+  }
+  if (method === "POST" && (path.startsWith("/devices/") || path.startsWith("/app/"))) {
+    if (await limited(env, request, path.startsWith("/app/") ? "app" : "act")) return json(429, { error: "rate_limited" });
+    const devices = devicesFor(env);
+    if (path === "/devices/pair/options") return json(200, await devices.pairOptions(await body(request)));
+    if (path === "/devices/pair") return json(200, await devices.pair(await body(request)));
+    const remove = path.match(/^\/devices\/(dv-[0-9a-f]{20})\/remove(\/options)?$/);
+    if (remove) return json(200, remove[2] ? await devices.removeOptions(remove[1]) : await devices.remove(remove[1], await body(request)));
+    if (path === "/app/inbox" || path === "/app/unpair") {
+      // The device signs the body as sent, so it is read once here.
+      const text = await request.text();
+      if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
+      const device = await devices.authenticate(request, text);
+      let input: any = {};
+      try { input = text.trim() ? JSON.parse(text) : {}; } catch { throw new HttpError(400, "invalid_json", "Request body is not JSON"); }
+      return json(200, path === "/app/inbox" ? await devices.inbox(device, input) : await devices.unpair(device));
+    }
+    return json(404, { error: "not_found" });
   }
   const issuer = await issuerFor(env);
 
