@@ -410,20 +410,20 @@ and a JWT already handed out cannot be recalled before it expires).
 
 ### Agent plugin
 
-The [plugin](plugins/shipkey/README.md) does step 5 for a coding agent: it asks your issuer for a grant, shows you the
+The [plugin](https://github.com/chekusu/shipkey-agent-plugin) does step 5 for a coding agent: it asks your issuer for a grant, shows you the
 check code with an approval link and a QR code (the link opens the [shipkey app](https://github.com/chekusu/shipkey-ios)
 on your phone), waits for your passkey, and runs the agent's commands through your gateway. It also turns a deploy's
 "Waiting for a passkey approval" into a link you can open, and never holds a real key.
 
 ```
-/plugin install shipkey --marketplace chekusu/shipkey         # Claude Code 2.1.275 or later
-/plugin marketplace add chekusu/shipkey                       # older: then /plugin install shipkey@shipkey
-codex plugin marketplace add chekusu/shipkey                  # Codex: then codex plugin add shipkey@shipkey
-gemini extensions install https://github.com/chekusu/shipkey  # Gemini CLI
+/plugin install shipkey --marketplace chekusu/shipkey-agent-plugin   # Claude Code 2.1.275 or later
+/plugin marketplace add chekusu/shipkey-agent-plugin                 # older: then /plugin install shipkey@shipkey
+codex plugin marketplace add chekusu/shipkey-agent-plugin            # Codex: then codex plugin add shipkey@shipkey
+gemini extensions install https://github.com/chekusu/shipkey-agent-plugin  # Gemini CLI
 ```
 
 Then tell the agent your issuer's address. Any other agent can run the script itself:
-`node plugins/shipkey/skills/shipkey/shipkey-agent.mjs --help`.
+`node plugins/shipkey/skills/shipkey/shipkey-agent.mjs --help` (https://github.com/chekusu/shipkey-agent-plugin).
 
 ## Requirements
 

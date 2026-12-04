@@ -380,19 +380,19 @@ API、包仓库和部署令牌。把长期有效的 key 放进这些环境，意
 
 ### Agent 插件
 
-[插件](plugins/shipkey/README.md)让 coding agent 用上你自己的部署：向 issuer 申请授权，把核对码、审批链接和二维码给你（链接在手机上会打开
+[插件](https://github.com/chekusu/shipkey-agent-plugin)让 coding agent 用上你自己的部署：向 issuer 申请授权，把核对码、审批链接和二维码给你（链接在手机上会打开
 [shipkey App](https://github.com/chekusu/shipkey-ios)），等你用 passkey 批准后，通过你的 gateway 运行它的命令。部署在等
 「Waiting for a passkey approval」时，它也会把链接交给你。真实的 key 始终不进 agent 的环境。
 
 ```
-/plugin install shipkey --marketplace chekusu/shipkey         # Claude Code 2.1.275 及以上
-/plugin marketplace add chekusu/shipkey                       # 旧版本：再执行 /plugin install shipkey@shipkey
-codex plugin marketplace add chekusu/shipkey                  # Codex：再执行 codex plugin add shipkey@shipkey
-gemini extensions install https://github.com/chekusu/shipkey  # Gemini CLI
+/plugin install shipkey --marketplace chekusu/shipkey-agent-plugin   # Claude Code 2.1.275 及以上
+/plugin marketplace add chekusu/shipkey-agent-plugin                 # 旧版本：再执行 /plugin install shipkey@shipkey
+codex plugin marketplace add chekusu/shipkey-agent-plugin            # Codex：再执行 codex plugin add shipkey@shipkey
+gemini extensions install https://github.com/chekusu/shipkey-agent-plugin  # Gemini CLI
 ```
 
 装好后把 issuer 的地址告诉 agent。其他 agent 可以直接运行脚本：
-`node plugins/shipkey/skills/shipkey/shipkey-agent.mjs --help`。
+`node plugins/shipkey/skills/shipkey/shipkey-agent.mjs --help` (https://github.com/chekusu/shipkey-agent-plugin)。
 
 ## 环境要求
 
