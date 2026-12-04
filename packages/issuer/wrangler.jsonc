@@ -9,7 +9,10 @@
   "observability": { "enabled": true },
   // npx wrangler d1 create shipkey-issuer; npx wrangler d1 migrations apply shipkey-issuer --remote
   "d1_databases": [{ "binding": "DB", "database_name": "shipkey-issuer", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
-  // Lapses stale requests and drops used challenges.
+  // Optional: the KV namespace the gateway reads revoked ids from when it cannot reach /revoked (the gateway's README,
+  // "Revocation"). Set REVOCATION_STORE_KEY when another signer writes to the same namespace.
+  // "kv_namespaces": [{ "binding": "REVOCATIONS", "id": "00000000000000000000000000000000" }],
+  // Lapses stale requests and drops used challenges; renews the revoked ids in the store.
   "triggers": { "crons": ["*/15 * * * *"] },
   // Per client IP, for asking, check-code lookups and passkey actions.
   "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }],

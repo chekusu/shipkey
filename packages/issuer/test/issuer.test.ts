@@ -382,6 +382,47 @@ describe("grants", () => {
     expect((await call("GET", "/revoked")).data.revoked).toEqual([]);
   });
 
+  test("with a store, the revoked ids are written there on every revocation and every scheduled run", async () => {
+    const puts: Record<string, string> = {};
+    let up = true;
+    const store = { async put(key: string, value: string) { if (!up) throw new Error("kv down"); puts[key] = value; } };
+    const over = { REVOCATIONS: store, REVOCATION_STORE_KEY: "issuer" };
+    const revokeWith = async (id: string) => {
+      const options = await call("POST", `/grants/${id}/revoke/options`, { body: {}, env: over });
+      return call("POST", `/grants/${id}/revoke`, { body: { credential: await approver.sign(options.data.publicKey.challenge) }, env: over });
+    };
+    const first = await issued();
+    const second = await issued("other-env");
+    const res = await revokeWith(first.grant.id);
+    expect(res.status).toBe(200);
+    expect(res.data.storePending).toBeUndefined();
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [first.grant.id], at: now });
+
+    // The store being down does not undo or refuse the revocation: /revoked has it, and the answer says what is pending.
+    up = false;
+    const late = await revokeWith(second.grant.id);
+    expect(late.status).toBe(200);
+    expect(late.data.storePending).toBe(true);
+    expect((await call("GET", "/revoked")).data.revoked).toEqual([first.grant.id, second.grant.id].sort());
+    expect(JSON.parse(puts.issuer).revoked).toEqual([first.grant.id]);
+
+    // The next scheduled run writes it, and keeps writing: the entry's time is the gateway's sign of life.
+    up = true;
+    now += 15 * 60_000;
+    await worker.scheduled({}, env(over));
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [first.grant.id, second.grant.id].sort(), at: now });
+    now += 12 * 3600_000;
+    await worker.scheduled({}, env(over));
+    expect(JSON.parse(puts.issuer)).toEqual({ revoked: [], at: now });
+
+    // Unset, the key is "revoked"; without the binding nothing is written and nothing is pending.
+    await worker.scheduled({}, env({ REVOCATIONS: store }));
+    expect(JSON.parse(puts.revoked).revoked).toEqual([]);
+    const third = await issued("third-env");
+    expect((await revoke(third.grant.id)).data.storePending).toBeUndefined();
+    expect(JSON.parse(puts.issuer).revoked).toEqual([]);
+  });
+
   test("revoking also ends the environment's waiting requests", async () => {
     const { grant, envKey } = await issued();
     now += 8 * 86_400_000;

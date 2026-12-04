@@ -6,13 +6,16 @@
 // The grant token is short-lived, signed by the issuer after its owner approved it with a passkey, and lists the
 // providers it may call. The real keys are Worker secrets. See README.md.
 import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
-import { isRevoked } from "./revocations";
+import { isRevoked, type RevocationSources, type RevocationStore } from "./revocations";
 import { looksLikeGrantToken, verifyGrantToken, type GrantClaims } from "./token";
 import { isUpgrade, offeredProtocols, relay, runtime, type Socket } from "./websocket";
 
 export interface Env {
   GRANT_PUBLIC_KEYS: string;   // JSON list, or comma separated, of base64url raw Ed25519 public keys
-  REVOCATION_URL: string;
+  REVOCATION_URL?: string;     // where the issuer publishes revoked grant ids
+  REVOCATIONS?: RevocationStore;   // optional KV binding the signers also write their revoked ids to (README.md)
+  REVOCATION_STORE_KEYS?: string | string[];   // the store's keys, one per signer (JSON list or comma separated); default "revoked"
+  REVOCATION_STORE_MAX_AGE_SECONDS?: string;   // a store entry not rewritten for this long is not relied on; default a day
   PROVIDERS?: string | Record<string, unknown>;   // which routes this deployment serves (README.md), as JSON text or a JSON var; unset: every preset
   GRANT_AUDIENCE?: string;     // when set, a token must name this audience ("aud")
   RENEW_HINT?: string;         // added to the "token invalid" answer: how this deployment's agents renew a token
@@ -91,6 +94,25 @@ export function publicKeys(env: Env): string[] {
   return raw.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
+// Where this deployment reads revoked grant ids: the issuer's URL, the store binding, or both.
+export function revocationSources(env: Env): RevocationSources {
+  const store = env.REVOCATIONS && typeof env.REVOCATIONS.get === "function" ? env.REVOCATIONS : undefined;
+  let keys: string[] = [];
+  if (store) {
+    const raw = env.REVOCATION_STORE_KEYS;
+    if (Array.isArray(raw)) keys = raw;
+    else {
+      const text = String(raw ?? "").trim();
+      // A list that cannot be parsed leaves no keys, so the store does not count as a source: never a guess.
+      if (text.startsWith("[")) { try { keys = JSON.parse(text); } catch { keys = []; } } else keys = text ? text.split(",") : ["revoked"];
+    }
+    keys = Array.isArray(keys) ? keys.filter((key): key is string => typeof key === "string").map((key) => key.trim()).filter(Boolean) : [];
+    if (!keys.length) console.error("revocations: REVOCATION_STORE_KEYS names no key; the store is not read");
+  }
+  const maxAge = Number(env.REVOCATION_STORE_MAX_AGE_SECONDS);
+  return { url: env.REVOCATION_URL || undefined, store, storeKeys: keys, storeMaxAgeMs: maxAge > 0 ? maxAge * 1000 : undefined };
+}
+
 // The provider URL for /<provider>/<rest>. A path that climbs out of the provider's base is refused.
 export function upstreamUrl(provider: Provider, rest: string, search: URLSearchParams, credentialQuery: string[] = ["key", "api_key"]): URL | null {
   // One slash between segments, no more: "//v1/x" would be forwarded as "/v1/x" but read by the rules as another path.
@@ -150,7 +172,7 @@ async function authorize(request: Request, url: URL, env: Env, routes: Routes, n
   }
   if (!claims.p.includes(name)) return json(403, { error: "provider_not_granted", provider: name });
   const maxStale = Number(env.REVOCATION_MAX_STALE_SECONDS);
-  if (await isRevoked(claims.gid, env.REVOCATION_URL, Date.now(), (p) => ctx?.waitUntil(p), maxStale > 0 ? maxStale * 1000 : undefined)) return json(401, { error: "grant_revoked", grant: claims.gid });
+  if (await isRevoked(claims.gid, revocationSources(env), Date.now(), (p) => ctx?.waitUntil(p), maxStale > 0 ? maxStale * 1000 : undefined)) return json(401, { error: "grant_revoked", grant: claims.gid });
   return claims;
 }
 

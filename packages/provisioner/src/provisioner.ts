@@ -10,6 +10,7 @@
 import { type MailParts, mailHtml, mailText } from "../../issuer/src/brand";
 import { randomB64, randomHex, sameString, sha256b64, signGatewayToken, type SigningKey } from "../../issuer/src/crypto";
 import type { D1Database } from "../../issuer/src/db";
+import { publishRevoked, type RevokedPublisher } from "../../issuer/src/revoked-store";
 import { type Approver, type AssertionCredential, AssertionError, clientDataOf, verifyAssertion } from "../../issuer/src/webauthn";
 import { verifyGrantToken } from "../../gateway/src/token";
 import {
@@ -47,6 +48,7 @@ export interface ProvisionerConfig {
   approveUrl: string;
   approvers: Approver[];
   mailer: Mailer | null;
+  revoked?: RevokedPublisher | null;   // the store the gateway also reads revoked ids from (issuer/src/revoked-store.ts)
   // The App Store part (src/appstore.ts): the provisioner's own App Store Connect key, the release service, defaults.
   asc?: AscKey | null;
   ascApi?: string;
@@ -303,9 +305,10 @@ export class Provisioner {
       if (!token) throw new HttpError(404, "not_found", "No such token");
       const approver = await this.passkey(credential, "revoke", gid, await sha256b64(`${token.gid}\n${token.product}\n${token.worker}`));
       await this.db.prepare("UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE gid = ? AND revoked_at IS NULL").bind(this.now(), approver, gid).run();
+      const stored = await this.publishRevoked();
       await this.audit("revoke", gid, token.product, approver);
       console.log(JSON.stringify({ event: "provision_revoked", token: gid, product: token.product, by: approver }));
-      return { revoked: gid };
+      return { revoked: gid, ...(stored ? {} : { storePending: true }) };
     }
     if (action === "list") {
       await this.passkey(credential, "list", "*", "-");
@@ -402,6 +405,7 @@ export class Provisioner {
         this.db.prepare("UPDATE tokens SET revoked_at = ?, revoked_by = 'write failed' WHERE gid = ?").bind(this.now(), gid),
         this.db.prepare("UPDATE requests SET status = 'failed', error = ?, token_gid = ? WHERE id = ?").bind(message, gid, row.id)
       ]);
+      await this.publishRevoked();
       await this.audit("write_failed", row.id, plan.product, approver, message);
       console.error(`provision ${row.id}: ${message}`);
       return this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver });
@@ -409,6 +413,7 @@ export class Provisioner {
     const replaced = await this.db.prepare(
       "UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE worker = ? AND secret_name = ? AND gid != ? AND revoked_at IS NULL RETURNING gid"
     ).bind(this.now(), `replaced by ${gid}`, plan.worker, plan.secretName, gid).all<{ gid: string }>();
+    if (replaced.results.length) await this.publishRevoked();
     await this.db.batch([
       this.db.prepare("UPDATE tokens SET written_at = ? WHERE gid = ?").bind(this.now(), gid),
       this.db.prepare("UPDATE requests SET token_gid = ? WHERE id = ?").bind(gid, row.id)
@@ -469,7 +474,15 @@ export class Provisioner {
     return results.map((r) => r.gid);
   }
 
+  // Writes the revoked ids to the store, when the deployment has one: after every revocation and on every scheduled
+  // run. false when the write failed (the next run writes again).
+  publishRevoked(): Promise<boolean> {
+    return publishRevoked(this.config.revoked, () => this.revokedIds(), this.now(), "provisioner");
+  }
+
   async sweep() {
+    // Before the upkeep, so nothing that fails there keeps the gateway's copy of the list from being renewed.
+    await this.publishRevoked();
     const now = this.now();
     await this.db.batch([
       this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),

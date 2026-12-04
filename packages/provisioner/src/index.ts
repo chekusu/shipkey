@@ -15,6 +15,7 @@
 import { PAGE_CSP } from "../../issuer/src/brand";
 import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
 import type { D1Database } from "../../issuer/src/db";
+import { revokedPublisher } from "../../issuer/src/revoked-store";
 import { parseApprovers } from "../../issuer/src/webauthn";
 import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
@@ -33,6 +34,8 @@ export interface Env {
   PROVIDERS?: unknown;                   // providers a product may be given
   PROTECTED_WORKERS?: unknown;           // Workers never written to
   MAX_DAYS?: string;                     // product token lifetime limit (default 365)
+  REVOCATIONS?: unknown;                 // optional KV binding: revoked token ids are written here too, for the gateway
+  REVOCATION_STORE_KEY?: string;         // the key they are written under; default "revoked"
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_PROVISION_TOKEN?: string;   // secret: may write Worker secrets ("Workers Scripts Write")
@@ -129,6 +132,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
       : null,
     rpId: env.RP_ID,
     origin,
+    revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     approveUrl: env.APPROVE_URL || `${origin}${base}/`,
     asc: env.ASC_KEY_ID && env.ASC_ISSUER_ID && env.ASC_PRIVATE_KEY ? { keyId: env.ASC_KEY_ID, issuerId: env.ASC_ISSUER_ID, privateKey: env.ASC_PRIVATE_KEY } : null,
     ascApi: env.ASC_API || undefined,

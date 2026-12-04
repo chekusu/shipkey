@@ -10,6 +10,8 @@
   "observability": { "enabled": true },
   // npx wrangler d1 create shipkey-provisioner; npx wrangler d1 migrations apply shipkey-provisioner --remote
   "d1_databases": [{ "binding": "DB", "database_name": "shipkey-provisioner", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
+  // Optional: the gateway's REVOCATIONS namespace, with this provisioner's own REVOCATION_STORE_KEY (README.md, "Revocation").
+  // "kv_namespaces": [{ "binding": "REVOCATIONS", "id": "00000000000000000000000000000000" }],
   "triggers": { "crons": ["*/30 * * * *"] },
   "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } }],
   // Secrets: PROVISION_SIGNING_KEY, CLOUDFLARE_PROVISION_TOKEN, NOTIFY_EMAIL_TOKEN (and NOTIFY_FROM / NOTIFY_TO if you
