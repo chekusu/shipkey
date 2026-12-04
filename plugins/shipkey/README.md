@@ -11,7 +11,7 @@ holding your API keys:
   token that lasts hours. The real keys never enter its sandbox.
 - **Deploy approvals.** When a deploy prints "Waiting for a passkey approval", the agent hands you the link, waits
   for your decision and does not look for a way around it.
-- **Get the app, set up or check the gateway**: `/shipkey:app`, `/shipkey:gateway`.
+- **Get the app, pair it, set up or check the gateway**: `/shipkey:app`, `/shipkey:pair`, `/shipkey:gateway`.
 
 The plugin knows no deployment. You tell the agent your issuer's address once; everything else it reads from the
 issuer itself.
@@ -33,6 +33,7 @@ Then say "set up shipkey with my issuer at https://…", or in Claude Code run `
 | `/shipkey:keys` | A live grant for this session; the approval link when you have to approve |
 | `/shipkey:approve-link <link, code or log line>` | A link and QR code that open the app |
 | `/shipkey:app` | How to get the phone app, and whether your issuer's links open in it |
+| `/shipkey:pair` | The link and QR code that pair the app with your issuer, so requests arrive as notifications |
 | `/shipkey:gateway [issuer] [gateway]` | Set up or check the issuer and gateway |
 
 ## The script
@@ -63,7 +64,7 @@ What it keeps from the agent's eyes: tokens are stored with mode 600 and printed
 ## Links and the app
 
 An approval link is `https://<issuer>[/base]#<check code>` for a grant and `https://<issuer>[/base]/deploy#<id>` for
-a deploy. The script reads links with the same rules as the app, so what it prints is what the app opens. On an
+a deploy; `https://<issuer>[/base]/pair` pairs the app with the issuer. The script reads links with the same rules as the app, so what it prints is what the app opens. On an
 iPhone the link opens the app when the issuer's domain names that build of the app (`APPLE_APP_IDS` on the issuer);
 otherwise it opens the issuer's page, and the app can still scan or paste it.
 
@@ -71,5 +72,5 @@ otherwise it opens the issuer's page, and the app can still scan or paste it.
 
 `bun test plugins` runs the script as its own process against this repository's issuer and gateway, with a software
 passkey as the owner: setup, asking, the link and QR code, waiting, approval, the gateway swap, renewal, the
-environment key, rejection, deploy approvals and the app. The QR encoder is checked module by module against a
+environment key, rejection, deploy approvals, pairing and the app. The QR encoder is checked module by module against a
 reference encoder.

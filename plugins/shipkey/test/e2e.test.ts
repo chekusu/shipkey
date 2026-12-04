@@ -506,6 +506,30 @@ describe("the phone app", () => {
   });
 });
 
+describe("pairing the app", () => {
+  test("prints the issuer's pairing link, which the issuer serves and the app opens", async () => {
+    const pair = await run("main", ["pair", "--json"]);
+    expect(pair).toMatchObject({ code: 0, json: { kind: "pair", issuer: issuerUrl, link: `${issuerUrl}/pair`, opensIn: "app" } });
+    expect(parseLink(pair.json.link, { loopback: true })).toMatchObject({ kind: "pair", api: issuerUrl });
+    const page = await realFetch(pair.json.link);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    const text = await run("main", ["pair"]);
+    expect(text.out).toContain(`${issuerUrl}/pair\n`);
+    expect(text.out).toContain("every decision still needs the passkey");
+    expect(text.out).toContain("█");
+    // Under a base path, and through `link`.
+    expect((await run("plain", ["pair", "--json"])).json).toMatchObject({ link: `${plainUrl}/keys/pair`, opensIn: "page" });
+    expect((await run("main", ["link", `open ${issuerUrl}/pair`, "--json"])).json).toMatchObject({ kind: "pair", value: null, link: `${issuerUrl}/pair`, opensIn: "app" });
+  });
+
+  test("an issuer without a pairing page says so; no issuer, no link", async () => {
+    const old = await run("old", ["pair", "--json"], { SHIPKEY_ISSUER: strayUrl });
+    expect(old).toMatchObject({ code: 1, json: { error: "no_pairing" } });
+    expect((await run("fresh", ["pair", "--json"])).json.error).toBe("not_set_up");
+  });
+});
+
 describe("the environment's own settings", () => {
   test("SHIPKEY_ISSUER and SHIPKEY_GATEWAY work without setup, and do not borrow another issuer's grant", async () => {
     const status = await run("main", ["status", "--json"], { SHIPKEY_ISSUER: `${plainUrl}/keys`, SHIPKEY_ENV: "from-env" });
