@@ -1,6 +1,6 @@
 // Encoding, hashing and the issuer's Ed25519 signatures. WebCrypto only, so it runs unchanged in Workers and Bun.
 //
-// The signing key signs two kinds of credential, both expiring with the grant:
+// A signing key signs two kinds of credential, both expiring with the grant (with one key, or one key each):
 //   - gateway tokens for the shipkey gateway: sk1.<payload>.<sig>, Ed25519 over the ASCII "sk1.<payload>"
 //     (packages/gateway/src/token.ts verifies them);
 //   - an EdDSA JWT for other services that trust the issuer (they read the public keys at <issuer>/jwks.json).

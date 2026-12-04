@@ -514,6 +514,50 @@ describe("grants", () => {
     expect((await call("POST", `/grants/${other.data.id}/approve/options`, { body: { code: other.data.code }, env: { APPROVERS: "[]" } })).status).toBe(503);
   });
 
+  test("one JWT per audience, next to the one that names them all until clients have moved", async () => {
+    manifest = { ...MANIFEST, jwt: { audiences: ["registry.test", "git.test"] } };
+    const { grant } = await issued();
+    const payload = (token: string) => JSON.parse(new TextDecoder().decode(b64urlDecode(token.split(".")[1])));
+    expect(Object.keys(grant.jwtTokens).sort()).toEqual(["git.test", "registry.test"]);
+    expect(payload(grant.jwtTokens["git.test"])).toMatchObject({ aud: "git.test", sub: "cloud:claude-dev", grant: grant.id });
+    expect(payload(grant.jwtTokens["registry.test"]).aud).toBe("registry.test");
+    expect(payload(grant.npmToken).aud).toEqual(["git.test", "registry.test"]);
+    expect(grant.jwtToken).toBe(grant.npmToken);
+    // Switched off, only the JWTs for one audience each are issued.
+    const asked = await request("other-env");
+    await approve(asked.data.id, asked.data.code);
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: { JWT_COMBINED: "false" } });
+    expect(got.data).toMatchObject({ status: "issued", jwtToken: null, npmToken: null });
+    expect(Object.keys(got.data.jwtTokens)).toHaveLength(2);
+  });
+
+  test("JWTs and CI signatures can have keys of their own; the JWKS then lists only what signs JWTs", async () => {
+    const jwtKey = await ed25519Pkcs8();
+    const ciKey = await ed25519Pkcs8();
+    const split = { JWT_SIGNING_KEY: jwtKey.pem, CI_SIGNING_KEY: ciKey.pem };
+    const asked = await request();
+    await approve(asked.data.id, asked.data.code);
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: split });
+    // The gateway token is still signed with the grant signing key; the JWT is not.
+    expect(await verifyGrantToken(got.data.gatewayToken, [signing.x], now, "gw.test")).not.toBeNull();
+    const [head, body, sig] = got.data.jwtTokens["registry.test"].split(".");
+    const verifies = async (x: string) => crypto.subtle.verify({ name: "Ed25519" },
+      await crypto.subtle.importKey("raw", b64urlDecode(x), { name: "Ed25519" }, false, ["verify"]), b64urlDecode(sig), new TextEncoder().encode(`${head}.${body}`));
+    expect(await verifies(jwtKey.x)).toBe(true);
+    expect(await verifies(signing.x)).toBe(false);
+    const jwks = await call("GET", "/jwks.json", { env: split });
+    expect(jwks.data.keys.map((key: any) => key.x)).toEqual([jwtKey.x]);
+    expect((await call("GET", "/keys.json", { env: split })).data).toEqual({ gateway: [signing.x], jwt: [jwtKey.x], sign: [ciKey.x] });
+    // One key for everything, as before, when the others are not set.
+    expect((await call("GET", "/keys.json")).data).toEqual({ gateway: [signing.x], jwt: [signing.x], sign: [signing.x] });
+    // A JWT key that is set but unusable signs nothing: never the grant signing key in its place.
+    const asked2 = await request("other-env");
+    await approve(asked2.data.id, asked2.data.code);
+    const broken = await call("GET", `/grants/${asked2.data.id}`, { headers: { "x-grant-claim": asked2.data.claim }, env: { JWT_SIGNING_KEY: "not a key" } });
+    expect(broken.data).toMatchObject({ status: "issued", jwtToken: null, jwtTokens: null, jwt: "not_configured" });
+    expect(broken.data.gatewayToken).toMatch(/^sk1\./);
+  });
+
   test("the JWKS also lists retired keys during a rotation", async () => {
     const old = await ed25519Pkcs8();
     const res = await call("GET", "/jwks.json", { env: { GRANT_PREVIOUS_PUBLIC_KEYS: JSON.stringify([old.x]) } });
