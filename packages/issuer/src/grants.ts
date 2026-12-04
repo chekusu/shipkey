@@ -6,8 +6,9 @@
 // token, and a JWT, all expiring together after tokenHours.
 //
 // Renewing needs no new approval while the approval's window (renewDays) lasts and the manifest is unchanged:
-//   - with the current grant's token (a running container), or
+//   - with the current grant's token (a running container), once per grant, or
 //   - with the environment key, handed out once at approval (a new container of the same environment).
+// An environment holds a limited number of live grants at a time, so a loop (or a stolen token) cannot mint without end.
 // Revoking ends every live grant of the environment and its environment key; the ids of revoked grants that have not
 // yet expired are published at /revoked for the gateway. It also changes the environment's own seal keys.
 //
@@ -27,8 +28,8 @@ import {
 } from "./crypto";
 import type { D1Database } from "./db";
 import { type Manifest, ManifestError, manifestHash, sealSpecs } from "./manifest";
-import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
-import { type Mailer, sendNotice } from "./notify";
+import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
+import { type Alert, type Mailer, sendAlert, sendNotice } from "./notify";
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
@@ -50,6 +51,10 @@ export interface IssuerConfig {
   gatewayAudience?: string;
   approveUrl?: string;                 // where the owner approves, shown to requesters
   anonymousTtlMs?: number;
+  knownTtlMs?: number;                  // how long a request of an environment approved before waits (default 24 h)
+  maxLiveGrants?: number;               // live grants one environment may hold at a time (default 60)
+  mintOnDemand?: boolean;               // Cloudflare token and Tailscale key only when the grant asks (POST /grants/<id>/mint/<kind>)
+  alerts?: readonly string[];           // the alert kinds that are mailed (default: notify.ts DEFAULT_ALERTS)
   value: (service: string, key: string) => string | null;
   cloudflare?: CloudflareIssuer | null; // mints the manifest's Cloudflare token when set
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
@@ -71,7 +76,11 @@ export interface SealKeys {
 export const GRANT_ID = /^cg-[a-z0-9]{12,40}$/;
 const ENV_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const MAX_PENDING = 20;
+const MAX_PENDING = 200;
+const MAX_PENDING_PER_ENV = 10;
+const MAX_LIVE_GRANTS = 60;
+// A renewal approved by itself that its container never collected stops counting as live after this long.
+const UNCLAIMED_TTL_MS = 3_600_000;
 const MAX_ANONYMOUS_PENDING = 30;
 const MAX_ANONYMOUS_PER_ORIGIN = 5;
 const ANONYMOUS_PER_HOUR = 60;
@@ -157,11 +166,15 @@ export class Issuer {
   private readonly db: D1Database;
   private readonly now: () => number;
   private readonly anonymousTtlMs: number;
+  private readonly knownTtlMs: number;
+  private readonly maxLiveGrants: number;
 
   constructor(private readonly config: IssuerConfig) {
     this.db = config.db;
     this.now = config.now ?? Date.now;
     this.anonymousTtlMs = config.anonymousTtlMs ?? 30 * 60_000;
+    this.knownTtlMs = config.knownTtlMs ?? DAY;
+    this.maxLiveGrants = config.maxLiveGrants ?? MAX_LIVE_GRANTS;
     this.fetchImpl = config.fetchImpl ?? (((...args: Parameters<typeof fetch>) => fetch(...args)) as typeof fetch);
   }
 
@@ -213,12 +226,32 @@ export class Issuer {
     return { ...this.view(row), code: row.code };
   }
 
-  // A stranger's request that nobody approved in time lapses, so it cannot wait for a tired approver.
+  // A request that nobody approved in time lapses, so it cannot wait for a tired approver: a stranger's after half an
+  // hour, a known environment's after a day (its session asks again when it is still there). So does a renewal that
+  // was approved by itself and never collected, which would otherwise count as a live grant for the whole window.
   private async lapse(): Promise<void> {
     const now = this.now();
-    await this.db.prepare(
-      "UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'timeout' WHERE status = 'pending' AND anonymous = 1 AND created_at <= ?"
-    ).bind(now, now - this.anonymousTtlMs).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'timeout'
+         WHERE status = 'pending' AND ((anonymous = 1 AND created_at <= ?) OR (anonymous = 0 AND created_at <= ?))`
+      ).bind(now, now - this.anonymousTtlMs, now - this.knownTtlMs),
+      this.db.prepare(
+        "UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'unclaimed' WHERE status = 'approved' AND renewed_from IS NOT NULL AND approved_at <= ?"
+      ).bind(now, now - UNCLAIMED_TTL_MS)
+    ]);
+  }
+
+  private alert(alert: Alert): Promise<string> {
+    return sendAlert({ db: this.db, mailer: this.config.mailer ?? null, kinds: this.config.alerts, alert, now: this.now(), fetchImpl: this.fetchImpl });
+  }
+
+  // Grants of an environment that are live or about to be: collected and not expired, or approved and not collected.
+  private async liveGrants(env: string): Promise<number> {
+    const row = await this.db.prepare(
+      "SELECT COUNT(*) AS n FROM grants WHERE env = ? AND (status = 'approved' OR (status = 'issued' AND expires_at > ?))"
+    ).bind(env, this.now()).first<{ n: number }>();
+    return row?.n ?? 0;
   }
 
   private async row(id: string): Promise<GrantRow> {
@@ -279,6 +312,17 @@ export class Issuer {
     const from = (request.headers.get("cf-connecting-ip") ?? "").slice(0, 80);
     const requested = env !== requestedEnv ? requestedEnv : null;
     const done = async () => ({ grant: this.requesterView(await this.row(id)), claim });
+    await this.lapse();
+
+    // Approved by itself (the two cases below) only while the environment holds fewer live grants than its limit: a
+    // loop, or a stolen credential, cannot mint without end. The count is part of each statement, so requests sent at
+    // the same moment cannot all slip under it.
+    const liveLimit = "(SELECT COUNT(*) FROM grants g WHERE g.env = ? AND (g.status = 'approved' OR (g.status = 'issued' AND g.expires_at > ?))) < ?";
+    const tooManyLive = async () => {
+      if ((await this.liveGrants(env)) < this.maxLiveGrants) return;
+      await this.alert({ kind: "limit_reached", key: env, rows: [["Environment", env], ["Limit", `${this.maxLiveGrants} live grants`], ["From", from]] });
+      throw new HttpError(429, "too_many_live_grants", "This environment holds too many live grants; wait for some to expire");
+    };
 
     // A new container of an approved environment: its key, inside the approved window, same manifest.
     if (keyEnv) {
@@ -286,44 +330,63 @@ export class Issuer {
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until)
          SELECT ?, ?, ?, ?, 'approved', 0, ?, ?, ?, ?, ?, 'presented', 'env-key', k.approved_by, ?, k.renew_until
-         FROM env_keys k WHERE k.env = ? AND k.key_hash = ? AND k.manifest_hash = ? AND k.renew_until > ?`
-      ).bind(id, env, requested, note, hash, claimHash, code, from, now, now, env, await sha256b64(presentedKey), hash, now).run();
+         FROM env_keys k WHERE k.env = ? AND k.key_hash = ? AND k.manifest_hash = ? AND k.renew_until > ? AND ${liveLimit}`
+      ).bind(id, env, requested, note, hash, claimHash, code, from, now, now, env, await sha256b64(presentedKey), hash, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
+      await tooManyLive();
     }
     // A running container: the current grant's token, same environment and manifest, inside the approved window.
+    // One renewal per grant: the container that holds a grant renews it once, shortly before it expires. A second
+    // renewal of the same grant means its token is in use somewhere else too (or a retry), and is refused loudly.
     if (tokenGrant && !anonymous) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until)
          SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, p.id, p.approved_by, ?, p.renew_until
-         FROM grants p WHERE p.id = ? AND p.status = 'issued' AND p.expires_at > ? AND p.env = ? AND p.manifest_hash = ? AND p.renew_until > ?`
-      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, now).run();
+         FROM grants p WHERE p.id = ? AND p.status = 'issued' AND p.expires_at > ? AND p.env = ? AND p.manifest_hash = ? AND p.renew_until > ?
+           AND NOT EXISTS (SELECT 1 FROM grants c WHERE c.renewed_from = p.id AND c.status IN ('approved', 'issued'))
+           AND ${liveLimit}`
+      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
+      const renewed = await this.db.prepare("SELECT id FROM grants WHERE renewed_from = ? AND status IN ('approved', 'issued') LIMIT 1")
+        .bind(tokenGrant.id).first<{ id: string }>();
+      if (renewed) {
+        console.log(JSON.stringify({ event: "renewal_refused", grant: tokenGrant.id, env, renewedBy: renewed.id, from }));
+        await this.alert({ kind: "renewal_refused", key: env, rows: [["Environment", env], ["Grant", tokenGrant.id], ["Renewed by", renewed.id], ["From", from]] });
+        throw new HttpError(409, "already_renewed", "This grant was already renewed with its token; use the renewed grant, or the environment key");
+      }
+      await tooManyLive();
     }
 
     // Everything else waits for an approval. Strangers have their own, tighter limits, so they cannot crowd out
-    // the environments approved before.
-    await this.lapse();
+    // the environments approved before; a known environment has its own share of the queue, so one environment
+    // (every new container of it asks once when the manifest changes) cannot crowd out the others.
     const counts = await this.db.prepare(
       `SELECT
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 THEN 1 ELSE 0 END) AS known,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? THEN 1 ELSE 0 END) AS same_env,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND notified = 'sent' THEN 1 ELSE 0 END) AS same_env_mailed,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 THEN 1 ELSE 0 END) AS strangers,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
          SUM(CASE WHEN anonymous = 1 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
        FROM grants WHERE status = 'pending' OR created_at > ?`
-    ).bind(from, now - HOUR, now - HOUR).first<{ known: number; strangers: number; same_origin: number; last_hour: number }>();
+    ).bind(env, env, from, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
     const full = anonymous
       ? (counts?.strangers ?? 0) >= MAX_ANONYMOUS_PENDING || (counts?.last_hour ?? 0) >= ANONYMOUS_PER_HOUR
         || (counts?.same_origin ?? 0) >= MAX_ANONYMOUS_PER_ORIGIN
-      : (counts?.known ?? 0) >= MAX_PENDING;
-    if (full) throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
+      : (counts?.known ?? 0) >= MAX_PENDING || (counts?.same_env ?? 0) >= MAX_PENDING_PER_ENV;
+    if (full) {
+      if (!anonymous) await this.alert({ kind: "limit_reached", key: env, rows: [["Environment", env], ["Limit", `${MAX_PENDING_PER_ENV} waiting requests`], ["From", from]] });
+      throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
+    }
     await this.db.prepare(
       `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key)
        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv ? "presented" : null).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
-    // owner the check code).
-    const notified = anonymous ? "not_sent_anonymous" : await sendNotice(this.config.mailer ?? null, {
+    // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
+    // approves the others that came with the environment key (approve()).
+    const notified = anonymous ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from,
       reason: keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
@@ -332,8 +395,10 @@ export class Issuer {
     return done();
   }
 
-  // Issues an approved grant once, to the holder of its claim.
-  async claim(id: string, claim: string) {
+  // Issues an approved grant once, to the holder of its claim. With `partial`, a credential that cannot be minted
+  // right now is reported as "failed" and the rest is issued (the holder asks for it again at /mint); without it,
+  // a Cloudflare failure fails the claim, which older clients retry.
+  async claim(id: string, claim: string, partial = false) {
     let row = await this.row(id);
     if (!claim || !sameString(row.claim_hash, await sha256b64(claim))) {
       throw new HttpError(403, "claim_invalid", "This claim does not match the grant");
@@ -369,25 +434,31 @@ export class Issuer {
         parts.jwt = { audiences: manifest.jwt.audiences };
       } else parts.jwt = "not_configured";
     }
-    // Minted at the provider. A Cloudflare failure fails the claim (the grant stays approved, so the client tries
-    // again); a Tailscale failure only leaves the key out.
+    // Minted at the provider, unless the deployment mints on demand. A Cloudflare failure fails the claim (the grant
+    // stays approved, so the client tries again), or with `partial` only leaves the token out: what the issuer signs
+    // itself (the gateway token, the JWT) does not wait for Cloudflare. A Tailscale failure only leaves the key out.
+    const onDemand = Boolean(this.config.mintOnDemand);
     const cf = this.config.cloudflare ?? null;
     let cloudflare: { id: string; value: string; missing: string[] } | null = null;
     if (manifest.cloudflare.length) {
-      if (cf) {
+      if (!cf) parts.cloudflare = "not_configured";
+      else if (onDemand) parts.cloudflare = "on_demand";
+      else {
         try {
           cloudflare = await mintCloudflareToken({ cf, name: `grant ${row.env} ${id}`, policies: manifest.cloudflare, expiresAt, fetchImpl: this.fetchImpl });
+          parts.cloudflare = { tokenId: cloudflare.id, accountId: cf.accountId, missing: cloudflare.missing };
         } catch (err) {
           console.error(`grant ${id}: Cloudflare token failed: ${(err as Error).message}`);
-          throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token; try again");
+          if (!partial) throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token; try again");
+          parts.cloudflare = "failed";
         }
-        parts.cloudflare = { tokenId: cloudflare.id, accountId: cf.accountId, missing: cloudflare.missing };
-      } else parts.cloudflare = "not_configured";
+      }
     }
     let tailscale: { id: string; value: string } | null = null;
     if (manifest.tailscale) {
       const ts = this.config.tailscale ?? null;
-      if (ts) {
+      if (ts && onDemand) parts.tailscale = "on_demand";
+      else if (ts) {
         try {
           tailscale = await mintTailscaleKey({ ts, tags: manifest.tailscale.tags, expiresAt, now, description: `grant ${row.env}`, fetchImpl: this.fetchImpl });
           parts.tailscale = { keyId: tailscale.id };
@@ -425,19 +496,29 @@ export class Issuer {
       } else parts.seal = "not_configured";
     }
     const token = `cg_${randomB64(32)}`;
-    const { meta } = await this.db.prepare(
-      `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?
-       WHERE id = ? AND status = 'approved' AND renew_until > ?`
-    ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts),
-      cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, tailscale?.id ?? null, id, now).run();
+    const mintedNow = [
+      ...(cloudflare ? [{ kind: "cloudflare" as const, id: cloudflare.id, accountId: cf!.accountId }] : []),
+      ...(tailscale ? [{ kind: "tailscale" as const, id: tailscale.id, accountId: null }] : [])
+    ];
+    let meta: { changes?: number };
+    try {
+      ({ meta } = await this.db.prepare(
+        `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?
+         WHERE id = ? AND status = 'approved' AND renew_until > ?`
+      ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts),
+        cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, tailscale?.id ?? null, id, now).run());
+    } catch (err) {
+      // The database failed after the provider minted: nothing records these credentials, so they are taken back
+      // here (recorded as orphans when the database answers again, deleted directly when it does not). The sweep's
+      // reconciliation finds a Cloudflare token that even this misses.
+      await this.discard(mintedNow).catch(() => this.deleteUnrecorded(mintedNow));
+      throw err;
+    }
     row = await this.row(id);
     if (meta.changes !== 1) {
       // Lost a race: collected or revoked meanwhile. What was minted for this answer is not handed out; it is recorded
       // first, so a failed delete is retried by the sweep.
-      await this.discard([
-        ...(cloudflare ? [{ kind: "cloudflare" as const, id: cloudflare.id, accountId: cf!.accountId }] : []),
-        ...(tailscale ? [{ kind: "tailscale" as const, id: tailscale.id, accountId: null }] : [])
-      ]);
+      await this.discard(mintedNow);
       if (row.status === "issued") throw new HttpError(409, "already_issued", "This grant was already collected; ask for a new one");
       return this.requesterView(row);
     }
@@ -459,6 +540,84 @@ export class Issuer {
       sealKeys,
       seals
     };
+  }
+
+  // Mints a credential the grant's claim left out: one that failed then ("failed"), or all of them in a deployment
+  // that mints on demand ("on_demand"). With the grant's own token, once per grant and kind; the value is answered
+  // once and never stored.
+  async mint(request: Request, id: string, kind: "cloudflare" | "tailscale") {
+    const grant = await this.grantFor(grantToken(request));
+    if (!grant || grant.id !== id) throw new HttpError(401, "grant_token_required", "Send this grant's live token");
+    const state = (grant.parts ? JSON.parse(grant.parts) : {})[kind];
+    if (state !== "failed" && state !== "on_demand") {
+      throw new HttpError(409, "nothing_to_mint", state && typeof state === "object" ? "This grant already has that credential" : "This grant has no such credential to mint");
+    }
+    const manifest = this.manifest();
+    if ((await manifestHash(manifest)) !== grant.manifest_hash) {
+      throw new HttpError(409, "manifest_changed", "The grant manifest changed after this grant was issued; ask for a new grant");
+    }
+    const expiresAt = grant.expires_at!;
+    const now = this.now();
+    if (kind === "cloudflare") {
+      const cf = this.config.cloudflare ?? null;
+      if (!cf || !manifest.cloudflare.length) throw new HttpError(409, "nothing_to_mint", "This grant has no such credential to mint");
+      let minted: { id: string; value: string; missing: string[] };
+      try {
+        minted = await mintCloudflareToken({ cf, name: `grant ${grant.env} ${id}`, policies: manifest.cloudflare, expiresAt, fetchImpl: this.fetchImpl });
+      } catch (err) {
+        console.error(`grant ${id}: Cloudflare token failed: ${(err as Error).message}`);
+        throw new HttpError(502, "cloudflare_failed", "Could not mint the Cloudflare token; try again");
+      }
+      const orphan = [{ kind: "cloudflare" as const, id: minted.id, accountId: cf.accountId }];
+      let changes: number | undefined;
+      try {
+        ({ meta: { changes } } = await this.db.prepare(
+          `UPDATE grants SET cf_token_id = ?, cf_account_id = ?, parts = json_set(parts, '$.cloudflare', json(?))
+           WHERE id = ? AND status = 'issued' AND expires_at > ? AND cf_token_id IS NULL`
+        ).bind(minted.id, cf.accountId, JSON.stringify({ tokenId: minted.id, accountId: cf.accountId, missing: minted.missing }), id, now).run());
+      } catch (err) {
+        await this.discard(orphan).catch(() => this.deleteUnrecorded(orphan));
+        throw err;
+      }
+      if (changes !== 1) {
+        await this.discard(orphan);
+        throw new HttpError(409, "nothing_to_mint", "This grant already has that credential, or has ended");
+      }
+      console.log(JSON.stringify({ event: "grant_minted", grant: id, env: grant.env, kind }));
+      const buckets = manifest.cloudflare.filter((policy) => policy.scope === "r2-bucket").map((policy) => policy.bucket!);
+      return {
+        cloudflareToken: minted.value,
+        cloudflareAccountId: cf.accountId,
+        missing: minted.missing,
+        r2: buckets.length ? await r2Credentials(cf.accountId, minted, buckets) : null
+      };
+    }
+    const ts = this.config.tailscale ?? null;
+    if (!ts || !manifest.tailscale) throw new HttpError(409, "nothing_to_mint", "This grant has no such credential to mint");
+    let key: { id: string; value: string };
+    try {
+      key = await mintTailscaleKey({ ts, tags: manifest.tailscale.tags, expiresAt, now, description: `grant ${grant.env}`, fetchImpl: this.fetchImpl });
+    } catch (err) {
+      console.error(`grant ${id}: Tailscale key failed: ${(err as Error).message}`);
+      throw new HttpError(502, "tailscale_failed", "Could not mint the Tailscale key; try again");
+    }
+    const orphan = [{ kind: "tailscale" as const, id: key.id, accountId: null }];
+    let changes: number | undefined;
+    try {
+      ({ meta: { changes } } = await this.db.prepare(
+        `UPDATE grants SET ts_key_id = ?, parts = json_set(parts, '$.tailscale', json(?))
+         WHERE id = ? AND status = 'issued' AND expires_at > ? AND ts_key_id IS NULL`
+      ).bind(key.id, JSON.stringify({ keyId: key.id }), id, now).run());
+    } catch (err) {
+      await this.discard(orphan).catch(() => this.deleteUnrecorded(orphan));
+      throw err;
+    }
+    if (changes !== 1) {
+      await this.discard(orphan);
+      throw new HttpError(409, "nothing_to_mint", "This grant already has that credential, or has ended");
+    }
+    console.log(JSON.stringify({ event: "grant_minted", grant: id, env: grant.env, kind }));
+    return { tailscaleAuthKey: key.value };
   }
 
   // The environment's seal epoch: how many times it was revoked. Part of its own (scope "env") seal keys.
@@ -565,10 +724,21 @@ export class Issuer {
          SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
          ON CONFLICT (env) DO UPDATE SET key_hash = excluded.key_hash, renew_until = excluded.renew_until,
            manifest_hash = excluded.manifest_hash, approved_by = excluded.approved_by, approved_at = excluded.approved_at`
-      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.id, now)
+      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.id, now),
+      // Other containers of the same environment that asked with the same environment key for the same manifest (each
+      // new container asks once when the manifest changes) are approved with it: each would be approved by itself the
+      // moment it asked again. Only when the key stays the one they presented.
+      this.db.prepare(
+        `UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, renewed_from = ?
+         WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND id != ? AND ? = 1
+           AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)`
+      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.id, envKey ? 0 : 1, row.id, now)
     ]);
     if (updated.meta.changes !== 1) throw new HttpError(409, "grant_not_pending", "This grant is no longer waiting");
     console.log(JSON.stringify({ event: "grant_approved", grant: row.id, env: row.env, by, newEnvKey: Boolean(envKey) }));
+    if (row.anonymous) {
+      await this.alert({ kind: "environment_approved", key: row.env, rows: [["Environment", row.env], ["Request", row.id], ["Approved by", by], ["From", row.requested_from], ["Note", row.note]] });
+    }
     return { ...this.view(await this.row(row.id)), ...(envKey ? { envKeyValue: envKey } : {}) };
   }
 
@@ -708,6 +878,54 @@ export class Issuer {
     return results.map((row) => row.id);
   }
 
+  // Deletes minted credentials that could not even be recorded. Never throws.
+  private async deleteUnrecorded(items: { kind: "cloudflare" | "tailscale"; id: string; accountId: string | null }[]): Promise<void> {
+    for (const item of items) {
+      try {
+        if (item.kind === "cloudflare" && this.config.cloudflare) {
+          await deleteCloudflareToken({ cf: { ...this.config.cloudflare, accountId: item.accountId ?? this.config.cloudflare.accountId }, tokenId: item.id, fetchImpl: this.fetchImpl });
+        } else if (item.kind === "tailscale" && this.config.tailscale) {
+          await deleteTailscaleKey({ ts: this.config.tailscale, keyId: item.id, fetchImpl: this.fetchImpl });
+        }
+      } catch (err) {
+        console.error(`unrecorded ${item.kind} credential: delete failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  // Cloudflare tokens named after one of this issuer's grants ("grant <env> <grant id>") that the grant does not
+  // record: minted for a claim whose answer and whose record were both lost. They become orphans, which the sweep
+  // deletes. A token whose name names no grant of this issuer is left alone (another issuer may share the account), and
+  // so is one minted in the last few minutes (its claim may still be writing its record).
+  private async reconcile(): Promise<number> {
+    const cf = this.config.cloudflare;
+    if (!cf) return 0;
+    let found = 0;
+    try {
+      const now = this.now();
+      const tokens = await listCloudflareTokens({ cf, fetchImpl: this.fetchImpl });
+      const { results } = await this.db.prepare(
+        "SELECT cf_token_id AS id FROM grants WHERE cf_token_id IS NOT NULL AND cf_deleted_at IS NULL UNION SELECT id FROM orphans WHERE kind = 'cloudflare'"
+      ).all<{ id: string }>();
+      const recorded = new Set(results.map((row) => row.id));
+      for (const token of tokens) {
+        const id = token.name.match(/^grant \S+ (cg-[a-z0-9]{12,40})$/)?.[1];
+        if (!id || recorded.has(token.id) || (token.issuedOn !== null && token.issuedOn > now - 10 * 60_000)) continue;
+        const row = await this.db.prepare("SELECT cf_token_id FROM grants WHERE id = ?").bind(id).first<{ cf_token_id: string | null }>();
+        if (!row || row.cf_token_id === token.id) continue;
+        const { meta } = await this.db.prepare("INSERT OR IGNORE INTO orphans (kind, id, account_id, created_at) VALUES ('cloudflare', ?, ?, ?)")
+          .bind(token.id, cf.accountId, now).run();
+        if (meta.changes === 1) {
+          found += 1;
+          console.log(JSON.stringify({ event: "unrecorded_token", grant: id }));
+        }
+      }
+    } catch (err) {
+      console.error(`reconcile: ${(err as Error).message}`);
+    }
+    return found;
+  }
+
   // Records minted credentials that were never handed out, then deletes them; a failed delete stays recorded.
   private async discard(items: { kind: "cloudflare" | "tailscale"; id: string; accountId: string | null }[]): Promise<void> {
     for (const item of items) {
@@ -756,13 +974,24 @@ export class Issuer {
   }
 
   // Periodic upkeep: lapse stale requests, drop used-up challenges, delete the Cloudflare tokens of expired and
-  // revoked grants, the Tailscale keys of revoked ones (expired keys lapse by themselves), and orphaned credentials.
+  // revoked grants, the Tailscale keys of revoked ones (expired keys lapse by themselves), and orphaned credentials,
+  // after looking for Cloudflare tokens no record knows. What stays undeleted is mailed (at most every six hours).
   async sweep(): Promise<{ cloudflarePending: string[]; tailscalePending: string[]; orphansPending: string[] }> {
     await this.lapse();
     await this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(this.now()).run();
+    await this.db.prepare("DELETE FROM alerts WHERE sent_at <= ?").bind(this.now() - 7 * DAY).run();
     const cf = await this.deleteMinted("status = 'revoked' OR expires_at <= ?", [this.now()]);
     const ts = await this.deleteTailscaleKeys("status = 'revoked' AND expires_at > ?", [this.now()]);
-    return { cloudflarePending: cf.pending, tailscalePending: ts, orphansPending: await this.deleteOrphans() };
+    await this.reconcile();
+    const pending = { cloudflarePending: cf.pending, tailscalePending: ts, orphansPending: await this.deleteOrphans() };
+    const total = pending.cloudflarePending.length + pending.tailscalePending.length + pending.orphansPending.length;
+    if (total) {
+      await this.alert({
+        kind: "cleanup_pending", key: "sweep", quietMs: 6 * HOUR,
+        rows: [["Cloudflare tokens", String(pending.cloudflarePending.length)], ["Tailscale keys", String(pending.tailscalePending.length)], ["Orphans", String(pending.orphansPending.length)]]
+      });
+    }
+    return pending;
   }
 
   // The grant list for the approval page, behind a passkey: step 1, the options.

@@ -26,6 +26,15 @@ environment                         issuer                                owner 
 - **Renewal.** Inside the approved window and while the manifest is unchanged, a request carrying the current grant's
   token (a running container) or the **environment key** (handed out once at approval; a new container of the same
   environment) is approved at once. Anything else waits for the owner again.
+- **Limits on renewal.** A grant renews **once** with its token: a second renewal of the same grant answers
+  `409 already_renewed` and is reported to the owner, because it means the token is used in two places (or a container
+  retried; it then renews with the environment key). An environment holds at most `MAX_LIVE_GRANTS` (60) live grants
+  at a time; beyond that a request answers `429 too_many_live_grants`, so neither a loop nor a stolen credential can
+  mint without end (Cloudflare caps the tokens of an account). A renewal that was approved by itself and not collected
+  within an hour lapses.
+- **Waiting requests.** A request of an environment approved before waits for a day (`KNOWN_TTL_HOURS`), at most ten
+  per environment. Every new container of an environment asks once when the manifest changes: the owner is mailed
+  once per environment, and approving one request approves the others that came with the same environment key.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
   queue (per client IP and per hour) and lapses after 30 minutes.
 - **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key,
@@ -43,7 +52,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | | |
 |---|---|
 | `POST /grants` | `{"env", "note"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. |
-| `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. |
+| `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
+| `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
 | `GET /services/<service>/keys/<KEY>` | One value. |
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
@@ -73,6 +83,9 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key of every version, so nothing sealed before can be opened. To rotate one key, raise its version in the manifest instead (below). |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
+| `ALERT_EVENTS` | Which alerts are mailed to `NOTIFY_TO` (below). Unset: all but `ci_token`. |
+| `MAX_LIVE_GRANTS`, `KNOWN_TTL_HOURS` | Live grants per environment (default 60); hours a known environment's request waits (default 24). |
+| `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
@@ -115,6 +128,8 @@ nobody gets more than what was approved.
 
 Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
 expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
+The sweep also lists the account's tokens and deletes any that is named after one of this issuer's grants
+(`grant <env> <grant id>`) but that the grant does not record: a token minted for a claim whose record was lost.
 
 ### Seal keys
 
@@ -169,6 +184,22 @@ the owner gets an email with a link straight to the request (`<APPROVE_URL>#<che
 approving is one passkey touch. Such a request proves which environment asks (its environment key or grant token). A
 stranger's request mails nobody: anyone can ask under any name, so only the asking session shows its code, as a link
 to the same page.
+
+### Alerts
+
+Besides approval notices, the owner is mailed when something happens that should not wait for someone to read the
+Worker's logs. Each alert is sent at most once an hour per environment or rule (cleanup: every six hours).
+
+| | |
+|---|---|
+| `environment_approved` | A request from an environment not approved before was approved. |
+| `renewal_refused` | A grant's token was used to renew a second time. |
+| `limit_reached` | An environment reached its limit of live grants or waiting requests. |
+| `cleanup_pending` | The sweep could not delete minted credentials of ended grants. |
+| `ci_refused` | A GitHub Actions run with a valid OIDC token matched no CI rule. |
+| `ci_token` | A CI run was given a Cloudflare token. Off unless `ALERT_EVENTS` lists it: every deploy would mail. |
+
+`ALERT_EVENTS` (a list, or comma separated) replaces the default set; an empty list mails none.
 
 ### Values
 

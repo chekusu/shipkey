@@ -14,6 +14,7 @@ import { b64urlEncode, type SigningKey, utf8 } from "./crypto";
 import type { D1Database } from "./db";
 import { HttpError } from "./grants";
 import { type CloudflareIssuer, deleteCloudflareToken, mintCloudflareToken } from "./minters";
+import { type Mailer, sendAlert } from "./notify";
 import { type GithubClaims, OidcError, verifyGithubToken } from "./oidc";
 import type { CloudflarePolicy } from "./manifest";
 
@@ -116,6 +117,8 @@ export interface CiConfig {
   audience: string;
   cloudflare: CloudflareIssuer | null;
   signingKey: SigningKey | null;
+  mailer?: Mailer | null;               // alerts: a refused run, and (when asked for) every token handed out
+  alerts?: readonly string[];
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -138,6 +141,10 @@ export class Ci {
     const rule = matchRule(this.config.rules, claims);
     if (!rule) {
       console.log(JSON.stringify({ event: "ci_refused", repository: claims.repository, ref: claims.ref, workflow: claims.workflow_ref, eventName: claims.event_name }));
+      await sendAlert({
+        db: this.config.db, mailer: this.config.mailer ?? null, kinds: this.config.alerts, now: this.now(), fetchImpl: this.config.fetchImpl,
+        alert: { kind: "ci_refused", key: String(claims.repository), rows: [["Repository", String(claims.repository)], ["Ref", String(claims.ref)], ["Workflow", String(claims.workflow_ref)], ["Event", String(claims.event_name)], ["Run", String(claims.run_id ?? "")]] }
+      });
       throw new HttpError(403, "no_ci_rule", "No CI rule matches this repository, ref and workflow");
     }
     return { claims, rule };
@@ -176,6 +183,10 @@ export class Ci {
       throw err;
     }
     console.log(JSON.stringify({ event: "ci_token", rule: rule.name, repository: claims.repository, ref: claims.ref, run: runId, until: new Date(expiresAt).toISOString() }));
+    await sendAlert({
+      db: this.config.db, mailer: this.config.mailer ?? null, kinds: this.config.alerts, now, fetchImpl: this.config.fetchImpl,
+      alert: { kind: "ci_token", key: rule.name, rows: [["Rule", rule.name], ["Repository", String(claims.repository)], ["Ref", String(claims.ref)], ["Run", runId], ["Until", new Date(expiresAt).toISOString()]] }
+    });
     return {
       rule: rule.name,
       cloudflareToken: minted.value,
