@@ -115,12 +115,17 @@ function recordUsage(env: Env, claims: GrantClaims, provider: string, method: st
 let staticPoolsCache: { raw: string; pools: Pools } | null = null;
 let storedPools: { pools: Pools; at: number; readAt: number } | null = null;
 let poolRead: Promise<void> | null = null;
+let poolTriedAt = 0;                 // the last read of the store, whatever came of it
 const POOL_REFRESH_MS = 60_000;
+// Without a document yet (a store that cannot be read, or holds nothing valid), read again at most this often: every
+// request in between is answered 503 pool_unavailable rather than becoming a read of its own.
+const POOL_RETRY_MS = 10_000;
 
 export function resetPools(): void {
   staticPoolsCache = null;
   storedPools = null;
   poolRead = null;
+  poolTriedAt = 0;
 }
 
 function listOf(value: string | string[] | undefined): string[] {
@@ -131,16 +136,17 @@ function listOf(value: string | string[] | undefined): string[] {
   return text.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
-export async function poolsOf(env: Env, routes: Routes, now = Date.now()): Promise<Pools | null> {
+export async function poolsOf(env: Env, routes: Routes, now = Date.now(), background?: (work: Promise<unknown>) => void): Promise<Pools | null> {
   const providers = Object.keys(routes.providers);
   if (!env.POOL_STORE) {
     const raw = typeof env.POOLS === "string" ? env.POOLS : env.POOLS ? JSON.stringify(env.POOLS) : "";
     if (!staticPoolsCache || staticPoolsCache.raw !== raw) staticPoolsCache = { raw, pools: parsePools(raw, providers) };
     return staticPoolsCache.pools;
   }
-  if (!storedPools || now - storedPools.readAt > POOL_REFRESH_MS) {
+  if (!poolRead && now - poolTriedAt >= (storedPools ? POOL_REFRESH_MS : POOL_RETRY_MS)) {
     const store = env.POOL_STORE;
-    poolRead ??= (async () => {
+    poolTriedAt = now;
+    poolRead = (async () => {
       try {
         const doc = await verifyPoolDocument(await store.get(env.POOL_STORE_KEY || "pools"), listOf(env.POOL_PUBLIC_KEYS), providers);
         // An older document never replaces a newer one (a stale KV read at another location).
@@ -153,9 +159,11 @@ export async function poolsOf(env: Env, routes: Routes, now = Date.now()): Promi
         poolRead = null;
       }
     })();
-    // Answer from the last document while a refresh runs; wait only when there is none.
-    if (!storedPools) await poolRead;
+    // A refresh outlives the response it started with (the Worker's waitUntil), so a new document is not lost.
+    background?.(poolRead);
   }
+  // Answer from the last document while a refresh runs; wait only when there is none.
+  if (!storedPools && poolRead) await poolRead;
   return storedPools?.pools ?? null;
 }
 
@@ -271,7 +279,7 @@ export default {
     if (claims.origin) {
       let pools: Pools | null;
       try {
-        pools = await poolsOf(env, routes);
+        pools = await poolsOf(env, routes, Date.now(), (work) => ctx?.waitUntil(work));
       } catch (err) {
         console.error(`pools misconfigured: ${(err as Error).message}`);
         return json(503, { error: "gateway_misconfigured" });

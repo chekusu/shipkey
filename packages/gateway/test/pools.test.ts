@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import worker, { resetPools, type Env } from "../src/index";
+import worker, { poolsOf, resetPools, type Env } from "../src/index";
 import { parsePools, rankMembers, readVerdict, resetCooldowns, signPoolDocument, verifyPoolDocument, type Pool } from "../src/pools";
 import { resetRevocations } from "../src/revocations";
 import { b64urlEncode, signGrantToken, verifyGrantToken, type GrantClaims } from "../src/token";
@@ -264,6 +264,32 @@ describe("signed pools from a store", () => {
     const doc = await signPoolDocument(POOLS, poolKey);
     expect((await call("/openai/v1/models", await session(), {}, { POOL_STORE: store(doc), POOL_PUBLIC_KEYS: poolPublic })).status).toBe(200);
     expect((await call("/openai/v1/models", await session(), {}, { POOL_STORE: store(null, true), POOL_PUBLIC_KEYS: poolPublic })).status).toBe(200);
+  });
+
+  test("the store is read at most once a minute, and a failing one at most every 10 seconds", async () => {
+    const routes = { providers: { openai: {}, anthropic: {} } } as any;
+    let reads = 0;
+    let fail = true;
+    let doc = await signPoolDocument(POOLS, poolKey, 1000);
+    const counted = { get: async () => { reads++; if (fail) throw new Error("kv down"); return doc; } };
+    const e = env({ POOL_STORE: counted, POOL_PUBLIC_KEYS: poolPublic });
+    const t = 1_000_000_000_000;
+    for (let i = 0; i < 5; i++) expect(await poolsOf(e, routes, t + i)).toBeNull();
+    expect(reads).toBe(1);
+    fail = false;
+    expect(await poolsOf(e, routes, t + 9_000)).toBeNull();
+    expect(reads).toBe(1);
+    expect(await poolsOf(e, routes, t + 10_000)).not.toBeNull();
+    expect(reads).toBe(2);
+    expect(await poolsOf(e, routes, t + 50_000)).not.toBeNull();
+    expect(reads).toBe(2);
+    // A refresh with a document in hand answers at once and hands its read to the Worker's waitUntil.
+    doc = await signPoolDocument({}, poolKey, 2000);
+    const kept: Promise<unknown>[] = [];
+    expect(Object.keys((await poolsOf(e, routes, t + 70_001, (work) => kept.push(work)))!)).not.toHaveLength(0);
+    expect(kept).toHaveLength(1);
+    await Promise.all(kept);
+    expect(await poolsOf(e, routes, t + 70_002)).toEqual({});
   });
 
   test("tokens whose key has no origin never touch pools, even when the store is down", async () => {
