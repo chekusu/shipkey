@@ -76,6 +76,7 @@ export interface Env {
   APNS_KEY_SEALED?: string;                // the same key sealed to this deployment (sealed.ts), instead of the secret
   APNS_KEY_ID?: string;                    // that key's id (10 characters)
   APPLE_APP_LINK_PATHS?: unknown;          // more paths whose links open in those apps, e.g. "/provision/*"
+  PROVISIONER_URL?: string;                // where this deployment's provisioner answers, e.g. https://<host>/provision (shipkey.json names it)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -358,7 +359,8 @@ function wellKnown(pathname: string, base: string, env: Env): Response {
       api: `${origin}${base}`,
       gatewayAudience: env.GATEWAY_AUDIENCE || null,
       deployApprovals,
-      apps
+      apps,
+      provisioner: /^https:\/\/[^\s"<>]+$/.test(env.PROVISIONER_URL ?? "") ? env.PROVISIONER_URL!.replace(/\/$/, "") : null
     };
     return json(200, info, { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" });
   }

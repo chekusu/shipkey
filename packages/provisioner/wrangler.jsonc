@@ -30,5 +30,10 @@
     "PROTECTED_WORKERS": ["shipkey-issuer", "shipkey-gateway", "shipkey-provisioner"],
     "MAX_DAYS": "365",
     "CLOUDFLARE_ACCOUNT_ID": ""
+    // Password manager to gateway (README.md): the Worker a connected vault is copied into and the keys it holds.
+    // Also bind the issuer's database as ISSUER_DB (d1_databases above) so paired devices can read the state, and
+    // for 1Password use "main": "src/with-1password.ts" with the alias and flag README.md, "1Password" names.
+    // "GATEWAY_WORKER": "shipkey-gateway",
+    // "GATEWAY_KEYS": ["openai", "gemini"]
   }
 }

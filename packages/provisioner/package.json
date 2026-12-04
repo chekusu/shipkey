@@ -7,6 +7,10 @@
   "scripts": {
     "test": "bun test",
     "dev": "npx wrangler@4 dev",
-    "deploy": "npx wrangler@4 deploy"
+    "deploy": "npx wrangler@4 deploy",
+    "build:1password": "node scripts/op-core.mjs"
+  },
+  "devDependencies": {
+    "@1password/sdk": "0.6.0"
   }
 }
