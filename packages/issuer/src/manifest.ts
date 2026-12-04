@@ -9,7 +9,10 @@
 //   "gateway": { "providers": ["openai", ...] },          // a gateway token for these providers
 //   "jwt": { "audiences": ["registry.example.com"] },     // an EdDSA JWT for services that trust this issuer
 //   "cloudflare": [...], "tailscale": {...}               // minted credentials (README)
-//   "seal": { "names": ["browser-profile"] }               // a stable encryption key per name (derived, never stored)
+//   "seal": { "names": ["notes"],                          // an encryption key per name (derived, never stored)
+//             "keys": [{ "name": "browser-profile", "version": 2,          // ... with a version: raising it rotates the key
+//                        "previous": [{ "version": 1, "until": "2027-01-10" }],   // older ones, to open old data until a date
+//                        "scope": "env" }] }                                // "env": each environment gets its own key
 // }
 
 import { sha256b64 } from "./crypto";
@@ -29,7 +32,15 @@ export interface Manifest {
   tailscale?: { tags: string[] };
   jwt?: { audiences: string[] };
   gateway?: { providers: string[] };
-  seal?: { names: string[] };
+  seal?: { names: string[]; keys?: SealKeySpec[] };
+}
+
+// One seal key of the manifest. `names` entries are version 1, shared, with no previous versions.
+export interface SealKeySpec {
+  name: string;
+  version: number;                                  // raised to rotate: a new key, which earlier grants never held
+  scope: "shared" | "env";                          // shared: the same key in every environment; env: one per environment
+  previous: { version: number; until: string }[];   // handed out too, for opening only, until that time (ISO)
 }
 
 export class ManifestError extends Error {}
@@ -40,12 +51,59 @@ function fail(message: string): never {
 
 const SERVICE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const MAX_SEAL_VERSION = 9999;
+const MAX_SEAL_PREVIOUS = 4;
 const R2_BUCKET = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 function names(value: unknown, label: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item)) fail(`${label} must be a list of names`);
   return [...new Set(value as string[])].sort();
+}
+
+function sealKeySpecs(value: unknown): SealKeySpec[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail("seal.keys must be a list");
+  const version = (v: unknown, label: string): number => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > MAX_SEAL_VERSION) fail(`${label} must be a whole number from 1 to ${MAX_SEAL_VERSION}`);
+    return v as number;
+  };
+  const specs = (value as any[]).map((item, index): SealKeySpec => {
+    const label = `seal.keys[${index}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) fail(`${label} must be an object`);
+    for (const field of Object.keys(item)) if (!["name", "version", "scope", "previous"].includes(field)) fail(`${label}.${field} is not supported`);
+    if (typeof item.name !== "string" || !SERVICE.test(item.name)) fail(`${label}.name must be a lowercase name`);
+    const current = version(item.version ?? 1, `${label}.version`);
+    const scope = item.scope ?? "shared";
+    if (scope !== "shared" && scope !== "env") fail(`${label}.scope must be shared or env`);
+    if (item.previous !== undefined && !Array.isArray(item.previous)) fail(`${label}.previous must be a list`);
+    const previous = ((item.previous ?? []) as any[]).map((old, at) => {
+      const where = `${label}.previous[${at}]`;
+      if (!old || typeof old !== "object" || Array.isArray(old)) fail(`${where} must be { version, until }`);
+      for (const field of Object.keys(old)) if (!["version", "until"].includes(field)) fail(`${where}.${field} is not supported`);
+      const v = version(old.version, `${where}.version`);
+      if (v >= current) fail(`${where}.version must be lower than the current version`);
+      // A previous key always has an end: it exists to re-seal old data, and while it is accepted, whoever held it
+      // can still forge data that opens.
+      const until = typeof old.until === "string" ? Date.parse(old.until) : NaN;
+      if (!Number.isFinite(until)) fail(`${where}.until must be a date (ISO 8601)`);
+      return { version: v, until: new Date(until).toISOString() };
+    }).sort((a, b) => b.version - a.version);
+    if (previous.length > MAX_SEAL_PREVIOUS) fail(`${label}.previous lists more than ${MAX_SEAL_PREVIOUS} versions`);
+    if (new Set(previous.map((old) => old.version)).size !== previous.length) fail(`${label}.previous lists a version twice`);
+    return { name: item.name, version: current, scope, previous };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  if (new Set(specs.map((spec) => spec.name)).size !== specs.length) fail("seal.keys lists a name twice");
+  return specs;
+}
+
+// Every seal key of a manifest, by name: seal.names (version 1, shared) and seal.keys.
+export function sealSpecs(manifest: Manifest): SealKeySpec[] {
+  if (!manifest.seal) return [];
+  return [
+    ...manifest.seal.names.map((name): SealKeySpec => ({ name, version: 1, scope: "shared", previous: [] })),
+    ...(manifest.seal.keys ?? [])
+  ].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function normalizeManifest(input: unknown): Manifest {
@@ -90,7 +148,9 @@ export function normalizeManifest(input: unknown): Manifest {
   if (o.gateway && !providers.length) fail("gateway needs at least one provider");
   const seals = names(o.seal?.names, "seal.names");
   if (seals.some((name) => !SERVICE.test(name))) fail("seal.names must be lowercase names");
-  if (o.seal && !seals.length) fail("seal needs at least one name");
+  const sealKeys = sealKeySpecs(o.seal?.keys);
+  for (const spec of sealKeys) if (seals.includes(spec.name)) fail(`seal: "${spec.name}" is in both names and keys`);
+  if (o.seal && !seals.length && !sealKeys.length) fail("seal needs at least one name");
   return {
     version: 1,
     tokenHours: hours,
@@ -101,7 +161,8 @@ export function normalizeManifest(input: unknown): Manifest {
     ...(tags.length ? { tailscale: { tags } } : {}),
     ...(audiences.length ? { jwt: { audiences } } : {}),
     ...(providers.length ? { gateway: { providers } } : {}),
-    ...(seals.length ? { seal: { names: seals } } : {})
+    // `keys` is left out when unused for the same reason: a manifest with only seal.names keeps its hash.
+    ...(seals.length || sealKeys.length ? { seal: { names: seals, ...(sealKeys.length ? { keys: sealKeys } : {}) } } : {})
   };
 }
 

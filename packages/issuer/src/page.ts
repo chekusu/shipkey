@@ -15,7 +15,7 @@ const TEXT = {
     approve_hint: "Your passkey signs this request and exactly these permissions; it cannot approve anything else.",
     grants_title: "Grants", grants_lead: "Every environment and what it holds. Revoking ends its grants and its environment key at once.",
     show_grants: "Show grants with passkey", hours: "{h} h at a time, renewing without you for {d} days", g_gateway: "Model gateway",
-    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
+    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", seal_env: "per environment", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
     done: "{env}: {status}.", done_ok: "{env}: {status}. The session picks it up by itself.",
     envkey_title: "Environment key \u2014 shown only now.",
     envkey_how: "Store it as this environment's network secret for {host} with header x-cloud-env-key. New containers renew with it.",
@@ -31,7 +31,7 @@ const TEXT = {
     approve_hint: "passkey 只签这一个申请和上面这些权限，不能拿去批准别的。",
     grants_title: "授权列表", grants_lead: "所有环境和它们拿到的东西。吊销会立刻结束它的授权和环境密钥。",
     show_grants: "用 passkey 查看", hours: "每次 {h} 小时，{d} 天内自动续期，不用你再批", g_gateway: "模型网关",
-    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
+    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", seal_env: "每个环境一把", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
     done: "{env}：{status}。", done_ok: "{env}：{status}。会话会自己领取。",
     envkey_title: "环境密钥，只显示这一次。",
     envkey_how: "把它存成这个环境的 network secret：host 填 {host}，header 填 x-cloud-env-key。新容器靠它自动续期。",
@@ -144,7 +144,9 @@ function grantsOf(m) {
   if (m.jwt) group(t("g_jwt"), m.jwt.audiences);
   for (const p of m.cloudflare || []) group(t("g_cloudflare", { scope: p.scope + (p.bucket ? " " + p.bucket : "") }), p.permissions);
   if (m.tailscale) group(t("g_tailscale"), m.tailscale.tags);
-  if (m.seal) group(t("g_seal"), m.seal.names);
+  // name@version, the versions still opened next to it, and whether each environment has its own.
+  if (m.seal) group(t("g_seal"), (m.seal.names || []).concat((m.seal.keys || []).map((k) =>
+    k.name + "@" + k.version + (k.previous || []).map((old) => " +@" + old.version).join("") + (k.scope === "env" ? " \u00b7 " + t("seal_env") : ""))));
   for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group(t("g_reads", { svc }), keys);
   return box;
 }
