@@ -17,6 +17,10 @@ import {
   type AppleSpec, AppleSpecError, appleCanonical, AppStoreConnect, ASC_NEW_APP_URL, type AscKey, type Hayabuild, parseAppleSpec, runAppleSetup, type Steps
 } from "./appstore";
 import { backendCanonical, type BackendSpec, BackendSpecError, parseBackendSpec } from "./backend";
+import {
+  checkDomain, domainCanonical, type DomainOutcome, type DomainSpec, DomainSpecError, domainSpec, parseDomainAsk, priceDrift, type Registrar,
+  registerDomain, registrationStatus
+} from "./domain";
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -58,6 +62,9 @@ export interface ProvisionerConfig {
   appleTesters?: string[];
   // The backend part (src/backend.ts): the sha256 (base64url) of the token the TYO runner pulls approved plans with.
   backendRunnerTokenHash?: string | null;
+  // The domain part (src/domain.ts): a token that may check and register domains, and the most one plan may cost (USD).
+  registrar?: Registrar | null;
+  domainMaxTotal?: number | null;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -75,6 +82,8 @@ const APPLE_RETRY_MS = 30 * 60_000;
 const APPLE_GIVE_UP_MS = 14 * 86_400_000;
 const BACKEND_HANDOVER_MS = 7 * 86_400_000;
 const BACKEND_STATES = ["provisioned", "failed", "refused"];
+const DOMAIN_POLL_MS = 3 * 86_400_000;
+const DOMAIN_REFRESH_MS = 20_000;
 
 export function requestCode(): string {
   let chars = "";
@@ -100,15 +109,19 @@ export interface Plan {
   audience: string | null;
   apple: AppleSpec | null;
   backend?: BackendSpec | null;
+  domain?: DomainSpec | null;
 }
 
 // What the hash covers, in order. A plan without an apple or a backend block hashes exactly as before they existed, so
 // requests made then stay approvable. With a backend block the apple slot is always there (null without one), so the
 // two can never stand in for each other. The TYO runner rebuilds this list from what GET /backend/approved hands it.
+// With a domain block both slots are always there (null when absent) and the domain's canonical form comes last, so
+// the backend stays at the same index and plans without a domain hash as before.
 export const planParts = (plan: Plan): unknown[] => [
   plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience,
-  ...(plan.apple || plan.backend ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
-  ...(plan.backend ? [backendCanonical(plan.backend)] : [])
+  ...(plan.apple || plan.backend || plan.domain ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
+  ...(plan.backend || plan.domain ? [plan.backend ? backendCanonical(plan.backend) : null] : []),
+  ...(plan.domain ? [domainCanonical(plan.domain)] : [])
 ];
 export const planHash = (plan: Plan) => sha256b64(JSON.stringify(planParts(plan)));
 
@@ -122,6 +135,12 @@ interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
   audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
   decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null; backend?: string | null;
+  domain?: string | null;
+}
+
+interface DomainRow {
+  request_id: string; product: string; name: string; state: string; message: string | null; created_at: number; updated_at: number;
+  until_at: number; mailed: string | null;
 }
 
 interface BackendRow {
@@ -148,7 +167,8 @@ export class Provisioner {
     // The plan as asked and approved: never today's configuration.
     return {
       product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days,
-      audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null, backend: row.backend ? JSON.parse(row.backend) : null
+      audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null, backend: row.backend ? JSON.parse(row.backend) : null,
+      domain: row.domain ? JSON.parse(row.domain) : null
     };
   }
 
@@ -158,8 +178,17 @@ export class Provisioner {
       id: row.id, status: row.status, product: plan.product, worker: plan.worker, secretName: plan.secretName,
       providers: plan.providers, days: plan.days, audience: plan.audience, note: row.note, requestedBy: row.requested_by,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), decidedAt: iso(row.decided_at), decidedBy: row.decided_by,
-      token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null
+      token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null, domain: plan.domain ?? null
     };
+  }
+
+  private async domainOf(id: string) {
+    return this.db.prepare("SELECT * FROM domain_registrations WHERE request_id = ?").bind(id).first<DomainRow>();
+  }
+
+  private domainView(run: DomainRow | null) {
+    if (!run) return null;
+    return { name: run.name, state: run.state, message: run.message, updatedAt: iso(run.updated_at) };
   }
 
   private async backendOf(id: string) {
@@ -201,7 +230,7 @@ export class Provisioner {
     return asker;
   }
 
-  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown }) {
+  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown; domain?: unknown }) {
     const asker = await this.asker(request);
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
@@ -223,24 +252,41 @@ export class Provisioner {
       throw err;
     }
     if (backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
-    if (!providers.length && !apple && !backend) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple or backend block)");
+    let ask: ReturnType<typeof parseDomainAsk>;
+    try { ask = parseDomainAsk(body?.domain); } catch (err) {
+      if (err instanceof DomainSpecError) throw new HttpError(400, "bad_domain", err.message);
+      throw err;
+    }
+    if (!providers.length && !apple && !backend && !ask) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple, backend or domain block)");
     const unknown = providers.filter((p) => !this.config.providers.includes(p));
     if (unknown.length) throw new HttpError(400, "provider_not_offered", `Not offered: ${unknown.join(", ")}`);
     const days = Number(body?.days ?? this.config.maxDays);
     if (!Number.isInteger(days) || days < 1 || days > this.config.maxDays) throw new HttpError(400, "bad_days", `days: 1-${this.config.maxDays}`);
+    let domain: DomainSpec | null = null;
+    if (ask) {
+      const registrar = this.config.registrar;
+      if (!registrar) throw new HttpError(503, "domain_not_configured", "This provisioner cannot register domains");
+      // The price the owner approves is the one Cloudflare answers now; the approval checks it again.
+      let check;
+      try { check = await checkDomain(this.f, registrar, ask.name); } catch (err) { throw new HttpError(502, "domain_check_failed", (err as Error).message.slice(0, 200)); }
+      try { domain = domainSpec(ask, check, this.config.domainMaxTotal ?? null); } catch (err) {
+        if (err instanceof DomainSpecError) throw new HttpError(409, "domain_not_offered", err.message);
+        throw err;
+      }
+    }
     const now = this.now();
-    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend };
+    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend, domain };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
       audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
       decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null,
-      backend: backend ? backendCanonical(backend) : null
+      backend: backend ? backendCanonical(backend) : null, domain: domain ? domainCanonical(domain) : null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend).run();
-    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}`);
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend, domain)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend, row.domain).run();
+    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}${domain ? ` domain ${domain.name} ${domain.total} ${domain.currency}` : ""}`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
     return { request: this.view(row), code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), notified };
@@ -253,7 +299,8 @@ export class Provisioner {
     if (!row) throw new HttpError(404, "not_found", "No such request");
     return {
       id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple),
-      backend: this.backendView(await this.backendOf(row.id))
+      backend: this.backendView(await this.backendOf(row.id)),
+      domain: this.domainView(await this.refreshDomain(await this.domainOf(row.id), DOMAIN_REFRESH_MS))
     };
   }
 
@@ -279,7 +326,8 @@ export class Provisioner {
   async find(body: { code?: unknown }) {
     const row = await this.byCode(body?.code);
     return {
-      request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple), backendRun: this.backendView(await this.backendOf(row.id)) }
+      request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple), backendRun: this.backendView(await this.backendOf(row.id)),
+        domainRun: this.domainView(await this.domainOf(row.id)) }
     };
   }
 
@@ -419,6 +467,7 @@ export class Provisioner {
     if (plan.providers.length && !cf) throw new HttpError(503, "cloudflare_not_configured", "The provisioner cannot write Worker secrets");
     if (plan.apple && !this.config.asc) throw new HttpError(503, "asc_not_configured", "The provisioner has no App Store Connect key");
     if (plan.backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
+    if (plan.domain && !this.config.registrar) throw new HttpError(503, "domain_not_configured", "This provisioner cannot register domains");
     const now = this.now();
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
@@ -426,12 +475,14 @@ export class Provisioner {
     // The backend part goes to the TYO runner first: it does not depend on anything below, and a failed token write must
     // not keep an approved backend plan from running.
     const backendRun = plan.backend ? await this.handOver(row, plan.backend, approval) : null;
+    // The domain next, for the same reason; it charges the card, so it is sent once and only polled after that.
+    const domainRun = plan.domain ? await this.startDomain(row, plan.domain) : null;
     if (!plan.providers.length) {
-      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : ""].filter(Boolean).join("; "));
+      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : ""].filter(Boolean).join("; "));
       const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
       return {
         ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-        backendRun: this.backendView(backendRun)
+        backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun)
       };
     }
     const gid = `pg-${randomHex(10)}`;
@@ -455,7 +506,7 @@ export class Provisioner {
       await this.publishRevoked();
       await this.audit("write_failed", row.id, plan.product, approver, message);
       console.error(`provision ${row.id}: ${message}`);
-      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun) };
+      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun) };
     }
     const replaced = await this.db.prepare(
       "UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE worker = ? AND secret_name = ? AND gid != ? AND revoked_at IS NULL RETURNING gid"
@@ -470,7 +521,7 @@ export class Provisioner {
     const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
     return {
       ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-      backendRun: this.backendView(backendRun)
+      backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun)
     };
   }
 
@@ -541,6 +592,67 @@ export class Provisioner {
   }
 
   // The App Store steps of an approved plan: recorded, then run once now; the cron runs what is still waiting.
+  // Registers the approved domain: checks again that it is still available at no more than the approved price, records
+  // the attempt (so it can never be sent twice), then sends it once. What is still running is polled by status() and
+  // the cron.
+  private async startDomain(row: RequestRow, spec: DomainSpec): Promise<DomainRow> {
+    const registrar = this.config.registrar!;
+    const now = this.now();
+    const claimed = await this.db.prepare(
+      `INSERT OR IGNORE INTO domain_registrations (request_id, product, name, state, message, created_at, updated_at, until_at)
+       VALUES (?, ?, ?, 'registering', NULL, ?, ?, ?)`
+    ).bind(row.id, row.product, spec.name, now, now, now + DOMAIN_POLL_MS).run();
+    if (!claimed.meta.changes) return (await this.domainOf(row.id))!;
+    let outcome: DomainOutcome;
+    try {
+      const drift = priceDrift(spec, await checkDomain(this.f, registrar, spec.name));
+      outcome = drift ? { state: "failed", message: `not registered: ${drift}` } : await registerDomain(this.f, registrar, spec);
+    } catch (err) {
+      // Only the check can throw here: nothing was sent.
+      outcome = { state: "failed", message: `not registered: ${(err as Error).message.slice(0, 200)}` };
+    }
+    return this.settleDomain((await this.domainOf(row.id))!, outcome);
+  }
+
+  private async settleDomain(run: DomainRow, outcome: DomainOutcome): Promise<DomainRow> {
+    const now = this.now();
+    await this.db.prepare("UPDATE domain_registrations SET state = ?, message = ?, updated_at = ? WHERE request_id = ? AND state IN ('registering', 'action_required')")
+      .bind(outcome.state, outcome.message, now, run.request_id).run();
+    const next = (await this.domainOf(run.request_id))!;
+    if (next.state !== run.state) {
+      await this.audit(`domain_${next.state}`, run.request_id, run.product, null, `${run.name} ${next.message ?? ""}`);
+      console.log(JSON.stringify({ event: "domain", request: run.request_id, product: run.product, domain: run.name, state: next.state }));
+    }
+    if (next.state !== "registering" && next.mailed !== next.state) {
+      if (await this.notifyDomain(next)) await this.db.prepare("UPDATE domain_registrations SET mailed = ? WHERE request_id = ?").bind(next.state, run.request_id).run();
+    }
+    return next;
+  }
+
+  // Polls a registration that is still running, at most every `minAge` ms. Never sends the registration again.
+  private async refreshDomain(run: DomainRow | null, minAge: number): Promise<DomainRow | null> {
+    if (!run || !["registering", "action_required"].includes(run.state) || !this.config.registrar) return run;
+    const now = this.now();
+    if (now - run.updated_at < minAge) return run;
+    let outcome: DomainOutcome | "missing";
+    try { outcome = await registrationStatus(this.f, this.config.registrar, run.name); } catch (err) {
+      console.error(`domain ${run.request_id}: ${(err as Error).message}`);
+      return run;
+    }
+    if (outcome === "missing") {
+      outcome = now >= run.until_at
+        ? { state: "failed", message: "Cloudflare has no registration of this name; check the dashboard" }
+        : { state: run.state as DomainOutcome["state"], message: run.message };
+    } else if (outcome.state === "registering" && now >= run.until_at) {
+      outcome = { state: "failed", message: `still ${outcome.message ?? "running"} after 3 days; check the Cloudflare dashboard` };
+    }
+    if (outcome.state === run.state && outcome.message === run.message) {
+      await this.db.prepare("UPDATE domain_registrations SET updated_at = ? WHERE request_id = ?").bind(now, run.request_id).run();
+      return { ...run, updated_at: now };
+    }
+    return this.settleDomain(run, outcome);
+  }
+
   private async startSetup(row: RequestRow, apple: AppleSpec): Promise<SetupRow> {
     const now = this.now();
     await this.db.prepare(
@@ -608,6 +720,12 @@ export class Provisioner {
     for (const setup of results) {
       try { await this.runSetup(setup); } catch (err) { console.error(`apple setup ${setup.request_id}: ${(err as Error).message}`); }
     }
+    const { results: domains } = await this.db.prepare(
+      "SELECT * FROM domain_registrations WHERE state IN ('registering', 'action_required') ORDER BY updated_at LIMIT 10"
+    ).all<DomainRow>();
+    for (const run of domains) {
+      try { await this.refreshDomain(run, 0); } catch (err) { console.error(`domain ${run.request_id}: ${(err as Error).message}`); }
+    }
   }
 
   // The outcome of the App Store steps: done, given up, or still waiting after a retry (with the link to add the app
@@ -657,6 +775,41 @@ export class Provisioner {
     }
   }
 
+  // The outcome of a domain registration: registered, failed, or waiting on the owner in the dashboard.
+  private async notifyDomain(run: DomainRow): Promise<boolean> {
+    const m = this.config.mailer;
+    if (!m || !m.to.length) return false;
+    const zh = m.locale === "zh";
+    const title = run.state === "registered"
+      ? (zh ? `${run.name} 注册好了` : `${run.name} is registered`)
+      : run.state === "action_required"
+        ? (zh ? `${run.name} 的注册需要你处理` : `${run.name} needs you in the Cloudflare dashboard`)
+        : (zh ? `${run.name} 没有注册成功` : `${run.name} was not registered`);
+    const intro = run.state === "registered"
+      ? (zh ? "域名已经在 Cloudflare 账户里，DNS 也在 Cloudflare。" : "The domain is in the Cloudflare account, with its DNS on Cloudflare.")
+      : run.state === "action_required"
+        ? (zh ? "Cloudflare 需要你在控制台里做一步，见下面的说明。" : "Cloudflare needs a step from you in the dashboard; see below.")
+        : (zh ? "下面是原因。没注册成功就不会扣款；要重试就让 agent 重新申请。" : "The reason is below. To try again, have the agent ask again.");
+    const parts: MailParts = {
+      preheader: title, eyebrow: zh ? "域名注册" : "domain registration", title, intro,
+      rows: [[zh ? "域名" : "Domain", run.name], [zh ? "产品" : "Product", run.product], [zh ? "结果" : "Outcome", run.message ?? run.state], [zh ? "申请编号" : "Request", run.request_id]],
+      ...(run.state === "action_required" ? { button: { href: "https://dash.cloudflare.com/?to=/:account/domains/registrations", label: zh ? "打开 Cloudflare" : "Open Cloudflare" } } : {}),
+      footer: zh ? "shipkey provisioner · 邮件里没有任何密钥" : "shipkey provisioner · this mail holds no key"
+    } as MailParts;
+    try {
+      const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000)
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   private async notify(row: RequestRow): Promise<string> {
     const m = this.config.mailer;
     if (!m || !m.to.length) return "off";
@@ -668,11 +821,15 @@ export class Provisioner {
       eyebrow: "产品 token 申请",
       title: `给 ${row.product} 一个网关 token`,
       intro: plan.providers.length
-        ? `${row.requested_by} 申请给产品 ${row.product} 一个模型网关 token。批准后它会直接写进下面这个 Worker，没有人会看到。${plan.apple ? "同时在 App Store Connect 准备好这个 iOS App。" : ""}`
-        : `${row.requested_by} 申请在 App Store Connect 准备好产品 ${row.product} 的 iOS App，并登记自动发布 TestFlight。`,
+        ? `${row.requested_by} 申请给产品 ${row.product} 一个模型网关 token。批准后它会直接写进下面这个 Worker，没有人会看到。${plan.apple ? "同时在 App Store Connect 准备好这个 iOS App。" : ""}${plan.domain ? `同时注册域名 ${plan.domain.name}（扣款）。` : ""}`
+        : plan.apple
+          ? `${row.requested_by} 申请在 App Store Connect 准备好产品 ${row.product} 的 iOS App，并登记自动发布 TestFlight。${plan.domain ? `同时注册域名 ${plan.domain.name}（扣款）。` : ""}`
+          : plan.domain
+            ? `${row.requested_by} 申请为产品 ${row.product} 在 Cloudflare 注册域名 ${plan.domain.name}。批准后立即从账户默认的付款方式扣款，不能退款。`
+            : `${row.requested_by} 申请为产品 ${row.product} 准备 TYO 后端。`,
       rows: [
-        ["产品", plan.product], ["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")],
-        ["有效期", `${plan.days} 天`], ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ["备注", row.note], ["申请编号", row.id]
+        ["产品", plan.product], ...(plan.providers.length ? [["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")], ["有效期", `${plan.days} 天`]] as [string, string][] : []),
+        ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -684,11 +841,15 @@ export class Provisioner {
       eyebrow: "product token request",
       title: `A gateway token for ${row.product}`,
       intro: plan.providers.length
-        ? `${row.requested_by} asks to give the product ${row.product} a token for the model gateway. Approving writes it straight into the Worker below; nobody sees it.${plan.apple ? " It also sets up the iOS app in App Store Connect." : ""}`
-        : `${row.requested_by} asks to set up the iOS app of ${row.product} in App Store Connect and register its TestFlight releases.`,
+        ? `${row.requested_by} asks to give the product ${row.product} a token for the model gateway. Approving writes it straight into the Worker below; nobody sees it.${plan.apple ? " It also sets up the iOS app in App Store Connect." : ""}${plan.domain ? ` It also registers ${plan.domain.name} (paid).` : ""}`
+        : plan.apple
+          ? `${row.requested_by} asks to set up the iOS app of ${row.product} in App Store Connect and register its TestFlight releases.${plan.domain ? ` It also registers ${plan.domain.name} (paid).` : ""}`
+          : plan.domain
+            ? `${row.requested_by} asks to register ${plan.domain.name} with Cloudflare for the product ${row.product}. Approving charges the account's default payment method at once; it cannot be refunded.`
+            : `${row.requested_by} asks to set up the TYO backend of ${row.product}.`,
       rows: [
-        ["Product", plan.product], ["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")],
-        ["Valid for", `${plan.days} days`], ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ["Note", row.note], ["Request", row.id]
+        ["Product", plan.product], ...(plan.providers.length ? [["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")], ["Valid for", `${plan.days} days`]] as [string, string][] : []),
+        ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,
@@ -700,7 +861,10 @@ export class Provisioner {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({
-          from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: zh ? `产品 token 申请：${row.product}` : `Product token request: ${row.product}`,
+          from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to,
+          subject: plan.domain && !plan.providers.length
+            ? (zh ? `买域名申请：${plan.domain.name}（${plan.domain.total} ${plan.domain.currency}）` : `Domain purchase request: ${plan.domain.name} (${plan.domain.total} ${plan.domain.currency})`)
+            : zh ? `产品 token 申请：${row.product}` : `Product token request: ${row.product}`,
           text: mailText(parts), html: mailHtml(parts, m.locale)
         }),
         redirect: "manual",
@@ -722,6 +886,17 @@ function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
   ];
   if (apple.hayabuild) rows.push([zh ? "Hayabuild" : "Hayabuild", `${apple.hayabuild.id} ← ${apple.hayabuild.repo} (${apple.hayabuild.scheme})${zh ? "，每次合并发 TestFlight" : ", TestFlight on every merge"}`]);
   return rows;
+}
+
+// Rows of the request mail that describe the domain part: the name, the years and the price the passkey approves.
+function domainRows(d: DomainSpec | null, zh: boolean): [string, string][] {
+  if (!d) return [];
+  const years = d.years === 1 ? (zh ? "1 年" : "1 year") : (zh ? `${d.years} 年` : `${d.years} years`);
+  return [
+    [zh ? "注册域名" : "Registers", `${d.name} · ${years}`],
+    [zh ? "价格" : "Price", `${d.total} ${d.currency}${d.years > 1 ? (zh ? `（首年 ${d.registrationCost}，之后每年 ${d.renewalCost}）` : ` (first year ${d.registrationCost}, then ${d.renewalCost} a year)`) : ""}`],
+    [zh ? "自动续费" : "Auto-renew", d.autoRenew ? (zh ? `开（每年 ${d.renewalCost} ${d.currency}）` : `on (${d.renewalCost} ${d.currency} a year)`) : (zh ? "关" : "off")]
+  ];
 }
 
 // Rows of the request mail that describe the backend part: everything the TYO run will do.
