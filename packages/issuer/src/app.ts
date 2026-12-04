@@ -20,10 +20,11 @@ export function appleAppIds(values: string[]): string[] {
 }
 
 // The pages a link may open in the app: the approval page (the check code is its fragment), the deploy approval page
-// and the pairing page, plus the deployment's own additions (a provisioner on the same domain, say).
+// and the pairing page, plus the deployment's own additions (a provisioner on the same domain, say). Under a base path
+// the approval page is served at the bare base too, and that is the form approval links take (<base>#CODE).
 export function appLinkPaths(base: string, extra: string[]): string[] {
   for (const path of extra) if (!path.startsWith("/") || /[\s"]/.test(path)) throw new Error(`APPLE_APP_LINK_PATHS: "${path.slice(0, 40)}" is not a path`);
-  return [...new Set([`${base}/`, `${base}/deploy`, `${base}/pair`, ...extra])];
+  return [...new Set([...(base ? [base] : []), `${base}/`, `${base}/deploy`, `${base}/pair`, ...extra])];
 }
 
 export function appSiteAssociation(appIds: string[], paths: string[]) {
