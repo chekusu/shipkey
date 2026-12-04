@@ -63,7 +63,8 @@ export interface Env {
   DOMAIN_MAX_TOTAL_USD?: string;         // the most one approved plan may cost (default 100)
   // Password manager to gateway (src/vault.ts), optional.
   ISSUER_DB?: D1Database;                // the issuer's database: paired devices are read from it, nothing is written
-  GATEWAY_WORKER?: string;               // the Worker whose secrets the vault is copied into (CLOUDFLARE_PROVISION_TOKEN writes them)
+  GATEWAY_WORKER?: string;               // the Worker whose secrets the vault is copied into
+  CLOUDFLARE_GATEWAY_TOKEN?: string;     // secret: a token for that Worker alone; default CLOUDFLARE_PROVISION_TOKEN
   GATEWAY_KEYS?: unknown;                // the provider keys that gateway holds: known ids, or {id, name, secret, console, permissions, automated}
   VAULT_SEAL_KEY?: string;               // secret the configuration key is derived from; default PROVISION_SIGNING_KEY
   KEY_AGENT_TOKEN_SHA256?: string;       // sha256 (base64url) of the key agent's token; without it no agent plan is taken
@@ -187,8 +188,8 @@ export function vaultFor(env: Env, fetchImpl?: typeof fetch, now?: () => number)
     sealRoot: env.VAULT_SEAL_KEY || env.PROVISION_SIGNING_KEY || null,
     keys,
     gatewayWorker: env.GATEWAY_WORKER || null,
-    cloudflare: env.CLOUDFLARE_PROVISION_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
-      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_PROVISION_TOKEN }
+    cloudflare: (env.CLOUDFLARE_GATEWAY_TOKEN || env.CLOUDFLARE_PROVISION_TOKEN) && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: (env.CLOUDFLARE_GATEWAY_TOKEN || env.CLOUDFLARE_PROVISION_TOKEN)! }
       : null,
     agentTokenHash: env.KEY_AGENT_TOKEN_SHA256 || null,
     fetchImpl,

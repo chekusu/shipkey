@@ -231,6 +231,17 @@ describe("connecting a vault", () => {
 });
 
 describe("the sync", () => {
+  test("writes with the gateway's own token when there is one", async () => {
+    const auth: (string | null)[] = [];
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/secrets")) auth.push(new Headers(init?.headers).get("authorization"));
+      return inner(input, init);
+    }) as typeof fetch;
+    await connect({ CLOUDFLARE_GATEWAY_TOKEN: "cf-gateway-only" });
+    expect(new Set(auth)).toEqual(new Set(["Bearer cf-gateway-only"]));
+  });
+
   test("writes a secret again only when its value changed", async () => {
     await connect();
     puts = [];
@@ -314,6 +325,21 @@ describe("key plans", () => {
     expect(held["gateway/workspace/credential"]).toBeUndefined();
     expect(res.data.vault.items).toContainEqual(ITEMS[0]);
     expect(puts).toEqual([{ worker: "the-gateway", name: "OPENAI_API_KEY", text: "sk-openai-new" }]);
+  });
+
+  test("two keys are never kept in one field, and a key is kept only where the sync can read it", async () => {
+    await connect();
+    await plan(manual);
+    puts = [];
+    const second = await plan({ provider: "deepseek", keyName: "gateway", item: "Acme key", mode: "manual", value: "sk-deepseek-new" });
+    expect(second.data.error).toBe("item_taken");
+    expect(held["gateway/Acme key/credential"]).toBe("acme-key-1");
+    expect(puts).toEqual([]);
+    expect((await call("POST", "/vault/connect/options", { kind: "test", name: "gateway", items: [ITEMS[0], { ...ITEMS[0], secret: "DEEPSEEK_API_KEY" }] })).data.error).toBe("bad_request");
+
+    registerVaultReader("test", { read: async () => [], store: async () => {}, check: (_vault, ref) => (/^[a-z ]+$/i.test(ref.item) ? null : "names here hold letters only") });
+    expect((await call("POST", "/keys/plans/options", { ...manual, item: "Acme (prod)", value: await sealValue((await state()).configKey, KEY_VALUE, "x") })).data).toMatchObject({ error: "name_unreadable" });
+    expect((await call("POST", "/vault/connect/options", { kind: "test", name: "gateway", items: [{ item: "a1", field: "credential", secret: "OPENAI_API_KEY" }] })).data).toMatchObject({ error: "name_unreadable", message: "OPENAI_API_KEY: names here hold letters only" });
   });
 
   test("the signature is for every field of the plan and for this key", async () => {
@@ -446,6 +472,8 @@ describe("1Password", () => {
     expect(secretReference("gateway", { item: "workspace", field: "vas/OPENAI_API_KEY" })).toBe("op://gateway/workspace/vas/OPENAI_API_KEY");
     expect(secretReference("gateway", { item: "Open AI", field: "credential" })).toBe("op://gateway/Open AI/credential");
     expect(secretReference("gateway", { item: "a?b", field: "credential" })).toBeNull();
+    expect(onePasswordReader(async () => ({}) as OnePasswordSdk).check!("gateway", { item: "API キー", field: "credential" })).toMatch(/letters, digits/);
+    expect(onePasswordReader(async () => ({}) as OnePasswordSdk).check!("gateway", { item: "Open AI", field: "vas/KEY" })).toBeNull();
     const { fake, calls } = sdk({ id: "v1", title: "gateway" }, [], {
       "op://gateway/workspace/vas/OPENAI_API_KEY": { content: { secret: "sk-1" } },
       "op://gateway/workspace/vas/TWICE": { error: { type: "tooManyMatchingFields" } }

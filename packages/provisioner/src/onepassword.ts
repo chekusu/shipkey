@@ -30,6 +30,8 @@ export interface OnePasswordSdk {
 // What a secret reference can name without an id: letters, digits, spaces, "-", "_" and ".".
 const PLAIN = /^[A-Za-z0-9 ._-]+$/;
 
+const UNNAMEABLE = "1Password names here may hold letters, digits, spaces, -, _ and . only";
+
 const REASONS: Record<string, string> = {
   vaultNotFound: "the service account sees no vault of that name",
   itemNotFound: "no item of that name in the vault",
@@ -51,12 +53,16 @@ export function secretReference(vault: string, ref: VaultRef): string | null {
 export function onePasswordReader(load: () => Promise<OnePasswordSdk>): VaultReader {
   const client = async (token: string) => (await load()).createClient({ auth: token, integrationName: "shipkey-provisioner", integrationVersion: "v0.1.0" });
   return {
+    check(vault, ref) {
+      return secretReference(vault, ref) ? null : UNNAMEABLE;
+    },
+
     async read(token, vault, refs) {
       const uris = refs.map((ref) => secretReference(vault, ref));
       const wanted = [...new Set(uris.filter((uri): uri is string => uri !== null))];
       const answers = wanted.length ? (await (await client(token)).secrets.resolveAll(wanted)).individualResponses : {};
       return uris.map((uri): VaultRead => {
-        if (!uri) return { error: "1Password names here may hold letters, digits, spaces, -, _ and . only" };
+        if (!uri) return { error: UNNAMEABLE };
         const answer = answers[uri];
         if (answer?.content) return { value: answer.content.secret };
         const type = answer?.error?.type ?? "";

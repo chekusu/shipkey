@@ -134,9 +134,10 @@ service account's token and a mapping: this field of that item is that secret of
   for a sync. The configuration key is derived from `VAULT_SEAL_KEY`, or from `PROVISION_SIGNING_KEY` when that is
   not set; replacing that secret means connecting the vault again.
 - **The sync.** On connecting and on every scheduled run, the mapped fields are read and the ones whose value changed
-  are written into the secrets of `GATEWAY_WORKER`, with `CLOUDFLARE_PROVISION_TOKEN`. The code writes that one
-  Worker and only secrets `GATEWAY_KEYS` names (Cloudflare's token permissions cannot be narrowed to one Worker, so
-  this limit is the code's, not the token's). What was last written is kept as a keyed digest. The state and the
+  are written into the secrets of `GATEWAY_WORKER`. The code writes that one Worker and only secrets `GATEWAY_KEYS`
+  names. Give it a token of its own for that Worker alone as `CLOUDFLARE_GATEWAY_TOKEN` (permission "Individual
+  Workers Editor" on the one script), so the limit is the token's too; without it `CLOUDFLARE_PROVISION_TOKEN` is
+  used, which can write every Worker. What was last written is kept as a keyed digest. The state and the
   audit log name secrets and never hold a value. A field that cannot be read, or a write that fails, is named in
   `lastSync.failed` and tried again at the next run. Disconnecting or removing a mapping leaves the gateway's secret
   as it is.
@@ -234,6 +235,7 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `DOMAIN_MAX_TOTAL_USD` | The most one domain plan may cost for its whole term (default 100). |
 | `HAYABUILD_API`, `HAYABUILD_OPERATOR_TOKEN`, `HAYABUILD_USER_ID`, `HAYABUILD_ASC_KEY` | Where release apps are registered, the operator token (secret), for whom, and with which of Hayabuild's keys (default `chekusu`). |
 | `GATEWAY_WORKER`, `GATEWAY_KEYS` | The Worker a connected vault is copied into, and the provider keys it holds: known ids (`"openai"`, `"gemini"`, ...; `src/vault.ts`) or `{id, name, secret, console, permissions, automated}`. Without them no vault can be connected. |
+| `CLOUDFLARE_GATEWAY_TOKEN` | Optional secret: a token that may edit `GATEWAY_WORKER` and nothing else. The sync writes with it instead of `CLOUDFLARE_PROVISION_TOKEN`. |
 | `ISSUER_DB` | The issuer's D1 database (a binding): paired devices are read from it. |
 | `VAULT_SEAL_KEY` | Optional secret the configuration key is derived from (default: `PROVISION_SIGNING_KEY`). |
 | `KEY_AGENT_TOKEN_SHA256` | sha256 (base64url) of the key agent's token. Without it no agent plan is taken. |
