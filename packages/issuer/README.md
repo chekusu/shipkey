@@ -165,10 +165,29 @@ A workflow with `permissions: id-token: write` asks GitHub for an OIDC token wit
   "ref": "refs/heads/main",
   "workflow": ".github/workflows/gateway.yml",              // the calling (and, when GitHub sends it, the job) workflow must be this file
   "minutes": 30,
-  "cloudflare": [{ "scope": "account", "permissions": ["Workers Scripts Write"] }],   // or scope "custom" with resources
-  "sign": ["setup/*"]
+  // Only the Workers this workflow deploys, by id (the script's `tag` in GET /accounts/{id}/workers/scripts), not by name.
+  "cloudflare": [{ "scope": "worker", "workers": ["07b64b3260f54ad8a64a3ad3dbd9161f"], "permissions": ["Individual Workers Editor"] }],
+  "sign": ["setup/*"],
+  "protectedRef": true,          // optional: the ref must be under a branch protection rule or ruleset
+  "environment": "production"    // optional: the job must run in this deployment environment
 }]
 ```
+
+Whoever can change the workflow file on the rule's ref decides what runs with the token, so scope the token to what
+the workflow deploys:
+
+- `scope: "worker"` covers single Workers (Cloudflare's per-Worker roles: `Individual Workers Editor` deploys, changes
+  settings and secrets, and cannot create or delete; a Worker must exist before a token can name it). Changing a Route
+  or Custom Domain also needs `Workers Routes Write` on the zone (`scope: "custom"` with the zone as the resource).
+- Write access to every Worker of the account (`Workers Scripts Write`, `Workers Editor`, `Workers Admin` on
+  `scope: "account"`) is refused unless the policy says `"accountWide": true`: such a token can overwrite any Worker,
+  the issuer included, and read its secrets from the inside. A rule like that makes the rule's branch as trusted as
+  the approver's passkey.
+- `protectedRef` matches only runs whose ref GitHub reports as protected (`ref_protected`), so the rule stops working
+  if the protection is removed. `environment` matches only jobs that run in that GitHub environment; give the
+  environment required reviewers and each run waits for one of them. Use them for rules that reach the issuer's own
+  Worker or anything else an approval is meant to guard.
+- Other scopes are `account`, `zones`, `r2-bucket` (as in the manifest) and `custom` (the API token `resources` as they are).
 
 Pull request events never match, nor events that people without write access can start (`issues`, `issue_comment`,
 `discussion*`, `workflow_run`, ...). With no audience configured the endpoints answer 503. Nothing returns a secret's value.

@@ -7,6 +7,7 @@ import { ed25519Pkcs8, sqliteD1 } from "./helpers";
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
 const AUD = "https://keys.test";
+const WORKER = "07b64b3260f54ad8a64a3ad3dbd9161f";
 const RULES = [{
   name: "gateway-deploy",
   repository: "acme/infra",
@@ -14,7 +15,7 @@ const RULES = [{
   ref: "refs/heads/main",
   workflow: ".github/workflows/gateway.yml",
   minutes: 30,
-  cloudflare: [{ scope: "account", permissions: ["Workers Scripts Write"] }],
+  cloudflare: [{ scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] }],
   sign: ["setup/*"]
 }];
 
@@ -49,7 +50,7 @@ beforeEach(async () => {
     calls.push({ method, url, body });
     const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }));
     if (url === `${GITHUB_ISSUER}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ ...jwk, kid: "gh1", alg: "RS256", use: "sig" }] }));
-    if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-ws", name: "Workers Scripts Write" }]);
+    if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-we", name: "Individual Workers Editor" }, { id: "pg-ws", name: "Workers Scripts Write" }]);
     if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") return ok({ id: "ci-token-1", value: "ci-value-1" });
     if (url.includes("/tokens/ci-token-1") && method === "DELETE") return ok({});
     return new Response("unexpected", { status: 599 });
@@ -105,7 +106,12 @@ describe("CI tokens", () => {
     expect(Date.parse(res.data.expiresAt) - now).toBe(30 * 60_000);
     const create = calls.find((c) => c.method === "POST" && c.url.endsWith("/tokens"))!;
     expect(create.body.name).toBe("ci gateway-deploy 987");
-    expect(create.body.policies[0].permission_groups).toEqual([{ id: "pg-ws" }]);
+    // Only the rule's Worker, by id, under the account: no other Worker of the account (the issuer's own included).
+    expect(create.body.policies).toEqual([{
+      effect: "allow",
+      permission_groups: [{ id: "pg-we" }],
+      resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: { [`com.cloudflare.edge.worker.script.${WORKER}`]: "*" } }
+    }]);
     expect(db.sqlite.query("SELECT rule, repository, run_id FROM ci_tokens").all()).toEqual([{ rule: "gateway-deploy", repository: "acme/infra", run_id: "987" }]);
 
     await worker.scheduled({}, env());
@@ -159,6 +165,42 @@ describe("CI tokens", () => {
     expect(() => parseCiRules([{ ...RULES[0], cloudflare: [], sign: [] }])).toThrow("grants nothing");
     expect(() => parseCiRules([{ ...RULES[0], cloudflare: [{ scope: "r2-bucket", bucket: "a/b", permissions: ["x"] }] }])).toThrow("bucket");
     expect(() => parseCiRules([{ ...RULES[0], events: ["workflow_run"] }])).toThrow("pull request");
+  });
+
+  test("a rule cannot hand out write access to every Worker of the account unless it says so", async () => {
+    const withPolicy = (policy: unknown) => [{ ...RULES[0], cloudflare: [policy] }];
+    for (const name of ["Workers Scripts Write", "Workers Editor", "Workers Admin", "workers scripts edit"]) {
+      expect(() => parseCiRules(withPolicy({ scope: "account", permissions: [name] }))).toThrow("every Worker");
+      expect(() => parseCiRules(withPolicy({ permissions: ["D1 Write", name] }))).toThrow("every Worker");
+      expect(() => parseCiRules(withPolicy({ scope: "custom", permissions: [name], resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: "*" } }))).toThrow("every Worker");
+    }
+    expect(parseCiRules(withPolicy({ scope: "account", permissions: ["Workers Scripts Write"], accountWide: true }))[0].cloudflare[0].scope).toBe("account");
+    expect(parseCiRules(withPolicy({ scope: "account", permissions: ["D1 Write", "Workers Scripts Read"] }))).toHaveLength(1);
+    // A Worker is named by its id: a name would mint a token Cloudflare refuses on the Worker.
+    for (const workers of [undefined, [], ["shipkey-gateway"], [WORKER.toUpperCase()], [WORKER, 1]]) {
+      expect(() => parseCiRules(withPolicy({ scope: "worker", workers, permissions: ["Individual Workers Editor"] }))).toThrow("ids");
+    }
+    const res = await call("/ci/token", await oidc(), undefined, { CI_RULES: JSON.stringify(withPolicy({ scope: "account", permissions: ["Workers Scripts Write"] })) });
+    expect(res.status).toBe(503);
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/tokens"))).toBe(false);
+  });
+
+  test("a rule can require a protected ref and a deployment environment", async () => {
+    const rules = (over: Record<string, unknown>) => ({ CI_RULES: JSON.stringify([{ ...RULES[0], ...over }]) });
+    const status = async (over: Record<string, unknown>, claims: Record<string, unknown>) => {
+      db.sqlite.run("DELETE FROM ci_tokens");   // the Cloudflare stand-in answers the same token id every time
+      return (await call("/ci/token", await oidc(claims), undefined, rules(over))).status;
+    };
+    expect(await status({ protectedRef: true }, {})).toBe(403);
+    expect(await status({ protectedRef: true }, { ref_protected: "false" })).toBe(403);
+    expect(await status({ protectedRef: true }, { ref_protected: "true" })).toBe(200);
+    expect(await status({ environment: "production" }, {})).toBe(403);
+    expect(await status({ environment: "production" }, { environment: "staging" })).toBe(403);
+    expect(await status({ environment: "production" }, { environment: "production" })).toBe(200);
+    expect(await status({ protectedRef: true, environment: "production" }, { environment: "production" })).toBe(403);
+    expect(await status({}, { ref_protected: "false" })).toBe(200);
+    expect(() => parseCiRules([{ ...RULES[0], protectedRef: "yes" }])).toThrow("protectedRef");
+    expect(() => parseCiRules([{ ...RULES[0], environment: "" }])).toThrow("environment");
   });
 });
 

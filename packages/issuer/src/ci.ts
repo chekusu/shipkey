@@ -9,6 +9,12 @@
 // exact workflow file, for push or workflow_dispatch runs; pull requests never get anything. Rules are configuration
 // (CI_RULES), so adding one is a reviewed change. Nothing returns a secret's value; minted tokens expire within an hour
 // and the sweep deletes them.
+//
+// A rule is only as strong as the branch it names: whoever can change the workflow file on that ref decides what runs
+// with the token. So a deploy token is scoped to the Workers it deploys (scope "worker"), never to every Worker of the
+// account (a token that can overwrite any Worker can read every Worker's secrets, the issuer's included), and a rule
+// can require what GitHub says about the run: a protected ref (protectedRef) and a deployment environment
+// (environment, whose required reviewers approve each run).
 
 import { b64urlEncode, type SigningKey, utf8 } from "./crypto";
 import type { D1Database } from "./db";
@@ -27,12 +33,19 @@ export interface CiRule {
   minutes: number;           // token lifetime, 5-60 (default 30)
   cloudflare: CiPolicy[];
   sign: string[];            // artifact names it may sign; a trailing * matches a prefix
+  protectedRef: boolean;     // the run's ref must be protected (GitHub's ref_protected claim): default false
+  environment: string | null; // the job must run in this GitHub deployment environment (the environment claim)
 }
 
 export interface CiPolicy extends Omit<CloudflarePolicy, "scope"> {
-  scope: CloudflarePolicy["scope"] | "custom";
+  scope: CloudflarePolicy["scope"] | "custom" | "worker";
   resources?: Record<string, unknown>;   // scope "custom": the API token resources as they are
+  workers?: string[];                    // scope "worker": the Workers' ids (script tags, 32 hex), not their names
+  accountWide?: boolean;                 // scope "account": says that Workers write access to every Worker is meant
 }
+
+// Permission groups that let a token change any Worker of the account when the policy's scope is the account.
+const WORKERS_WRITE = /^workers (scripts (write|edit)|editor|admin|platform admin)$/i;
 
 // Events that people without write access can start (on the default branch too) never get anything.
 const NEVER = new Set([
@@ -64,14 +77,32 @@ export function parseCiRules(value: unknown): CiRule[] {
     if (!(minutes >= 5 && minutes <= 60)) throw new Error(`${where}.minutes must be 5-60`);
     const cloudflare: CiPolicy[] = (raw.cloudflare ?? []).map((p: any, j: number) => {
       const scope = p?.scope ?? "account";
-      if (!["account", "zones", "r2-bucket", "custom"].includes(scope)) throw new Error(`${where}.cloudflare[${j}].scope`);
+      if (!["account", "zones", "r2-bucket", "custom", "worker"].includes(scope)) throw new Error(`${where}.cloudflare[${j}].scope`);
       if (!Array.isArray(p.permissions) || !p.permissions.length) throw new Error(`${where}.cloudflare[${j}] has no permissions`);
+      const permissions: string[] = p.permissions.map(String);
+      if (scope === "worker") {
+        // Cloudflare takes a name here too, but a token keyed by name is refused on the Worker: only the id works.
+        if (!Array.isArray(p.workers) || !p.workers.length || p.workers.some((w: unknown) => typeof w !== "string" || !/^[0-9a-f]{32}$/.test(w))) {
+          throw new Error(`${where}.cloudflare[${j}] needs workers: the Workers' ids (32 hex characters), not their names`);
+        }
+        return { scope, permissions, workers: [...p.workers] };
+      }
+      // "custom" resources that are the whole account ("com.cloudflare.api.account.<id>": "*") count as the account.
+      const wholeAccount = scope === "account"
+        || (scope === "custom" && Object.entries(p.resources ?? {}).some(([key, value]) => /^com\.cloudflare\.api\.account\.[0-9a-f*]+$/.test(key) && value === "*"));
+      if (wholeAccount && p.accountWide !== true && permissions.some((name) => WORKERS_WRITE.test(name))) {
+        throw new Error(`${where}.cloudflare[${j}] could change every Worker of the account: use scope "worker", or set accountWide`);
+      }
       if (scope === "custom" && (!p.resources || typeof p.resources !== "object")) throw new Error(`${where}.cloudflare[${j}] needs resources`);
       if (scope === "r2-bucket" && (typeof p.bucket !== "string" || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(p.bucket))) {
         throw new Error(`${where}.cloudflare[${j}] needs a valid bucket name`);
       }
-      return { scope, permissions: p.permissions.map(String), ...(p.bucket ? { bucket: p.bucket } : {}), ...(p.resources ? { resources: p.resources } : {}) };
+      return { scope, permissions, ...(p.bucket ? { bucket: p.bucket } : {}), ...(p.resources ? { resources: p.resources } : {}) };
     });
+    if (raw.protectedRef !== undefined && typeof raw.protectedRef !== "boolean") throw new Error(`${where}.protectedRef must be true or false`);
+    if (raw.environment !== undefined && (typeof raw.environment !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,254}$/.test(raw.environment))) {
+      throw new Error(`${where}.environment is malformed`);
+    }
     const sign = Array.isArray(raw.sign) ? raw.sign.map(String) : [];
     if (!cloudflare.length && !sign.length) throw new Error(`${where} grants nothing`);
     return {
@@ -83,7 +114,9 @@ export function parseCiRules(value: unknown): CiRule[] {
       events,
       minutes,
       cloudflare,
-      sign
+      sign,
+      protectedRef: raw.protectedRef === true,
+      environment: raw.environment ?? null
     };
   });
 }
@@ -96,6 +129,10 @@ export function matchRule(rules: CiRule[], c: GithubClaims): CiRule | null {
       && rule.repository.toLowerCase() === c.repository.toLowerCase()
       && rule.ref === c.ref
       && rule.events.includes(c.event_name)
+      // What GitHub says about the run. ref_protected is the string "true" for a ref under a branch protection rule
+      // or ruleset; environment is set only for a job that names one (and has passed its protection rules).
+      && (!rule.protectedRef || String(c.ref_protected) === "true")
+      && (rule.environment === null || c.environment === rule.environment)
       // The calling workflow and the one running the job must both be this file on this ref (no reusable workflows
       // from elsewhere).
       && c.workflow_ref === workflowRef
@@ -137,8 +174,8 @@ export class Ci {
     }
     const rule = matchRule(this.config.rules, claims);
     if (!rule) {
-      console.log(JSON.stringify({ event: "ci_refused", repository: claims.repository, ref: claims.ref, workflow: claims.workflow_ref, eventName: claims.event_name }));
-      throw new HttpError(403, "no_ci_rule", "No CI rule matches this repository, ref and workflow");
+      console.log(JSON.stringify({ event: "ci_refused", repository: claims.repository, ref: claims.ref, workflow: claims.workflow_ref, eventName: claims.event_name, refProtected: String(claims.ref_protected ?? ""), environment: String(claims.environment ?? "") }));
+      throw new HttpError(403, "no_ci_rule", "No CI rule matches this repository, ref and workflow (or the rule's protected ref or environment)");
     }
     return { claims, rule };
   }
@@ -160,7 +197,7 @@ export class Ci {
     let minted: { id: string; value: string; missing: string[] };
     try {
       minted = await mintCloudflareToken({
-        cf, name: `ci ${rule.name} ${runId}`.trim(), policies: rule.cloudflare as CloudflarePolicy[], expiresAt, fetchImpl: this.config.fetchImpl
+        cf, name: `ci ${rule.name} ${runId}`.trim(), policies: rule.cloudflare, expiresAt, fetchImpl: this.config.fetchImpl
       });
     } catch (err) {
       console.error(`ci ${rule.name}: Cloudflare token failed: ${(err as Error).message}`);
