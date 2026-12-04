@@ -3,7 +3,7 @@ import { verifyGrantToken } from "../../gateway/src/token";
 import { b64urlDecode, importSigningKey } from "../src/crypto";
 import { grantCode } from "../src/grants";
 import worker, { type Env, valueBinding } from "../src/index";
-import { manifestHash, normalizeManifest } from "../src/manifest";
+import { manifestHash, normalizeManifest, sealSpecs } from "../src/manifest";
 import { derToRaw, verifyAssertion } from "../src/webauthn";
 import { ed25519Pkcs8, type Passkey, passkey, rawToDer, sqliteD1 } from "./helpers";
 
@@ -105,6 +105,38 @@ describe("manifest", () => {
     const b = normalizeManifest(JSON.stringify({ gateway: { providers: ["a", "x"] }, read: { keys: { workspace: ["A", "B"] } } }));
     expect(a.read.keys.workspace).toEqual(["A", "B"]);
     expect(await manifestHash(a)).toBe(await manifestHash(b));
+  });
+
+  test("seal keys: seal.names keeps its hash, seal.keys is normalized, and bad ones are refused", async () => {
+    const names = normalizeManifest({ seal: { names: ["b", "a"] } });
+    expect(names.seal).toEqual({ names: ["a", "b"] });
+    expect(JSON.stringify(names)).not.toContain("keys\":[");
+    const keys = normalizeManifest({ seal: { names: ["notes"], keys: [
+      { name: "profile", version: 3, previous: [{ version: 1, until: "2027-01-10" }, { version: 2, until: "2027-01-10T00:00:00+09:00" }] },
+      { name: "cache", scope: "env" }
+    ] } });
+    expect(keys.seal).toEqual({ names: ["notes"], keys: [
+      { name: "cache", version: 1, scope: "env", previous: [] },
+      { name: "profile", version: 3, scope: "shared", previous: [{ version: 2, until: "2027-01-09T15:00:00.000Z" }, { version: 1, until: "2027-01-10T00:00:00.000Z" }] }
+    ] });
+    expect(sealSpecs(keys).map((spec) => `${spec.name}@${spec.version}`)).toEqual(["cache@1", "notes@1", "profile@3"]);
+    // A rotation changes the hash, so every environment is approved again.
+    expect(await manifestHash(normalizeManifest({ seal: { keys: [{ name: "a", version: 2 }] } })))
+      .not.toBe(await manifestHash(normalizeManifest({ seal: { keys: [{ name: "a" }] } })));
+    const bad = (keys: unknown, names?: string[]) => () => normalizeManifest({ seal: { keys, ...(names ? { names } : {}) } });
+    expect(bad([{ name: "a" }], ["a"])).toThrow("both names and keys");
+    expect(bad([{ name: "a" }, { name: "a", version: 2 }])).toThrow("twice");
+    expect(bad([{ name: "A" }])).toThrow("lowercase name");
+    expect(bad([{ name: "a", version: 0 }])).toThrow("whole number");
+    expect(bad([{ name: "a", version: "2" }])).toThrow("whole number");
+    expect(bad([{ name: "a", scope: "team" }])).toThrow("shared or env");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 2, until: "2027-01-10" }] }])).toThrow("lower than the current");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 1 }] }])).toThrow("until must be a date");
+    expect(bad([{ name: "a", version: 2, previous: [{ version: 1, until: "soon" }] }])).toThrow("until must be a date");
+    expect(bad([{ name: "a", version: 3, previous: [{ version: 1, until: "2027-01-10" }, { version: 1, until: "2027-01-11" }] }])).toThrow("twice");
+    expect(bad([{ name: "a", versoin: 2 }])).toThrow("versoin is not supported");
+    expect(bad("a")).toThrow("must be a list");
+    expect(bad([])).toThrow("at least one name");
   });
 
   test("refuses what it cannot honour", () => {
