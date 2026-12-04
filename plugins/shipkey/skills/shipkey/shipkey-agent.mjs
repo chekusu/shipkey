@@ -15,6 +15,7 @@
 //   link <link, check code, approval id or text> [--open]        any approval link, checked and normalised
 //   deploy <link or id> [--wait <seconds>]                       a deploy approval's state
 //   app [--open]                                                 how the owner gets the shipkey app
+//   pair [--open]                                                the link that pairs the app with the issuer
 //   forget                                                       drop the local grant and request
 //
 // Everywhere: --json for a machine-readable answer, --no-qr, --qr-svg <file>, --invert (QR for a light background).
@@ -29,7 +30,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { qrSvg, qrText } from "./qr.mjs";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 const APP_SOURCE = "https://github.com/chekusu/shipkey-ios";
 const DOCS = "https://github.com/chekusu/shipkey#keys-for-cloud-agents-gateway-and-issuer";
 
@@ -66,7 +67,7 @@ export class Failure extends Error {
 //
 //   https://<host><base>#<CODE>          a grant request, by its check code (also <base>/#<CODE>)
 //   https://<host><base>/deploy#<ID>     a deploy approval
-//   https://<host><base>/pair#<CODE>     pairing a device with the issuer
+//   https://<host><base>/pair            pairing a device with the issuer (no fragment)
 //
 // A link is never trusted beyond where it points: what is approved is read from the issuer itself.
 
@@ -81,15 +82,14 @@ export function checkCode(text) {
 export function parseLink(text, { loopback = false } = {}) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed || trimmed.length > 2048) return null;
-  const match = /^(https?):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?#(.*)$/i.exec(trimmed);
+  const match = /^(https?):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(?:#(.*))?$/i.exec(trimmed);
   if (!match || match[4] !== undefined) return null;
   const scheme = match[1].toLowerCase();
   const host = match[2].toLowerCase();
   if (!/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/.test(host) && !LOOPBACK.test(host)) return null;
   if (scheme !== "https" && !(loopback && LOOPBACK.test(host))) return null;
   let fragment;
-  try { fragment = decodeURIComponent(match[5]); } catch { return null; }
-  if (!fragment) return null;
+  try { fragment = decodeURIComponent(match[5] ?? ""); } catch { return null; }
   let base = match[3];
   while (base.endsWith("/")) base = base.slice(0, -1);
   if (!/^(\/[A-Za-z0-9._~-]+)*$/.test(base) || base.split("/").some((part) => part === "." || part === "..")) return null;
@@ -100,8 +100,8 @@ export function parseLink(text, { loopback = false } = {}) {
     if (!/^ca-[0-9a-f]{24}$/.test(fragment)) return null;
     [kind, value, base] = ["deploy", fragment, base.slice(0, -"/deploy".length)];
   } else if (base.endsWith("/pair")) {
-    if (!/^[A-Za-z0-9_-]{8,128}$/.test(fragment)) return null;
-    [kind, value, base] = ["pair", fragment, base.slice(0, -"/pair".length)];
+    // The pairing page's fragment is for the page itself, never part of the link.
+    [kind, value, base] = ["pair", null, base.slice(0, -"/pair".length)];
   } else {
     value = checkCode(fragment);
     if (!value) return null;
@@ -117,7 +117,7 @@ export function linkFor(api, kind, value) {
   const base = String(api).replace(/\/+$/, "");
   const bare = /^https?:\/\/[^/]+$/.test(base);
   if (kind === "deploy") return `${base}/deploy#${value}`;
-  if (kind === "pair") return `${base}/pair#${value}`;
+  if (kind === "pair") return `${base}/pair`;
   return `${base}${bare ? "/" : ""}#${value}`;
 }
 
@@ -193,6 +193,18 @@ function config({ required = true } = {}) {
   };
 }
 
+// The grant and the waiting request in hand, when they are this deployment's and for the profile asked for now:
+// another issuer's, or another profile's, is not what the person is being asked to approve or what a command may use.
+const fits = (cfg, item) => Boolean(item) && item.issuer === cfg.issuer && (!cfg.profile || item.profile === cfg.profile);
+const grantFor = (cfg) => {
+  const grant = read("grant.json");
+  return fits(cfg, grant) ? grant : null;
+};
+const waitingFor = (cfg) => {
+  const pending = read("pending.json");
+  return fits(cfg, pending) ? pending : null;
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // The issuer
 
@@ -245,23 +257,26 @@ async function ask(cfg, { note, enrollCode, renewWith } = {}) {
   const headers = {};
   const envKey = process.env.SHIPKEY_ENV_KEY;
   if (envKey) headers["x-cloud-env-key"] = envKey;
-  else if (renewWith) headers["x-cloud-grant-token"] = renewWith;
+  else if (renewWith) headers["x-cloud-grant-token"] = renewWith.token;
   if (enrollCode) headers["x-cloud-enroll-code"] = enrollCode;
+  // A grant renews under the name the issuer gave its environment, which is not always the one asked for (a taken
+  // name gets a number): under another name the issuer sees a stranger and asks the owner again.
+  const env = !envKey && renewWith?.env ? renewWith.env : cfg.env;
   const answer = await http("POST", `${cfg.issuer}/grants`, {
     headers,
-    body: { env: cfg.env, note: String(note ?? "").slice(0, 200), ...(cfg.profile ? { profile: cfg.profile } : {}) }
+    body: { env, note: String(note ?? "").slice(0, 200), ...(cfg.profile ? { profile: cfg.profile } : {}) }
   });
   if (answer.status !== 201 || !answer.data?.id || !answer.data?.claim) throw refuse(answer, "The issuer");
-  const { id, claim, code, env, status, profile, approveUrl, createdAt } = answer.data;
-  const pending = { issuer: cfg.issuer, id, claim, code, env, status, profile: profile ?? null, approveUrl: approveUrl ?? null, createdAt };
+  const { id, claim, code, status, profile, approveUrl, createdAt } = answer.data;
+  const pending = { issuer: cfg.issuer, id, claim, code, env: answer.data.env, status, profile: profile ?? null, approveUrl: approveUrl ?? null, createdAt };
   write("pending.json", pending);
   return pending;
 }
 
 // Asks the issuer about the waiting request once. "issued" stores the grant; an ended request is forgotten.
 async function collect(cfg) {
-  const pending = read("pending.json");
-  if (!pending || pending.issuer !== cfg.issuer) return { state: "none" };
+  const pending = waitingFor(cfg);
+  if (!pending) return { state: "none" };
   const answer = await http("GET", `${cfg.issuer}/grants/${encodeURIComponent(pending.id)}`, {
     headers: { "x-grant-claim": pending.claim, "x-grant-partial": "1" }
   });
@@ -407,8 +422,8 @@ const shellQuote = (value) => `'${String(value).replaceAll("'", `'\\''`)}'`;
 const isSecret = (name) => !/(_URL|_ACCOUNT_ID)$/.test(name);
 
 function liveGrant(cfg) {
-  const grant = read("grant.json");
-  if (!grant || grant.issuer !== cfg.issuer || !live(grant)) {
+  const grant = grantFor(cfg);
+  if (!live(grant)) {
     throw new Failure("no_grant", "There is no live grant. Run `ensure`; if it prints an approval link, give that to the person and run `wait`.", 3);
   }
   return grant;
@@ -476,20 +491,20 @@ const commands = {
 
   async request(flags) {
     const cfg = config();
-    let pending = read("pending.json");
+    let pending = waitingFor(cfg);
     let reused = false;
-    if (pending && pending.issuer === cfg.issuer && !flags.new) {
+    if (pending && !flags.new) {
       const state = await collect(cfg);
       if (state.state === "issued") return commands.status(flags);
       reused = state.state === "pending";
       if (!reused) pending = null;
     } else pending = null;
     if (!pending) {
-      const grant = read("grant.json");
+      const grant = grantFor(cfg);
       pending = await ask(cfg, {
         note: flags.note,
         enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE,
-        renewWith: grant?.issuer === cfg.issuer && live(grant) ? grant.token : undefined
+        renewWith: live(grant) ? grant : undefined
       });
     }
     if (pending.status === "approved") {
@@ -509,16 +524,17 @@ const commands = {
 
   async ensure(flags) {
     const cfg = config();
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer ? grant : null;
+    const mine = grantFor(cfg);
     const margin = Math.max(0, Number(process.env.SHIPKEY_RENEW_MINUTES ?? 60)) * 60_000;
     if (live(mine) && left(mine.expiresAt) > margin) return commands.status(flags);
     // Something already waits: its answer first.
     let result = await collect(cfg);
     const waited = result.state === "pending";
+    // The person said no (or took the environment away): that is the answer, not a reason to ask once more.
+    if (result.state === "ended" && ["rejected", "revoked"].includes(result.status)) return report(cfg, result, flags);
     if (result.state === "none" || result.state === "ended") {
       try {
-        const pending = await ask(cfg, { note: flags.note, enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE, renewWith: live(mine) ? mine.token : undefined });
+        const pending = await ask(cfg, { note: flags.note, enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE, renewWith: live(mine) ? mine : undefined });
         result = pending.status === "approved" ? await collect(cfg) : { state: "pending", pending };
       } catch (error) {
         // A grant renews once with its token. The one in hand still works until it expires.
@@ -546,10 +562,8 @@ const commands = {
       say(flags, { setUp: false }, "Not set up. Ask the person for their shipkey issuer's address, then: setup --issuer https://<issuer>");
       return 0;
     }
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer ? grant : null;
-    const pending = read("pending.json");
-    const waiting = pending?.issuer === cfg.issuer ? pending : null;
+    const mine = grantFor(cfg);
+    const waiting = waitingFor(cfg);
     const summary = mine ? grantSummary(mine) : null;
     const lines = [
       `Issuer:   ${cfg.issuer}${cfg.name ? ` (${cfg.name})` : ""}`,
@@ -579,8 +593,8 @@ const commands = {
 
   async gateway(flags, args) {
     const cfg = config();
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer && live(grant) ? grant : null;
+    const grant = grantFor(cfg);
+    const mine = live(grant) ? grant : null;
     const routes = gatewayRoutes(cfg, mine);
     let health = null;
     let token = null;
@@ -670,7 +684,7 @@ const commands = {
       known.apps = about?.status === 200 && Array.isArray(about.data?.apps) ? about.data.apps : [];
     }
     const what = link.kind === "grant" ? `A grant request, check code ${link.value}` : link.kind === "deploy" ? `A deploy approval, ${link.value}` : "A pairing link";
-    const shown = present(known, link.url, flags, [`${what}, at ${link.api}.`, "Give the person this link. They approve or reject it with their passkey:"]);
+    const shown = present(known, link.url, flags, [`${what}, at ${link.api}.`, link.kind === "pair" ? "Give the person this link. Opened on their phone, it pairs the shipkey app with this issuer; they confirm with their passkey:" : "Give the person this link. They approve or reject it with their passkey:"]);
     say(flags, { kind: link.kind, value: link.value, issuer: link.api, link: link.url, opensIn: shown.opensIn, opened: shown.opened }, shown.text);
     return 0;
   },
@@ -734,6 +748,22 @@ const commands = {
     const opened = flags.open ? opener(install) : null;
     const code = qr(install, flags);
     say(flags, { install, source: APP_SOURCE, issuerNamesApp: named.length > 0, apps: named, opened }, [...lines, ...(code ? ["", code] : [])].join("\n"));
+    return 0;
+  },
+
+  async pair(flags) {
+    const cfg = config();
+    const link = linkFor(cfg.issuer, "pair");
+    const page = await http("GET", link, { headers: { accept: "text/html" } });
+    if (page.status !== 200 || !/<html/i.test(page.text)) {
+      throw new Failure("no_pairing", `${new URL(cfg.issuer).host} has no pairing page (it answered ${page.status}). Pairing needs a newer issuer; until then the app is opened by an approval link.`);
+    }
+    const shown = present(cfg, link, flags, [
+      `Pairing the shipkey app with ${cfg.name ? `${cfg.name} (${new URL(cfg.issuer).host})` : new URL(cfg.issuer).host}.`,
+      "A paired phone is told when a request waits and lists what is waiting; every decision still needs the passkey.",
+      "Give the person this link. On the phone it opens the app (0.2.0 or later), which asks for their passkey once:"
+    ]);
+    say(flags, { kind: "pair", issuer: cfg.issuer, link, opensIn: shown.opensIn, opened: shown.opened }, shown.text);
     return 0;
   },
 
@@ -816,6 +846,7 @@ const USAGE = `shipkey-agent ${VERSION}: grants, approval links and the gateway 
   link <link | check code | approval id | text>   an approval link the person can open, with a QR code
   deploy <link | id> [--wait <seconds>]            a deploy approval's state
   app                            how the person gets the shipkey app
+  pair                           the link and QR code that pair the app with the issuer
   forget                         drop the local grant
 
   --json  --open  --no-qr  --qr-svg <file>  --invert

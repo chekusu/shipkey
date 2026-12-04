@@ -43,10 +43,10 @@ describe("the plugin's files", () => {
     expect(skill).toMatch(/^---\nname: shipkey\ndescription: .{80,1024}\n---\n/);
     const usage = text("skills/shipkey/shipkey-agent.mjs");
     const known = [...usage.matchAll(/^  async (\w+)\(/gm)].map((match) => match[1]);
-    expect(known).toEqual(["setup", "request", "wait", "ensure", "status", "gateway", "env", "exec", "link", "deploy", "app", "forget"]);
+    expect(known).toEqual(["setup", "request", "wait", "ensure", "status", "gateway", "env", "exec", "link", "deploy", "app", "pair", "forget"]);
     for (const used of new Set([...skill.matchAll(/shipkey-agent (\w+)/g)].map((match) => match[1]))) expect(known).toContain(used);
     const commands = readdirSync(join(plugin, "commands"));
-    expect(commands.sort()).toEqual(["app.md", "approve-link.md", "gateway.md", "keys.md"]);
+    expect(commands.sort()).toEqual(["app.md", "approve-link.md", "gateway.md", "keys.md", "pair.md"]);
     for (const name of commands) {
       const body = text(`commands/${name}`);
       expect(body).toMatch(/^---\ndescription: .+\n/);

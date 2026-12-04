@@ -1,6 +1,6 @@
 ---
 name: shipkey
-description: Get API keys the safe way through the person's shipkey deployment. Use when a task needs a model or media API key, a Cloudflare token or another secret and the person uses shipkey; when a deploy or a log says "Waiting for a passkey approval"; when they ask for an approval link, a QR code or a link that opens the shipkey app; when they want the shipkey phone app; or when they ask you to set up or check their shipkey gateway.
+description: Get API keys the safe way through the person's shipkey deployment. Use when a task needs a model or media API key, a Cloudflare token or another secret and the person uses shipkey; when a deploy or a log says "Waiting for a passkey approval"; when they ask for an approval link, a QR code or a link that opens the shipkey app; when they want the shipkey phone app or want to pair it with their issuer; or when they ask you to set up or check their shipkey gateway.
 ---
 
 # shipkey
@@ -83,8 +83,12 @@ remove the approval from a workflow or a rule, and never approve for them.
 
 `shipkey-agent app` says how the person gets shipkey for iOS and whether their issuer's links open in it. When they
 ask for "a deep link" or "a link that opens the app", that is the approval link itself: `ensure` and `link` print it.
-Pairing the app with an issuer (so that requests arrive as notifications) is not released yet; until then the app is
-opened by a link, a scanned QR code, or a pasted link or check code.
+
+`shipkey-agent pair` prints the link and QR code that pair the app with the issuer you set up, so that requests reach
+the phone as notifications and wait in the app's inbox. The person opens it on the phone (or scans it in the app) and
+confirms once with their passkey. Pairing approves nothing: every request still needs their passkey. If it says the
+issuer has no pairing page, their issuer is older; the app is then opened by a link, a scanned QR code, or a pasted
+link or check code.
 
 ## Setting up a deployment
 
