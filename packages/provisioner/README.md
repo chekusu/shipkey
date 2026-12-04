@@ -191,6 +191,36 @@ that holds the gateway's keys and nothing else: a service account's vault access
 whatever it can read, this Worker can read. Give it write access if key plans should store keys there. Names in a
 mapping may hold letters, digits, spaces, `-`, `_` and `.`, as 1Password's secret references do.
 
+## Key pools (optional)
+
+The gateway can hold several keys per provider in pools (the gateway's README, "Key pools"): production and test
+apart, subscription and gifted quota used before paid keys. With `POOL_STORE` the pools are kept here, and a coding
+agent maintains them through the shipkey plugin; every change waits for the owner's passkey. `src/pools.ts`.
+
+| Endpoint | Who | |
+|---|---|---|
+| `GET /pools` | a gateway token (as `/requests`) | the pools now, with the fields the gateway ignores (`credit`, `window`, `limit`, `terms`, `note`) |
+| `POST /pools/changes` | a gateway token | proposes one change; answers its id, check code and approval link, and mails the owner |
+| `GET /pools/changes/<id>` | anyone with the id | its state |
+
+```
+{op: "add",    pool, provider, origin: "test" | "prod", member: {id, secret, kind: "plan" | "credit" | "paid", account?, weight?, creditExpires?, credit?, window?, limit?, terms?, note?}}
+{op: "set",    pool, member: "<id>", fields: {kind?, account?, weight?, creditExpires?, paused?, credit?, window?, limit?, terms?, note?}}   null clears a field
+{op: "remove", pool, member: "<id>"}
+```
+
+- A change is approved on the same page and with the same endpoints as a product token request
+  (`/approvals/find`, `/actions/options`, `/actions/act`, by check code). The passkey signs the change's id and the
+  hash of its canonical form, so a signature approves that change and nothing else.
+- On approval the change is applied to the pools of that moment and checked again with the gateway's own rules: one
+  pool per provider and origin, a secret in pools of one origin only. A change that no longer fits is refused then.
+- A member names a gateway secret, never a key: it must be one of `GATEWAY_KEYS` (which the vault sync writes) or
+  `POOL_SECRETS`. A member's `secret` cannot be changed; remove it and add another.
+- The new pools are signed with `PROVISION_SIGNING_KEY` (over `shipkey-pools:v1.` + the document, so a pools signature
+  can never pass for a token) and written to `POOL_STORE` under `POOL_STORE_KEY`. The scheduled run writes them again,
+  so a failed write (`error: "store_pending"`) is made good within 30 minutes. The gateway lists this provisioner's
+  public key in `POOL_PUBLIC_KEYS`.
+
 ## Approving
 
 The notice links to the approval page with the check code in the URL fragment. The page shows the plan (product,
@@ -238,6 +268,9 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `CLOUDFLARE_GATEWAY_TOKEN` | Optional secret: a token that may edit `GATEWAY_WORKER` and nothing else. The sync writes with it instead of `CLOUDFLARE_PROVISION_TOKEN`. |
 | `ISSUER_DB` | The issuer's D1 database (a binding): paired devices are read from it. |
 | `VAULT_SEAL_KEY` | Optional secret the configuration key is derived from (default: `PROVISION_SIGNING_KEY`). |
+| `POOL_STORE`, `POOL_STORE_KEY` | KV binding the signed pools are written to (the gateway's `POOL_STORE`) and the key (default `pools`). Without it no pool change is taken. |
+| `POOL_PROVIDERS` | The gateway routes a pool may be for (default `PROVIDERS`). |
+| `POOL_SECRETS` | Gateway secrets a member may name besides those in `GATEWAY_KEYS`. |
 | `KEY_AGENT_TOKEN_SHA256` | sha256 (base64url) of the key agent's token. Without it no agent plan is taken. |
 
 ## Deploy

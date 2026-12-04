@@ -24,7 +24,10 @@ const TEXT = {
     d_registering: "registering", d_registered: "registered", d_failed: "failed", d_action_required: "needs you in the Cloudflare dashboard",
     explain_domain: "It also registers the domain above with Cloudflare Registrar. Approving charges the account's default payment method at once and cannot be refunded; if the price has gone up by then, nothing is bought.",
     explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
-    b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO"
+    b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO",
+    pool_eyebrow: "key pool change", k_pool_change: "Change", k_pool_provider: "Provider", k_pool_origin: "Environment", k_pool_member: "Member",
+    origin_prod: "production", origin_test: "test", op_add: "add a member", op_set: "change a member", op_remove: "remove a member", cleared: "(cleared)",
+    explain_pool: "Approving signs the gateway's key pools with this change and writes them where the gateway reads them; it applies within about a minute. The member names a gateway secret: no key is shown or sent here. Production and test keys never share a pool."
   },
   zh: {
     label: "产品 token", tab_approve: "批准", tab_tokens: "Token 列表", approve_title: "批准产品 token",
@@ -46,7 +49,10 @@ const TEXT = {
     d_registering: "注册中", d_registered: "已注册", d_failed: "失败", d_action_required: "需要你在 Cloudflare 控制台处理",
     explain_domain: "同时在 Cloudflare Registrar 注册上面这个域名。批准后立即从账户默认的付款方式扣款，不能退款；如果那时价格涨了，就什么都不买。",
     explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
-    b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行"
+    b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行",
+    pool_eyebrow: "key 池变更", k_pool_change: "变更", k_pool_provider: "服务商", k_pool_origin: "环境", k_pool_member: "成员",
+    origin_prod: "生产", origin_test: "测试", op_add: "加入成员", op_set: "修改成员", op_remove: "移除成员", cleared: "（清除）",
+    explain_pool: "批准后，网关的 key 池会按这次变更重新签名，写到网关读取的位置，约一分钟内生效。成员只写网关 secret 的名字，这里不显示也不传任何 key。生产和测试的 key 不会放进同一个池。"
   }
 };
 
@@ -135,7 +141,36 @@ async function withPasskey(body) {
 
 function chips(items) { const box = el("div", "chips"); for (const i of items) box.append(el("span", "chip", i)); return box; }
 
+function showPool(r) {
+  const c = r.change;
+  $("product").textContent = r.product;
+  $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
+  document.querySelector("#request .prompt").textContent = t("pool_eyebrow");
+  const rows = [[t("k_pool_change"), t("op_" + c.op)]];
+  if (c.op === "add") {
+    rows.push([t("k_pool_provider"), c.provider], [t("k_pool_origin"), t("origin_" + c.origin)]);
+    for (const [k, v] of Object.entries(c.member)) rows.push([k, el("span", "mono", String(v))]);
+  } else {
+    rows.push([t("k_pool_member"), el("span", "mono", c.member)]);
+    if (c.op === "set") for (const [k, v] of Object.entries(c.fields)) rows.push([k, v === null || v === "" || v === false ? t("cleared") : el("span", "mono", String(v))]);
+  }
+  rows.push([t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_error"), r.error]);
+  const dl = $("details"); dl.replaceChildren();
+  for (const [k, v] of rows) {
+    if (v === null || v === undefined || v === "") continue;
+    dl.append(el("dt", "", k));
+    const dd = el("dd"); if (v instanceof Node) dd.append(v); else dd.textContent = String(v); dl.append(dd);
+  }
+  const pending = r.status === "pending";
+  $("buttons").hidden = $("explain").hidden = !pending;
+  $("explain").textContent = t("explain_pool");
+  $("yes").disabled = $("no").disabled = false;
+  $("lookup").hidden = true;
+  $("request").hidden = false;
+}
 function show(r) {
+  if (r.kind === "pool") return showPool(r);
+  document.querySelector("#request .prompt").textContent = t("req_eyebrow");
   $("product").textContent = r.product;
   $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
   const tokenPart = r.providers.length > 0;
@@ -190,7 +225,8 @@ for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
     try {
       const r = (await withPasskey({ action, code })).request;
       show(r);
-      if (r.status === "approved" && r.providers.length) notice($("result"), t("done_ok", { worker: r.worker, secret: r.secretName }), "ok");
+      if (r.kind === "pool") notice($("result"), t("done", { product: r.product, status: status(r.status) }), r.status === "approved" ? "ok" : "");
+      else if (r.status === "approved" && r.providers.length) notice($("result"), t("done_ok", { worker: r.worker, secret: r.secretName }), "ok");
       else if (r.status === "approved") notice($("result"), t("done", { product: r.product, status: status(r.status) }), "ok");
       else if (r.status === "failed") notice($("result"), t("done_failed", { error: r.error || "" }), "bad");
       else notice($("result"), t("done", { product: r.product, status: status(r.status) }));

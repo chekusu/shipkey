@@ -12,6 +12,8 @@
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
 //   POST {base}/app/vault, {base}/vault/..., {base}/keys/...   password manager to gateway, and key plans (vault.ts)
+//   GET  {base}/pools, POST {base}/pools/changes, GET {base}/pools/changes/<id>   key pools (pools.ts); approved on the
+//                                     same page and endpoints as requests, by check code
 
 import { PAGE_CSP } from "../../issuer/src/brand";
 import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
@@ -20,6 +22,7 @@ import { revokedPublisher } from "../../issuer/src/revoked-store";
 import { parseApprovers } from "../../issuer/src/webauthn";
 import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
+import { PoolKeeper, type PoolStoreWriter } from "./pools";
 import { parseGatewayKeys, Vault } from "./vault";
 
 export interface Env {
@@ -68,6 +71,11 @@ export interface Env {
   GATEWAY_KEYS?: unknown;                // the provider keys that gateway holds: known ids, or {id, name, secret, console, permissions, automated}
   VAULT_SEAL_KEY?: string;               // secret the configuration key is derived from; default PROVISION_SIGNING_KEY
   KEY_AGENT_TOKEN_SHA256?: string;       // sha256 (base64url) of the key agent's token; without it no agent plan is taken
+  // Key pools (src/pools.ts), optional.
+  POOL_STORE?: PoolStoreWriter;          // KV binding: the namespace the gateway reads its pools from (its POOL_STORE)
+  POOL_STORE_KEY?: string;               // default "pools"
+  POOL_PROVIDERS?: unknown;              // the gateway routes a pool may be for; default PROVIDERS
+  POOL_SECRETS?: unknown;                // gateway secrets a member may name, besides those in GATEWAY_KEYS
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -197,6 +205,73 @@ export function vaultFor(env: Env, fetchImpl?: typeof fetch, now?: () => number)
   });
 }
 
+export async function poolKeeperFor(env: Env, fetchImpl?: typeof fetch, now?: () => number): Promise<PoolKeeper> {
+  let config;
+  try {
+    const to = list(env.NOTIFY_TO);
+    const providers = list(env.POOL_PROVIDERS);
+    config = {
+      requesterKeys: list(env.REQUESTER_PUBLIC_KEYS),
+      approvers: parseApprovers(env.APPROVERS),
+      providers: providers.length ? providers : list(env.PROVIDERS),
+      secrets: [...new Set([...parseGatewayKeys(env.GATEWAY_KEYS).map((k) => k.secret), ...list(env.POOL_SECRETS)])],
+      mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
+        ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: (env.NOTIFY_LOCALE === "zh" ? "zh" : "en") as "zh" | "en" }
+        : null
+    };
+  } catch (err) {
+    console.error(`provisioner misconfigured: ${(err as Error).message}`);
+    throw new HttpError(503, "misconfigured", "The provisioner is misconfigured");
+  }
+  const origin = (env.ORIGIN || `https://${env.RP_ID}`).replace(/\/$/, "");
+  return new PoolKeeper({
+    db: env.DB,
+    signingKey: await signingKey(env.PROVISION_SIGNING_KEY),
+    requesterAudience: env.REQUESTER_AUDIENCE,
+    rpId: env.RP_ID,
+    origin,
+    approveUrl: env.APPROVE_URL || `${origin}${basePath(env)}/`,
+    store: env.POOL_STORE && typeof env.POOL_STORE.put === "function" ? env.POOL_STORE : null,
+    storeKey: env.POOL_STORE_KEY || "pools",
+    fetchImpl,
+    now,
+    ...config
+  });
+}
+
+// A check code as the approval page sends it, in the stored form (XXXX-XXXX), or "".
+function checkCode(value: unknown): string {
+  const raw = String(value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : "";
+}
+
+// Key pools (pools.ts). The approval endpoints are shared with product token requests: a check code that belongs to a
+// pool change is answered here. null when the path or the code is not the pools'.
+async function poolRoute(request: Request, env: Env, path: string): Promise<Response | null> {
+  const method = request.method;
+  if (path === "/pools" && method === "GET") {
+    if (await limited(env, request, "ask")) return json(429, { error: "rate_limited" });
+    return json(200, await (await poolKeeperFor(env)).list(request));
+  }
+  if (path === "/pools/changes" && method === "POST") {
+    if (await limited(env, request, "ask")) return json(429, { error: "rate_limited" });
+    return json(200, await (await poolKeeperFor(env)).propose(request, await body(request)));
+  }
+  const status = path.match(/^\/pools\/changes\/([a-z0-9-]+)$/);
+  if (status && method === "GET") return json(200, await (await poolKeeperFor(env)).status(status[1]));
+  if (method !== "POST" || !["/approvals/find", "/actions/options", "/actions/act"].includes(path)) return null;
+  const data = await body(request.clone());
+  const code = checkCode(data?.code);
+  if (!code) return null;
+  const keeper = await poolKeeperFor(env);
+  const row = await keeper.byCode(code);
+  if (!row) return null;
+  if (await limited(env, request, path === "/approvals/find" ? "find" : "act")) return json(429, { error: "rate_limited" });
+  if (path === "/approvals/find") return json(200, await keeper.find(row));
+  if (path === "/actions/options") return json(200, await keeper.options(row, String(data?.action ?? "")));
+  return json(200, await keeper.act(row, String(data?.action ?? ""), data?.credential));
+}
+
 // Password manager to gateway and key plans (vault.ts). null when the path is not one of them.
 async function vaultRoute(request: Request, env: Env, path: string): Promise<Response | null> {
   const method = request.method;
@@ -250,6 +325,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   const vault = await vaultRoute(request, env, path);
   if (vault) return vault;
+  const pools = await poolRoute(request, env, path);
+  if (pools) return pools;
   const p = await provisionerFor(env);
   if (path === "/revoked" && method === "GET") return json(200, { revoked: await p.revokedIds() });
   if (path === "/requests" && method === "POST") {
@@ -299,5 +376,7 @@ export default {
     await (await provisionerFor(env)).sweep();
     // After the provisioner's own upkeep, and never in its way: plans whose rotation is due, then the vault sync.
     try { await vaultFor(env).sweep(); } catch (err) { console.error(`vault: ${(err as Error).message}`); }
+    // Pools: lapse old proposals and write the signed pools to the store again, so a lost write is made good.
+    try { await (await poolKeeperFor(env)).sweep(); } catch (err) { console.error(`pools: ${(err as Error).message}`); }
   }
 };
