@@ -11,6 +11,9 @@ export interface GrantClaims {
   aud?: string | string[];   // the gateway(s) it is for; checked when the gateway names its audience
   iat?: number;     // unix seconds; when present, the lifetime a key may sign is measured from it
   kid?: string;     // the signing key's id at its issuer (for logs; the signature decides which key signed)
+  // Not part of a token: set by verifyGrantToken from the signing key's rule (KeyRule.origin), so a token cannot pick
+  // its own. Which key pools the grant draws from ("test" or "prod"); absent: no pools, the provider's single key.
+  origin?: "prod" | "test";
 }
 
 // A trusted public key and what it may sign. A bare key (a string) may sign anything, as before; a deployment that
@@ -21,6 +24,7 @@ export interface KeyRule {
   maxSeconds?: number;    // the longest lifetime it may sign: no token is accepted with more than this left
   providers?: string[];   // the providers its tokens may call; others named in a token are ignored
   audience?: string;      // its tokens must name this audience (instead of the deployment's GRANT_AUDIENCE)
+  origin?: "prod" | "test";   // the key pools its tokens draw from (README.md, "Key pools"); absent: no pools
 }
 
 // Clock difference allowed between an issuer and the gateway when a key's maxSeconds is checked.
@@ -45,19 +49,21 @@ export function parseKeyRules(value: unknown): KeyRule[] {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be a key or a key rule`);
     const rule = item as Record<string, unknown>;
     for (const field of Object.keys(rule)) {
-      if (!["key", "gidPrefix", "maxSeconds", "providers", "audience"].includes(field)) throw new Error(`${where}.${field} is not a key rule field`);
+      if (!["key", "gidPrefix", "maxSeconds", "providers", "audience", "origin"].includes(field)) throw new Error(`${where}.${field} is not a key rule field`);
     }
     if (typeof rule.key !== "string" || !rule.key) throw new Error(`${where}.key is missing`);
     if (rule.gidPrefix !== undefined && (typeof rule.gidPrefix !== "string" || !rule.gidPrefix)) throw new Error(`${where}.gidPrefix must be text`);
     if (rule.maxSeconds !== undefined && !(typeof rule.maxSeconds === "number" && rule.maxSeconds > 0)) throw new Error(`${where}.maxSeconds must be a positive number`);
     if (rule.providers !== undefined && (!Array.isArray(rule.providers) || rule.providers.some((name) => typeof name !== "string"))) throw new Error(`${where}.providers must be a list of names`);
     if (rule.audience !== undefined && (typeof rule.audience !== "string" || !rule.audience)) throw new Error(`${where}.audience must be text`);
+    if (rule.origin !== undefined && rule.origin !== "prod" && rule.origin !== "test") throw new Error(`${where}.origin must be "prod" or "test"`);
     return {
       key: rule.key,
       ...(rule.gidPrefix !== undefined ? { gidPrefix: rule.gidPrefix as string } : {}),
       ...(rule.maxSeconds !== undefined ? { maxSeconds: rule.maxSeconds as number } : {}),
       ...(rule.providers !== undefined ? { providers: rule.providers as string[] } : {}),
-      ...(rule.audience !== undefined ? { audience: rule.audience as string } : {})
+      ...(rule.audience !== undefined ? { audience: rule.audience as string } : {}),
+      ...(rule.origin !== undefined ? { origin: rule.origin as "prod" | "test" } : {})
     };
   });
 }
@@ -138,7 +144,9 @@ export async function verifyGrantToken(token: string, publicKeys: (string | KeyR
     }
   }
   if (rule.providers) claims = { ...claims, p: claims.p.filter((name) => rule!.providers!.includes(name)) };
-  return claims;
+  // The origin is the key's, never the token's: whatever a token says about it is dropped.
+  const { origin: _ignored, ...signedClaims } = claims;
+  return rule.origin ? { ...signedClaims, origin: rule.origin } : signedClaims;
 }
 
 // For tests and for issuers written in JS: signs claims with an Ed25519 private key.

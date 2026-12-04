@@ -5,6 +5,7 @@
 //
 // The grant token is short-lived, signed by the issuer after its owner approved it with a passkey, and lists the
 // providers it may call. The real keys are Worker secrets. See README.md.
+import { coolDown, coolingUntil, parsePools, poolFor, rankMembers, readVerdict, verifyPoolDocument, type Pool, type PoolMember, type Pools, type PoolStore } from "./pools";
 import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
 import { isRevoked, type RevocationSources, type RevocationStore } from "./revocations";
 import { looksLikeGrantToken, parseKeyRules, verifyGrantToken, type GrantClaims, type KeyRule } from "./token";
@@ -27,6 +28,13 @@ export interface Env {
   // reports and budget alerts (README.md, "Usage").
   USAGE?: { writeDataPoint(point: { indexes?: string[]; blobs?: string[]; doubles?: number[] }): void };
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };   // optional rate limit binding
+  // Key pools (README.md, "Key pools"): the deployment's own POOLS (JSON), or a document a provisioner signs into a KV
+  // store. With POOL_STORE set, only the signed document counts.
+  POOLS?: string | Record<string, unknown>;
+  POOL_STORE?: PoolStore;
+  POOL_STORE_KEY?: string;                  // default "pools"
+  POOL_PUBLIC_KEYS?: string | string[];     // the keys that may sign the stored document (JSON list or comma separated)
+  POOL_RETRY_MAX_BYTES?: string;            // the largest request body kept to try a second key with (default 2 MiB)
   [secret: string]: unknown;   // provider keys, by name (OPENAI_API_KEY, …)
 }
 
@@ -96,10 +104,59 @@ export function publicKeys(env: Env): KeyRule[] {
 }
 
 // One data point per forwarded call. Never throws: usage records are a by-product, not a step.
-function recordUsage(env: Env, claims: GrantClaims, provider: string, method: string, status: number, ms: number): void {
+function recordUsage(env: Env, claims: GrantClaims, provider: string, method: string, status: number, ms: number, member = ""): void {
   try {
-    env.USAGE?.writeDataPoint({ indexes: [claims.gid], blobs: [claims.env, provider, method, String(status)], doubles: [1, ms] });
+    env.USAGE?.writeDataPoint({ indexes: [claims.gid], blobs: [claims.env, provider, method, String(status), member], doubles: [1, ms] });
   } catch { /* not recorded */ }
+}
+
+// The deployment's pools. From the store: read at most once a minute per isolate, and the last good document is kept
+// when the store cannot be read or holds nothing valid. null = pools are configured but none could be read yet.
+let staticPoolsCache: { raw: string; pools: Pools } | null = null;
+let storedPools: { pools: Pools; at: number; readAt: number } | null = null;
+let poolRead: Promise<void> | null = null;
+const POOL_REFRESH_MS = 60_000;
+
+export function resetPools(): void {
+  staticPoolsCache = null;
+  storedPools = null;
+  poolRead = null;
+}
+
+function listOf(value: string | string[] | undefined): string[] {
+  if (Array.isArray(value)) return value.filter((item) => typeof item === "string");
+  const text = String(value ?? "").trim();
+  if (!text) return [];
+  if (text.startsWith("[")) { try { const list = JSON.parse(text); return Array.isArray(list) ? list.filter((item) => typeof item === "string") : []; } catch { return []; } }
+  return text.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+export async function poolsOf(env: Env, routes: Routes, now = Date.now()): Promise<Pools | null> {
+  const providers = Object.keys(routes.providers);
+  if (!env.POOL_STORE) {
+    const raw = typeof env.POOLS === "string" ? env.POOLS : env.POOLS ? JSON.stringify(env.POOLS) : "";
+    if (!staticPoolsCache || staticPoolsCache.raw !== raw) staticPoolsCache = { raw, pools: parsePools(raw, providers) };
+    return staticPoolsCache.pools;
+  }
+  if (!storedPools || now - storedPools.readAt > POOL_REFRESH_MS) {
+    const store = env.POOL_STORE;
+    poolRead ??= (async () => {
+      try {
+        const doc = await verifyPoolDocument(await store.get(env.POOL_STORE_KEY || "pools"), listOf(env.POOL_PUBLIC_KEYS), providers);
+        // An older document never replaces a newer one (a stale KV read at another location).
+        if (doc && (!storedPools || doc.at >= storedPools.at)) storedPools = { pools: doc.pools, at: doc.at, readAt: Date.now() };
+        else if (storedPools) storedPools.readAt = Date.now();
+        else console.error("pools: the store holds no document signed by POOL_PUBLIC_KEYS");
+      } catch {
+        console.error("pools: the store could not be read");
+      } finally {
+        poolRead = null;
+      }
+    })();
+    // Answer from the last document while a refresh runs; wait only when there is none.
+    if (!storedPools) await poolRead;
+  }
+  return storedPools?.pools ?? null;
 }
 
 // Where this deployment reads revoked grant ids: the issuer's URL, the store binding, or both.
@@ -205,39 +262,94 @@ export default {
     const claims = await authorize(request, url, env, routes, name, provider, ctx);
     if (claims instanceof Response) return claims;
 
-    const key = env[provider.key];
-    if (typeof key !== "string" || !key) return json(503, { error: "key_not_configured", provider: name });
     const rest = match?.[2] || "/";
-    const target = upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery);
-    if (!target) return json(400, { error: "bad_path" });
+    if (!upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery)) return json(400, { error: "bad_path" });
     if (!ruleAllows(provider, request.method, decodedPath(rest))) return json(403, { error: "request_not_allowed", provider: name });
+
+    // Which keys may serve: the pool for this provider and the grant's origin, or the provider's one key.
+    let pool: { name: string; pool: Pool } | null = null;
+    if (claims.origin) {
+      let pools: Pools | null;
+      try {
+        pools = await poolsOf(env, routes);
+      } catch (err) {
+        console.error(`pools misconfigured: ${(err as Error).message}`);
+        return json(503, { error: "gateway_misconfigured" });
+      }
+      // Pools are configured but none could be read: never guess which keys this origin may use.
+      if (!pools) return json(503, { error: "pool_unavailable", provider: name });
+      pool = poolFor(pools, name, claims.origin);
+    }
+    const hasSecret = (secret: string) => typeof env[secret] === "string" && !!env[secret];
+    let members: (PoolMember | null)[];
+    if (pool) {
+      members = await rankMembers(pool.name, pool.pool, claims.gid, hasSecret);
+      if (!members.length) {
+        const now = Date.now();
+        const waits = pool.pool.members.map((m) => coolingUntil(pool!.name, m.id, now)).filter((until) => until > 0);
+        if (!waits.length) return json(503, { error: "key_not_configured", provider: name, pool: pool.name });
+        const seconds = Math.max(1, Math.ceil((Math.min(...waits) - now) / 1000));
+        return new Response(JSON.stringify({ error: "pool_exhausted", provider: name, pool: pool.name }), {
+          status: 429,
+          headers: { "content-type": "application/json", "cache-control": "no-store", "retry-after": String(seconds) }
+        });
+      }
+    } else {
+      if (!hasSecret(provider.key)) return json(503, { error: "key_not_configured", provider: name });
+      members = [null];
+    }
     if (env.RATE_LIMITER) {
       const { success } = await env.RATE_LIMITER.limit({ key: `${claims.gid}:${name}` });
       if (!success) return json(429, { error: "rate_limited", provider: name });
     }
 
-    const started = Date.now();
-    const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);
+    // A second member is tried only when the first one cannot serve now (rate limited, out of quota, key refused), and
+    // only when the request can be sent again: a known, small body, kept in memory, and not a WebSocket.
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
-    let upstream: Response;
-    try {
-      upstream = await fetch(target.toString(), {
-        method: request.method,
-        headers,
-        body: hasBody ? request.body : undefined,
-        redirect: "manual",
-        // Node and Bun need this to stream a request body; Workers ignore it.
-        duplex: "half"
-      } as RequestInit);
-    } catch (err) {
-      // Never the error's message: it can quote the URL, and for some providers the URL carries the key.
-      console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: 502, error: (err as Error)?.name || "Error", ms: Date.now() - started }));
-      recordUsage(env, claims, name, request.method, 502, Date.now() - started);
-      return json(502, { error: "provider_unreachable", provider: name });
+    const maxRetryBytes = Number(env.POOL_RETRY_MAX_BYTES) > 0 ? Number(env.POOL_RETRY_MAX_BYTES) : 2 * 1024 * 1024;
+    const length = Number(request.headers.get("content-length"));
+    const replayable = members.length > 1 && !isUpgrade(request) && (!hasBody || (Number.isFinite(length) && length >= 0 && length <= maxRetryBytes && request.headers.has("content-length")));
+    const body: BodyInit | null | undefined = !hasBody ? undefined : replayable ? await request.arrayBuffer() : request.body;
+    const attempts = replayable ? members.slice(0, 2) : members.slice(0, 1);
+
+    let upstream!: Response;
+    let key = "";
+    let used: PoolMember | null = null;
+    let target!: URL;
+    for (let index = 0; index < attempts.length; index++) {
+      used = attempts[index];
+      key = env[used ? used.secret : provider.key] as string;
+      target = upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery)!;
+      const started = Date.now();
+      const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);
+      const log = { grant: claims.gid, env: claims.env, provider: name, ...(pool ? { pool: pool.name, member: used!.id } : {}), method: request.method, path: target.pathname };
+      try {
+        upstream = await fetch(target.toString(), {
+          method: request.method,
+          headers,
+          body,
+          redirect: "manual",
+          // Node and Bun need this to stream a request body; Workers ignore it.
+          duplex: "half"
+        } as RequestInit);
+      } catch (err) {
+        // Never the error's message: it can quote the URL, and for some providers the URL carries the key.
+        console.log(JSON.stringify({ ...log, status: 502, error: (err as Error)?.name || "Error", ms: Date.now() - started }));
+        recordUsage(env, claims, name, request.method, 502, Date.now() - started, used?.id);
+        return json(502, { error: "provider_unreachable", provider: name });
+      }
+      // One line per call: who, what, how it went. Never the key or the token.
+      console.log(JSON.stringify({ ...log, status: upstream.status, ms: Date.now() - started }));
+      recordUsage(env, claims, name, request.method, upstream.status, Date.now() - started, used?.id);
+      if (!pool || !used || ![400, 401, 402, 403, 429].includes(upstream.status)) break;
+      // An error answer is small: read it to tell "slow down" from "no quota left", and keep it to pass on.
+      const text = await upstream.text();
+      upstream = new Response(text, upstream);
+      const verdict = readVerdict(upstream.status, upstream.headers, text.slice(0, 4096));
+      if (verdict.kind === "ok") break;
+      coolDown(pool.name, used.id, Date.now() + verdict.seconds * 1000);
+      console.log(JSON.stringify({ grant: claims.gid, provider: name, pool: pool.name, member: used.id, cooldown: verdict.kind, seconds: verdict.seconds }));
     }
-    // One line per call: who, what, how it went. Never the key or the token.
-    console.log(JSON.stringify({ grant: claims.gid, env: claims.env, provider: name, method: request.method, path: target.pathname, status: upstream.status, ms: Date.now() - started }));
-    recordUsage(env, claims, name, request.method, upstream.status, Date.now() - started);
     const socket = (upstream as Response & { webSocket?: Socket | null }).webSocket;
     if (socket && isUpgrade(request) && runtime.available()) {
       const protocol = upstream.headers.get("sec-websocket-protocol");
@@ -259,6 +371,8 @@ export default {
     out.headers.delete("set-cookie");
     for (const [header, value] of [...out.headers]) if (carriesKey(value, key)) out.headers.delete(header);
     out.headers.set("x-shipkey-grant", claims.gid);
+    // The pool's name, never the member: which account served is the deployment's business.
+    if (pool) out.headers.set("x-shipkey-pool", pool.name);
     out.headers.set("cache-control", "no-store");
     return out;
   }

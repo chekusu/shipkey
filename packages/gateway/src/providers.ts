@@ -36,6 +36,9 @@ export interface Provider {
 }
 
 export const PRESETS: Record<string, Provider> = {
+  // Anthropic's SDKs send the key as x-api-key (or Authorization: Bearer with ANTHROPIC_AUTH_TOKEN); both are read
+  // and stripped. anthropic-version and anthropic-beta pass through. Organization (admin) endpoints are never forwarded.
+  anthropic: { base: "https://api.anthropic.com", key: "ANTHROPIC_API_KEY", inject: [{ type: "header", name: "x-api-key" }], deny: [{ path: "/v1/organizations" }] },
   openai: { base: "https://api.openai.com", key: "OPENAI_API_KEY", inject: [{ type: "bearer" }], protocolToken: "openai-insecure-api-key." },
   xai: { base: "https://api.x.ai", key: "XAI_API_KEY", inject: [{ type: "bearer" }] },
   deepseek: { base: "https://api.deepseek.com", key: "DEEPSEEK_API_KEY", inject: [{ type: "bearer" }] },
