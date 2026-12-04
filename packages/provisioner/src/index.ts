@@ -6,7 +6,7 @@
 //   GET  {base}/jwks.json             this provisioner's public key (the gateway's GRANT_PUBLIC_KEYS lists it)
 //   GET  {base}/revoked               {"revoked": [...]}: revoked product tokens that have not expired
 //   POST {base}/requests              an approved environment asks for a product token (Bearer: its gateway token)
-//   GET  {base}/requests/<id>         status (and the App Store setup, when the plan has one)
+//   GET  {base}/requests/<id>         status (and the App Store setup, the TYO run and the domain, when the plan has them)
 //   POST {base}/requests/<id>/retry   the asker runs the App Store steps again now (Bearer: its gateway token)
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
@@ -56,6 +56,9 @@ export interface Env {
   HAYABUILD_OPERATOR_TOKEN?: string;     // secret
   HAYABUILD_USER_ID?: string;            // the account release apps are registered for
   HAYABUILD_ASC_KEY?: string;            // the key Hayabuild signs and uploads with (default "chekusu")
+  // The domain part (src/domain.ts), optional.
+  CLOUDFLARE_REGISTRAR_TOKEN?: string;   // secret: may check and register domains (Registrar write); nothing else needs it
+  DOMAIN_MAX_TOTAL_USD?: string;         // the most one approved plan may cost (default 100)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -93,6 +96,11 @@ async function signingKey(text: string | undefined): Promise<SigningKey | null> 
   if (!text) return null;
   if (keyCache?.text !== text) keyCache = { text, key: await importSigningKey(text) };
   return keyCache.key;
+}
+
+function domainLimit(value: string | undefined): number {
+  const n = Number(value || 100);
+  return Number.isFinite(n) && n > 0 && n <= 10_000 ? n : 100;
 }
 
 export function basePath(env: Env): string {
@@ -139,6 +147,10 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
     ascApi: env.ASC_API || undefined,
     appleTeamId: env.APPLE_TEAM_ID || undefined,
     backendRunnerTokenHash: env.BACKEND_RUNNER_TOKEN_SHA256 || null,
+    registrar: env.CLOUDFLARE_REGISTRAR_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_REGISTRAR_TOKEN }
+      : null,
+    domainMaxTotal: domainLimit(env.DOMAIN_MAX_TOTAL_USD),
     hayabuild: env.HAYABUILD_API && env.HAYABUILD_OPERATOR_TOKEN && env.HAYABUILD_USER_ID
       ? { api: env.HAYABUILD_API, token: env.HAYABUILD_OPERATOR_TOKEN, userId: env.HAYABUILD_USER_ID, ascKey: env.HAYABUILD_ASC_KEY || "chekusu" }
       : null,

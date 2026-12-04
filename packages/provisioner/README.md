@@ -86,6 +86,34 @@ this Worker nor whoever controls it can start a run, and a plan is handed out fo
 `GET /requests/<id>` shows the outcome under `backend`. With a `backend` block the plan hash gets an apple slot
 (`null` without an apple block) and then the backend's canonical form; plans without one hash as before.
 
+## A domain (optional)
+
+A request may carry a `domain` block: a domain to register with Cloudflare Registrar, paid by the account's default
+payment method. The agent asks; only the owner's passkey buys, and the agent never holds a token that could.
+
+```
+POST /provision/requests
+{"product": "acme-app", "note": "launch site", "domain": "acme.app"}
+{"product": "acme-app", "domain": {"name": "acme.app", "years": 2, "autoRenew": true}}
+-> {"request": {..., "domain": {"name": "acme.app", "years": 2, "autoRenew": true, "privacy": "redaction",
+                                "currency": "USD", "registrationCost": "14.20", "renewalCost": "16.50", "total": "30.70"}}, ...}
+GET  /provision/requests/<id>   -> {..., "domain": {"name": "acme.app", "state": "registering" | "registered" | "failed" | "action_required", "message": "…"}}
+```
+
+1. Asking checks the name with `POST /registrar/domain-check` (with `CLOUDFLARE_REGISTRAR_TOKEN`) and puts the price
+   into the plan. A name that is taken, premium, on an extension the API cannot register, or over `DOMAIN_MAX_TOTAL_USD`
+   for the whole term is refused there (`domain_not_offered`). `years` defaults to 1, `autoRenew` to off, WHOIS
+   redaction is always on.
+2. The notice and the page show the domain, the years and the total; the passkey signs them (the plan hash covers the
+   domain's canonical form, after the apple and backend slots).
+3. Approving checks the name again and stops when it is gone or now costs more than approved. Otherwise it sends
+   `POST /registrar/registrations` once. The attempt is recorded before it is sent and never sent again: a 202, an
+   error 5xx or no answer is only polled (`GET …/registration-status`) by `GET /requests/<id>` and the cron, for up to
+   3 days. The owner gets a mail when it is registered, failed, or needs a step in the dashboard.
+
+The account needs a default payment method, a default registrant contact and the accepted Domain Registration
+Agreement (all in the dashboard). A registration cannot be refunded.
+
 ## Approving
 
 The notice links to the approval page with the check code in the URL fragment. The page shows the plan (product,
@@ -126,6 +154,8 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `ASC_API` | Default `https://api.appstoreconnect.apple.com`. |
 | `APPLE_TEAM_ID`, `APPLE_TESTERS` | Default team of a release app; internal testers (emails of team users). |
 | `BACKEND_RUNNER_TOKEN_SHA256` | sha256 (base64url) of the TYO runner's token. Without it `backend` requests are refused. |
+| `CLOUDFLARE_REGISTRAR_TOKEN` | A token that may check and register domains (Registrar write) and nothing else (secret). Without it `domain` requests are refused. |
+| `DOMAIN_MAX_TOTAL_USD` | The most one domain plan may cost for its whole term (default 100). |
 | `HAYABUILD_API`, `HAYABUILD_OPERATOR_TOKEN`, `HAYABUILD_USER_ID`, `HAYABUILD_ASC_KEY` | Where release apps are registered, the operator token (secret), for whom, and with which of Hayabuild's keys (default `chekusu`). |
 
 ## Deploy

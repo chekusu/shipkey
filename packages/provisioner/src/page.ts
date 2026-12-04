@@ -20,6 +20,9 @@ const TEXT = {
     s_added: "added", s_present: "already there", s_waiting: "waiting", s_skipped: "not needed",
     k_backend: "TYO backend", k_zones: "Cloudflare zones", k_runner: "Deploy runner", k_copy: "Copies shared keys", k_generate: "Generates",
     k_oauth: "Clerk OAuth app", k_tenant: "Sandbank tenant", k_reason: "Reason", k_backend_run: "TYO run", k_containers: "Containers", containers_yes: "the deploy token also gets Workers Containers and Cloudchamber write",
+    k_domain: "Registers domain", k_price: "Price", k_autorenew: "Auto-renew", k_domain_run: "Registration", renew_on: "on", renew_off: "off",
+    d_registering: "registering", d_registered: "registered", d_failed: "failed", d_action_required: "needs you in the Cloudflare dashboard",
+    explain_domain: "It also registers the domain above with Cloudflare Registrar. Approving charges the account's default payment method at once and cannot be refunded; if the price has gone up by then, nothing is bought.",
     explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
     b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO"
   },
@@ -39,6 +42,9 @@ const TEXT = {
     s_added: "已添加", s_present: "已存在", s_waiting: "等待中", s_skipped: "不需要",
     k_backend: "TYO 后端", k_zones: "Cloudflare 域名", k_runner: "部署 runner", k_copy: "复制共享 key", k_generate: "生成",
     k_oauth: "Clerk OAuth 应用", k_tenant: "Sandbank 租户", k_reason: "理由", k_backend_run: "TYO 执行", k_containers: "容器", containers_yes: "部署 token 另加 Workers Containers 和 Cloudchamber 写权限",
+    k_domain: "注册域名", k_price: "价格", k_autorenew: "自动续费", k_domain_run: "注册结果", renew_on: "开", renew_off: "关",
+    d_registering: "注册中", d_registered: "已注册", d_failed: "失败", d_action_required: "需要你在 Cloudflare 控制台处理",
+    explain_domain: "同时在 Cloudflare Registrar 注册上面这个域名。批准后立即从账户默认的付款方式扣款，不能退款；如果那时价格涨了，就什么都不买。",
     explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
     b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行"
   }
@@ -136,6 +142,7 @@ function show(r) {
   const target = tokenPart ? el("span", "mono", r.worker + " → " + r.secretName) : null;
   const a = r.apple;
   const b = r.backend ? (typeof r.backend === "string" ? JSON.parse(r.backend) : r.backend) : null;
+  const d = r.domain || null;
   const steps = r.appleSetup && r.appleSetup.steps ? Object.entries(r.appleSetup.steps).map(([k, v]) => k + ": " + (String(v).startsWith("error") ? v : t("s_" + v))) : null;
   const dl = $("details"); dl.replaceChildren();
   for (const [k, v] of [[t("k_writes"), target], [t("k_providers"), tokenPart ? chips(r.providers) : null], [t("k_valid"), tokenPart ? t("days", { n: r.days }) : null], [t("k_audience"), tokenPart ? r.audience : null],
@@ -152,6 +159,10 @@ function show(r) {
       [t("k_tenant"), b && b.sandbankCredit ? "$" + b.sandbankCredit : null],
       ["Cloudflare Stream", b && b.stream ? (b.streamWorkers.join(", ") || "token") : null],
       [t("k_reason"), b ? b.reason : null],
+      [t("k_domain"), d ? el("span", "mono", d.name + " · " + d.years + (d.years === 1 ? " yr" : " yrs")) : null],
+      [t("k_price"), d ? d.total + " " + d.currency + (d.years > 1 ? " (" + d.registrationCost + " + " + d.renewalCost + " × " + (d.years - 1) + ")" : "") : null],
+      [t("k_autorenew"), d ? (d.autoRenew ? t("renew_on") + " · " + d.renewalCost + " " + d.currency : t("renew_off")) : null],
+      [t("k_domain_run"), r.domainRun ? t("d_" + r.domainRun.state) + (r.domainRun.message ? " · " + r.domainRun.message : "") : null],
       [t("k_backend_run"), r.backendRun ? t("b_" + r.backendRun.state) + (r.backendRun.message ? " · " + r.backendRun.message : "") : null],
       [t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_token"), r.token ? el("span", "mono", r.token) : null], [t("k_error"), r.error]]) {
     if (v === null || v === undefined || v === "") continue;
@@ -160,7 +171,7 @@ function show(r) {
   }
   const pending = r.status === "pending";
   $("buttons").hidden = $("explain").hidden = !pending;
-  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : ""].filter(Boolean).join(" ");
+  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : "", d ? t("explain_domain") : ""].filter(Boolean).join(" ");
   $("yes").disabled = $("no").disabled = false;
   $("lookup").hidden = true;
   $("request").hidden = false;
