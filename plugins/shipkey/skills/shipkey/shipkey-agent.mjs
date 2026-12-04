@@ -515,6 +515,7 @@ const commands = {
     if (live(mine) && left(mine.expiresAt) > margin) return commands.status(flags);
     // Something already waits: its answer first.
     let result = await collect(cfg);
+    const waited = result.state === "pending";
     if (result.state === "none" || result.state === "ended") {
       try {
         const pending = await ask(cfg, { note: flags.note, enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE, renewWith: live(mine) ? mine.token : undefined });
@@ -527,7 +528,7 @@ const commands = {
     }
     const seconds = Number(flags.wait ?? 0);
     if (result.state === "pending" && seconds > 0) {
-      if (!flags.json) process.stdout.write(`${showPendingText(cfg, result.pending, flags, false).text}\n\nWaiting up to ${seconds} s for the decision…\n`);
+      if (!flags.json) process.stdout.write(`${showPendingText(cfg, result.pending, flags, waited).text}\n\nWaiting up to ${seconds} s for the decision…\n`);
       result = await waitFor(cfg, seconds);
       if (result.state === "pending") {
         // Shown above already; the exit code says it still waits.
@@ -536,7 +537,7 @@ const commands = {
         return 2;
       }
     }
-    return report(cfg, result, flags);
+    return report(cfg, result, flags, waited);
   },
 
   async status(flags) {
@@ -761,9 +762,9 @@ function showPending(cfg, pending, flags, reused) {
   return 2;
 }
 
-function report(cfg, result, flags) {
+function report(cfg, result, flags, reused = true) {
   if (result.state === "issued") return commands.status(flags);
-  if (result.state === "pending") return showPending(cfg, result.pending, flags, true);
+  if (result.state === "pending") return showPending(cfg, result.pending, flags, reused);
   if (result.state === "none") {
     say(flags, { status: "none" }, "Nothing waits. Run `ensure` (or `request`).");
     return 1;

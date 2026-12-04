@@ -213,6 +213,7 @@ describe("a grant", () => {
     const asked = await run("main", ["ensure", "--json", "--note", "plugin test"]);
     expect(asked.code).toBe(2);
     expect(asked.json).toMatchObject({ status: "pending", env: "ci-box", opensIn: "app" });
+    expect((await run("first", ["ensure"], { SHIPKEY_ISSUER: issuerUrl, SHIPKEY_ENV: "first-box" })).out).toStartWith('Asked for a grant as "first-box"');
     pending = asked.json;
     expect(pending.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
     expect(pending.link).toBe(`${issuerUrl}/#${pending.code}`);
