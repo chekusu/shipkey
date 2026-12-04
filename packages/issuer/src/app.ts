@@ -44,4 +44,5 @@ export interface DeploymentInfo {
   gatewayAudience: string | null;
   deployApprovals: boolean;   // whether any CI rule waits for a passkey
   apps: string[];             // the apps this deployment names (APPLE_APP_IDS)
+  provisioner: string | null; // where its provisioner answers (PROVISIONER_URL): an app takes it only on this origin
 }

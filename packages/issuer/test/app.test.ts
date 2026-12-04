@@ -56,9 +56,14 @@ describe("shipkey.json", () => {
     expect(res.status).toBe(200);
     expect(res.data).toEqual({
       version: 1, name: "Test keys", rpId: "keys.test", origin: "https://keys.test", issuer: "https://keys.test",
-      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"]
+      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"], provisioner: null
     });
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  test("names its provisioner when the deployment has one", async () => {
+    expect((await get("/.well-known/shipkey.json", { PROVISIONER_URL: "https://keys.test/provision/" })).data.provisioner).toBe("https://keys.test/provision");
+    expect((await get("/.well-known/shipkey.json", { PROVISIONER_URL: "http://keys.test/provision" })).data.provisioner).toBeNull();
   });
 
   test("says whether deploys wait for a passkey", async () => {

@@ -11,6 +11,7 @@
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
+//   POST {base}/app/vault, {base}/vault/..., {base}/keys/...   password manager to gateway, and key plans (vault.ts)
 
 import { PAGE_CSP } from "../../issuer/src/brand";
 import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
@@ -19,6 +20,7 @@ import { revokedPublisher } from "../../issuer/src/revoked-store";
 import { parseApprovers } from "../../issuer/src/webauthn";
 import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
+import { parseGatewayKeys, Vault } from "./vault";
 
 export interface Env {
   DB: D1Database;
@@ -59,6 +61,12 @@ export interface Env {
   // The domain part (src/domain.ts), optional.
   CLOUDFLARE_REGISTRAR_TOKEN?: string;   // secret: may check and register domains (Registrar write); nothing else needs it
   DOMAIN_MAX_TOTAL_USD?: string;         // the most one approved plan may cost (default 100)
+  // Password manager to gateway (src/vault.ts), optional.
+  ISSUER_DB?: D1Database;                // the issuer's database: paired devices are read from it, nothing is written
+  GATEWAY_WORKER?: string;               // the Worker whose secrets the vault is copied into (CLOUDFLARE_PROVISION_TOKEN writes them)
+  GATEWAY_KEYS?: unknown;                // the provider keys that gateway holds: known ids, or {id, name, secret, console, permissions, automated}
+  VAULT_SEAL_KEY?: string;               // secret the configuration key is derived from; default PROVISION_SIGNING_KEY
+  KEY_AGENT_TOKEN_SHA256?: string;       // sha256 (base64url) of the key agent's token; without it no agent plan is taken
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -160,6 +168,65 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
   });
 }
 
+export function vaultFor(env: Env, fetchImpl?: typeof fetch, now?: () => number): Vault {
+  let keys;
+  let approvers;
+  try {
+    keys = parseGatewayKeys(env.GATEWAY_KEYS);
+    approvers = parseApprovers(env.APPROVERS);
+  } catch (err) {
+    console.error(`provisioner misconfigured: ${(err as Error).message}`);
+    throw new HttpError(503, "misconfigured", "The provisioner is misconfigured");
+  }
+  return new Vault({
+    db: env.DB,
+    devices: env.ISSUER_DB ?? null,
+    approvers,
+    rpId: env.RP_ID,
+    origin: (env.ORIGIN || `https://${env.RP_ID}`).replace(/\/$/, ""),
+    sealRoot: env.VAULT_SEAL_KEY || env.PROVISION_SIGNING_KEY || null,
+    keys,
+    gatewayWorker: env.GATEWAY_WORKER || null,
+    cloudflare: env.CLOUDFLARE_PROVISION_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_PROVISION_TOKEN }
+      : null,
+    agentTokenHash: env.KEY_AGENT_TOKEN_SHA256 || null,
+    fetchImpl,
+    now
+  });
+}
+
+// Password manager to gateway and key plans (vault.ts). null when the path is not one of them.
+async function vaultRoute(request: Request, env: Env, path: string): Promise<Response | null> {
+  const method = request.method;
+  if (path === "/app/vault" && method === "POST") {
+    if (await limited(env, request, "app")) return json(429, { error: "rate_limited" });
+    const text = await request.text();
+    if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
+    return json(200, await vaultFor(env).forDevice(request, text));
+  }
+  if (path === "/keys/agent/plans" && method === "GET") {
+    if (await limited(env, request, "runner")) return json(429, { error: "rate_limited" });
+    return json(200, await vaultFor(env).agentPlans(request));
+  }
+  const result = path.match(/^\/keys\/agent\/plans\/([a-z0-9-]+)\/result$/);
+  if (result && method === "POST") {
+    if (await limited(env, request, "runner")) return json(429, { error: "rate_limited" });
+    return json(200, await vaultFor(env).agentResult(request, result[1], await body(request)));
+  }
+  const remove = path.match(/^\/keys\/plans\/([a-z0-9-]+)\/remove(\/options)?$/);
+  const action = /^\/(vault\/connect|vault\/disconnect|keys\/plans)(\/options)?$/.exec(path);
+  if ((!action && !remove) || method !== "POST") return null;
+  if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+  const v = vaultFor(env);
+  const data = await body(request);
+  if (remove) return json(200, remove[2] ? await v.removePlanOptions(remove[1]) : await v.removePlan(remove[1], data));
+  const options = Boolean(action![2]);
+  if (action![1] === "vault/connect") return json(200, options ? await v.connectOptions(data) : await v.connect(data));
+  if (action![1] === "vault/disconnect") return json(200, options ? await v.disconnectOptions() : await v.disconnect(data));
+  return json(200, options ? await v.planOptions(data) : await v.plan(data));
+}
+
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const base = basePath(env);
@@ -180,6 +247,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     const key = await signingKey(env.PROVISION_SIGNING_KEY);
     return json(200, { keys: key ? [await jwkOf(key.x)] : [] });
   }
+  const vault = await vaultRoute(request, env, path);
+  if (vault) return vault;
   const p = await provisionerFor(env);
   if (path === "/revoked" && method === "GET") return json(200, { revoked: await p.revokedIds() });
   if (path === "/requests" && method === "POST") {
@@ -227,5 +296,7 @@ export default {
   },
   async scheduled(_event: unknown, env: Env): Promise<void> {
     await (await provisionerFor(env)).sweep();
+    // After the provisioner's own upkeep, and never in its way: plans whose rotation is due, then the vault sync.
+    try { await vaultFor(env).sweep(); } catch (err) { console.error(`vault: ${(err as Error).message}`); }
   }
 };

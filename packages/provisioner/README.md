@@ -114,6 +114,82 @@ GET  /provision/requests/<id>   -> {..., "domain": {"name": "acme.app", "state":
 The account needs a default payment method, a default registrant contact and the accepted Domain Registration
 Agreement (all in the dashboard). A registration cannot be refunded.
 
+## Password manager to gateway (optional)
+
+The owner's password manager is where provider keys live; the gateway Worker's secrets are a copy of it. The owner
+connects one vault from the approval app ([chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios)) with a
+service account's token and a mapping: this field of that item is that secret of the gateway. `src/vault.ts`.
+
+| Endpoint | Authorised by | Does |
+|---|---|---|
+| `POST /app/vault` | a paired device's signature (as the issuer's `/app/inbox`) | the state: the configuration key, the keys the gateway holds, the connection, the plans |
+| `POST /vault/connect[/options]` | an approver's passkey | connects a vault, or changes its mapping |
+| `POST /vault/disconnect[/options]` | an approver's passkey | forgets the token, stops the sync |
+| `POST /keys/plans[/options]` | an approver's passkey | a key plan |
+| `POST /keys/plans/<id>/remove[/options]` | an approver's passkey | ends a plan (the key stays) |
+| `GET /keys/agent/plans`, `POST /keys/agent/plans/<id>/result` | the key agent's token | plans that wait for a key; what became of one |
+
+- **The token.** The app seals the service account's token to this deployment's configuration key (the issuer's
+  [sealed format](../issuer/README.md), under the name `VAULT_TOKEN`). It is kept sealed in D1 and opened in memory
+  for a sync. The configuration key is derived from `VAULT_SEAL_KEY`, or from `PROVISION_SIGNING_KEY` when that is
+  not set; replacing that secret means connecting the vault again.
+- **The sync.** On connecting and on every scheduled run, the mapped fields are read and the ones whose value changed
+  are written into the secrets of `GATEWAY_WORKER`, with `CLOUDFLARE_PROVISION_TOKEN`. The code writes that one
+  Worker and only secrets `GATEWAY_KEYS` names (Cloudflare's token permissions cannot be narrowed to one Worker, so
+  this limit is the code's, not the token's). What was last written is kept as a keyed digest. The state and the
+  audit log name secrets and never hold a value. A field that cannot be read, or a write that fails, is named in
+  `lastSync.failed` and tried again at the next run. Disconnecting or removing a mapping leaves the gateway's secret
+  as it is.
+- **What is signed.** `/options` takes the same body as the action and binds it into the challenge
+  (`shipkey-provisioner:v1`, action, target, hash, nonce): `vault-connect` signs the kind, the vault, the whole
+  mapping and the hash of the sealed token; `key-plan` every field of the plan and the hash of the sealed key.
+- **Paired devices** are the issuer's: bind the issuer's D1 database as `ISSUER_DB`. This Worker only reads the
+  `devices` table from it.
+
+```
+connect  { kind: "1password", name: "<vault>", items: [{ item, field, secret }], token? }      field: "<field>" or "<section>/<field>"
+plan     { provider, keyName, item, rotateDays?, mode: "manual" | "agent", value? }
+```
+
+### Key plans
+
+A plan is the owner's signature under "this provider's key is kept in that item and rotated that often". The key
+always reaches the gateway through the vault and the sync.
+
+- `manual`: the owner made the key and pasted it into the app. It arrives sealed (`KEY_VALUE`), is stored in the
+  plan's item (the field that secret is already read from when it is mapped to that item, else `credential`), mapped to
+  the provider's secret and dropped. When the rotation is due the plan
+  waits for the owner's next key.
+- `agent`: a key agent, a browser session that runs outside this Worker, makes the key. It reads the plans that
+  wait (`GET /keys/agent/plans`, with the configuration key), and answers `POST /keys/agent/plans/<id>/result` with
+  `{state: "waiting", handoff}` when the owner has to sign in (the app shows that page), `{state: "failed", detail}`,
+  or `{state: "created", value}` with the key sealed as `KEY_VALUE`. Agent plans are taken only with
+  `KEY_AGENT_TOKEN_SHA256` set and for providers listed with `"automated": true`. This package has no agent.
+
+A vault the service account cannot write takes no plans: there is nowhere to keep a new key.
+
+### 1Password
+
+`src/index.ts` reads no password manager and has no dependency. A deployment that connects 1Password installs the
+SDK, builds its loader and names the other entry point:
+
+```
+bun install                  # or: npm install --no-save @1password/sdk@<the version in package.json>
+bun run build:1password      # writes src/generated/op-core.mjs from @1password/sdk-core
+```
+
+```jsonc
+"main": "src/with-1password.ts",
+"compatibility_flags": ["nodejs_compat"],
+"alias": { "@1password/sdk-core": "./src/generated/op-core.mjs" }
+```
+
+1Password publishes the SDK's core as WebAssembly with a Node.js loader; the script changes only how the module is
+loaded, so it runs in a Worker (about 4 MB compressed: a paid Workers plan). Create the service account for a vault
+that holds the gateway's keys and nothing else: a service account's vault access cannot be changed later, and
+whatever it can read, this Worker can read. Give it write access if key plans should store keys there. Names in a
+mapping may hold letters, digits, spaces, `-`, `_` and `.`, as 1Password's secret references do.
+
 ## Approving
 
 The notice links to the approval page with the check code in the URL fragment. The page shows the plan (product,
@@ -157,6 +233,10 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `CLOUDFLARE_REGISTRAR_TOKEN` | A token that may check and register domains (Registrar write) and nothing else (secret). Without it `domain` requests are refused. |
 | `DOMAIN_MAX_TOTAL_USD` | The most one domain plan may cost for its whole term (default 100). |
 | `HAYABUILD_API`, `HAYABUILD_OPERATOR_TOKEN`, `HAYABUILD_USER_ID`, `HAYABUILD_ASC_KEY` | Where release apps are registered, the operator token (secret), for whom, and with which of Hayabuild's keys (default `chekusu`). |
+| `GATEWAY_WORKER`, `GATEWAY_KEYS` | The Worker a connected vault is copied into, and the provider keys it holds: known ids (`"openai"`, `"gemini"`, ...; `src/vault.ts`) or `{id, name, secret, console, permissions, automated}`. Without them no vault can be connected. |
+| `ISSUER_DB` | The issuer's D1 database (a binding): paired devices are read from it. |
+| `VAULT_SEAL_KEY` | Optional secret the configuration key is derived from (default: `PROVISION_SIGNING_KEY`). |
+| `KEY_AGENT_TOKEN_SHA256` | sha256 (base64url) of the key agent's token. Without it no agent plan is taken. |
 
 ## Deploy
 
