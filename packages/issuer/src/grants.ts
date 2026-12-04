@@ -349,7 +349,7 @@ export class Issuer {
     if (manifest.gateway) {
       if (key) {
         const aud = this.config.gatewayAudience;
-        gatewayToken = await signGatewayToken(key, { v: 1, gid: id, env: row.env, exp, p: manifest.gateway.providers, ...(aud ? { aud } : {}) });
+        gatewayToken = await signGatewayToken(key, { v: 1, gid: id, env: row.env, exp, p: manifest.gateway.providers, ...(aud ? { aud } : {}), iat: Math.floor(now / 1000), kid: key.kid });
         parts.gateway = { providers: manifest.gateway.providers };
       } else parts.gateway = "not_configured";
     }

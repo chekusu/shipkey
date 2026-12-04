@@ -119,6 +119,8 @@ export interface GatewayClaims {
   exp: number;
   p: string[];
   aud?: string;
+  iat?: number;     // unix seconds: lets the gateway check the lifetime this key may sign
+  kid?: string;     // this key's id
 }
 
 export async function signGatewayToken(key: SigningKey, claims: GatewayClaims): Promise<string> {

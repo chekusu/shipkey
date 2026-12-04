@@ -392,7 +392,8 @@ export class Provisioner {
       "INSERT INTO tokens (gid, request_id, product, worker, secret_name, providers, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(gid, row.id, plan.product, plan.worker, plan.secretName, JSON.stringify(plan.providers), now, expiresAt).run();
     const token = await signGatewayToken(key!, {
-      v: 1, gid, env: `product:${plan.product}`, exp: Math.floor(expiresAt / 1000), p: plan.providers, ...(plan.audience ? { aud: plan.audience } : {})
+      v: 1, gid, env: `product:${plan.product}`, exp: Math.floor(expiresAt / 1000), p: plan.providers, ...(plan.audience ? { aud: plan.audience } : {}),
+      iat: Math.floor(now / 1000), kid: key!.kid
     });
     try {
       await putWorkerSecret(this.f, cf!, plan.worker, plan.secretName, token);

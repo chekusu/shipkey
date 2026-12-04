@@ -37,6 +37,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   pairs = []; timers = []; responses = []; upstreams = []; calls = []; logs = [];
+  revokedNow = ["cg-revoked00000001"]; issuerUp = true;
   resetRevocations();
   runtime.available = () => true;
   runtime.pair = () => { const p: [FakeSocket, FakeSocket] = [new FakeSocket(), new FakeSocket()]; pairs.push(p); return p; };
@@ -46,7 +47,10 @@ beforeEach(() => {
   console.log = (line: string) => { logs.push(String(line)); };
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
-    if (url === "https://issuer.test/revoked") return new Response(JSON.stringify({ revoked: ["cg-revoked00000001"] }));
+    if (url === "https://issuer.test/revoked") {
+      if (!issuerUp) throw new Error("down");
+      return new Response(JSON.stringify({ revoked: revokedNow }));
+    }
     calls.push({ url, init });
     const socket = new FakeSocket();
     upstreams.push(socket);
@@ -62,6 +66,8 @@ afterEach(() => {
   console.log = realLog;
 });
 
+let revokedNow: string[] = ["cg-revoked00000001"];
+let issuerUp = true;
 const env = (): Env => ({ GRANT_PUBLIC_KEYS: JSON.stringify([publicKey]), REVOCATION_URL: "https://issuer.test/revoked", OPENAI_API_KEY: "sk-real-openai", ELEVENLABS_API_KEY: "real-eleven" });
 const token = (over: Partial<GrantClaims> = {}) => signGrantToken({
   v: 1, gid: "cg-test0000000001", env: "my-agent", exp: Math.floor(Date.now() / 1000) + 600, p: ["openai", "elevenlabs"], ...over
@@ -122,14 +128,46 @@ describe("WebSocket", () => {
   });
 
   test("the connection closes when the token expires", async () => {
-    const exp = Math.floor(Date.now() / 1000) + 120;
+    const exp = Math.floor(Date.now() / 1000) + 100;
     await upgrade("/openai/v1/realtime", { authorization: `Bearer ${await token({ exp })}` });
-    expect(timers[0].ms).toBeGreaterThan(110_000);
-    expect(timers[0].ms).toBeLessThanOrEqual(120_000);
-    timers[0].fn();
+    expect(timers[0].ms).toBeGreaterThan(90_000);
+    expect(timers[0].ms).toBeLessThanOrEqual(100_000);
+    const realNow = Date.now;
+    Date.now = () => exp * 1000 + 1;
+    try { timers[0].fn(); } finally { Date.now = realNow; }
     expect(pairs[0][1].closed).toEqual({ code: 1008, reason: "grant token expired" });
     expect(upstreams[0].closed).toEqual({ code: 1008, reason: "grant token expired" });
     expect(JSON.parse(logs.find((l) => l.includes("websocket"))!).websocket.closedBy).toBe("expiry");
+  });
+
+  test("an open connection is checked against the revocation list and closes once its grant is revoked", async () => {
+    await upgrade("/openai/v1/realtime", { authorization: `Bearer ${await token({ exp: Math.floor(Date.now() / 1000) + 3600 })}` });
+    // Every two minutes by default, not the hour the token has left.
+    expect(timers[0].ms).toBe(120_000);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    timers[0].fn();
+    await settle();
+    expect(pairs[0][1].closed).toBeNull();
+    expect(timers).toHaveLength(2);
+    revokedNow = ["cg-test0000000001"];
+    resetRevocations();
+    timers[1].fn();
+    await settle();
+    expect(pairs[0][1].closed).toEqual({ code: 1008, reason: "grant revoked" });
+    expect(upstreams[0].closed).toEqual({ code: 1008, reason: "grant revoked" });
+    expect(JSON.parse(logs.find((l) => l.includes("closedBy"))!).websocket.closedBy).toBe("revoked");
+    expect(timers).toHaveLength(2);
+  });
+
+  test("a year-long token never asks for one timer longer than the runtime can hold", () => {
+    const upstream = new FakeSocket();
+    let now = 1_000_000;
+    relay(upstream, { expiresAt: now + 365 * 86_400_000, now: () => now, protocol: null, log: () => {} });
+    expect(timers[0].ms).toBe(2_000_000_000);
+    now += 2_000_000_000;
+    timers[0].fn();
+    expect(upstream.closed).toBeNull();
+    expect(timers[1].ms).toBe(2_000_000_000);
   });
 
   test("close codes a peer may not send are replaced", () => {
