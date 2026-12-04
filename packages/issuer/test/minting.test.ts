@@ -13,7 +13,8 @@ const MANIFEST = {
     { scope: "account", permissions: ["Workers Scripts Read", "Renamed Group"] },
     { scope: "r2-bucket", bucket: "browser-profiles", permissions: ["Workers R2 Storage Bucket Item Read"] }
   ],
-  tailscale: { tags: ["tag:agents"] }
+  tailscale: { tags: ["tag:agents"] },
+  seal: { names: ["browser-profile"] }
 };
 
 let signing: { pem: string; x: string };
@@ -100,6 +101,7 @@ const env = (over: Partial<Env> = {}): Env => ({
   TAILSCALE_API: "https://ts.test",
   TAILSCALE_OAUTH_CLIENT_ID: "test-client",
   TAILSCALE_OAUTH_CLIENT_SECRET: "test-secret",
+  SEAL_ROOT_KEY: "test-seal-root-key-0123456789abcdef",
   NOTIFY_TO: "owner@example.com",
   NOTIFY_FROM: "keys@example.com",
   NOTIFY_EMAIL_TOKEN: "test-mail-token",
@@ -164,6 +166,26 @@ describe("minted credentials", () => {
     const tsKey = calls.find((c) => c.url.endsWith("/tailnet/-/keys"))!;
     expect(tsKey.body.capabilities.devices.create).toEqual({ reusable: true, ephemeral: true, preauthorized: true, tags: ["tag:agents"] });
     expect(tsKey.body.expirySeconds).toBe(12 * 3600);
+  });
+
+  test("a grant carries the manifest's seal keys: the same in every grant, derived from SEAL_ROOT_KEY", async () => {
+    const first = await collect((await approved("env-one")).asked);
+    const second = await collect((await approved("env-two")).asked);
+    const root = await crypto.subtle.importKey("raw", new TextEncoder().encode("test-seal-root-key-0123456789abcdef"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", root, new TextEncoder().encode("shipkey/seal/v1/browser-profile")));
+    const expected = btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    expect(first.data.sealKeys).toEqual({ "browser-profile": expected });
+    expect(second.data.sealKeys).toEqual(first.data.sealKeys);
+    expect(first.data.seal).toEqual({ names: ["browser-profile"] });
+    const third = (await approved("env-three")).asked;
+    const other = await call("GET", `/grants/${third.data.id}`, { headers: { "x-grant-claim": third.data.claim }, env: { SEAL_ROOT_KEY: "another-seal-root-key-0123456789abcdef" } });
+    expect(other.data.sealKeys["browser-profile"]).not.toBe(expected);
+  });
+
+  test("without SEAL_ROOT_KEY the grant has no seal keys and says so", async () => {
+    const { asked } = await approved();
+    const got = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, env: { SEAL_ROOT_KEY: "" } });
+    expect(got.data).toMatchObject({ status: "issued", sealKeys: null, seal: "not_configured" });
   });
 
   test("Cloudflare down: the claim fails and can be retried; Tailscale down: the key is left out", async () => {

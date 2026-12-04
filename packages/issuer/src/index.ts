@@ -47,6 +47,7 @@ export interface Env {
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_ISSUER_TOKEN?: string;       // secret: "API Tokens Write", mints the manifest's Cloudflare token
+  SEAL_ROOT_KEY?: string;                 // secret: derives the manifest's seal keys (at least 32 characters)
   TAILSCALE_API?: string;
   TAILSCALE_OAUTH_CLIENT_ID?: string;     // secret
   TAILSCALE_OAUTH_CLIENT_SECRET?: string; // secret
@@ -152,6 +153,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     tailscale: env.TAILSCALE_OAUTH_CLIENT_ID && env.TAILSCALE_OAUTH_CLIENT_SECRET
       ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
       : null,
+    sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
     mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
       ? { api: cloudflareApi, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
       : null,

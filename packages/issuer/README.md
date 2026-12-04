@@ -68,6 +68,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
+| `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key, so what was sealed with the old ones can no longer be opened. |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
@@ -97,11 +98,20 @@ nobody gets more than what was approved.
     { "scope": "r2-bucket", "bucket": "my-bucket", "permissions": ["Workers R2 Storage Bucket Item Read"] }
   ],
   // an ephemeral, pre-approved, reusable auth key with these tags
-  "tailscale": { "tags": ["tag:agents"] }
+  "tailscale": { "tags": ["tag:agents"] },
+  // a 32-byte encryption key per name (base64url, under sealKeys.<name>), the same in every grant
+  "seal": { "names": ["browser-profile"] }
 ```
 
 Without the issuer secrets for them, the grant reports these as `not_configured`. Minted Cloudflare tokens of
 expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
+
+### Seal keys
+
+A seal key lets environments keep data in shared storage (an R2 bucket, say) encrypted, so that whoever can read the
+storage but holds no grant learns nothing. The key is HMAC-SHA256 of `shipkey/seal/v1/<name>` under `SEAL_ROOT_KEY`:
+it is stored nowhere, is the same in every grant whose manifest names it, and goes away with the grant. Without the
+secret the grant reports `seal: "not_configured"` and `sealKeys: null`; a client must then refuse to write in plaintext.
 
 ### Tailscale
 

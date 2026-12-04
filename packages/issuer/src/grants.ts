@@ -20,6 +20,7 @@ import {
   randomB64,
   randomHex,
   sameString,
+  sealKey,
   sha256b64,
   signGatewayToken,
   signJwt
@@ -51,6 +52,7 @@ export interface IssuerConfig {
   value: (service: string, key: string) => string | null;
   cloudflare?: CloudflareIssuer | null; // mints the manifest's Cloudflare token when set
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
+  sealRoot?: string | null;             // SEAL_ROOT_KEY: derives the manifest's seal keys when set
   mailer?: Mailer | null;               // approval notices
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -187,6 +189,7 @@ export class Issuer {
       jwt: parts.jwt ?? null,
       cloudflare: parts.cloudflare ?? null,
       tailscale: parts.tailscale ?? null,
+      seal: parts.seal ?? null,
       envKey: row.env_key,
       notified: row.notified,
       endedAt: iso(row.ended_at),
@@ -384,6 +387,15 @@ export class Issuer {
         }
       } else parts.tailscale = "not_configured";
     }
+    let sealKeys: Record<string, string> | null = null;
+    if (manifest.seal) {
+      const root = this.config.sealRoot;
+      if (root) {
+        sealKeys = {};
+        for (const name of manifest.seal.names) sealKeys[name] = await sealKey(root, name);
+        parts.seal = { names: manifest.seal.names };
+      } else parts.seal = "not_configured";
+    }
     const token = `cg_${randomB64(32)}`;
     const { meta } = await this.db.prepare(
       `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?
@@ -401,7 +413,7 @@ export class Issuer {
       if (row.status === "issued") throw new HttpError(409, "already_issued", "This grant was already collected; ask for a new one");
       return this.requesterView(row);
     }
-    console.log(JSON.stringify({ event: "grant_issued", grant: id, env: row.env, until: iso(expiresAt), gateway: Boolean(gatewayToken), jwt: Boolean(jwt), cloudflare: Boolean(cloudflare), tailscale: Boolean(tailscale) }));
+    console.log(JSON.stringify({ event: "grant_issued", grant: id, env: row.env, until: iso(expiresAt), gateway: Boolean(gatewayToken), jwt: Boolean(jwt), cloudflare: Boolean(cloudflare), tailscale: Boolean(tailscale), seal: Boolean(sealKeys) }));
     const buckets = manifest.cloudflare.filter((policy) => policy.scope === "r2-bucket").map((policy) => policy.bucket!);
     return {
       ...this.requesterView(row),
@@ -415,7 +427,8 @@ export class Issuer {
       cloudflareToken: cloudflare?.value ?? null,
       cloudflareAccountId: cloudflare ? cf!.accountId : null,
       tailscaleAuthKey: tailscale?.value ?? null,
-      r2: cloudflare && buckets.length ? await r2Credentials(cf!.accountId, cloudflare, buckets) : null
+      r2: cloudflare && buckets.length ? await r2Credentials(cf!.accountId, cloudflare, buckets) : null,
+      sealKeys
     };
   }
 
@@ -741,6 +754,7 @@ export class Issuer {
       signingPublicKey: this.config.signingKey?.x ?? null,
       cloudflare: Boolean(this.config.cloudflare),
       tailscale: Boolean(this.config.tailscale),
+      seal: Boolean(this.config.sealRoot),
       mail: Boolean(this.config.mailer?.to.length)
     };
   }

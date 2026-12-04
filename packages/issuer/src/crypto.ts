@@ -132,3 +132,11 @@ export async function signJwt(key: SigningKey, claims: Record<string, unknown>):
   const body = part(claims);
   return `${head}.${body}.${await sign(key, `${head}.${body}`)}`;
 }
+
+// A seal key: a stable 32-byte encryption key for one name, derived from the issuer's SEAL_ROOT_KEY secret with
+// HMAC-SHA256. Every grant whose manifest lists the name gets the same key, so what one environment encrypts another
+// can decrypt, and the key is never stored anywhere but the root secret.
+export async function sealKey(root: string, name: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", enc.encode(root), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64urlEncode(await crypto.subtle.sign("HMAC", key, enc.encode(`shipkey/seal/v1/${name}`)));
+}
