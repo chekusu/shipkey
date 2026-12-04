@@ -176,7 +176,8 @@ describe("minted credentials", () => {
     const expected = btoa(String.fromCharCode(...mac)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     expect(first.data.sealKeys).toEqual({ "browser-profile": expected });
     expect(second.data.sealKeys).toEqual(first.data.sealKeys);
-    expect(first.data.seal).toEqual({ names: ["browser-profile"] });
+    expect(first.data.seal).toEqual({ names: ["browser-profile"], keys: [{ name: "browser-profile", version: 1, scope: "shared", previous: [] }] });
+    expect(first.data.seals).toEqual({ "browser-profile": { version: 1, scope: "shared", key: expected, previous: [] } });
     const third = (await approved("env-three")).asked;
     const other = await call("GET", `/grants/${third.data.id}`, { headers: { "x-grant-claim": third.data.claim }, env: { SEAL_ROOT_KEY: "another-seal-root-key-0123456789abcdef" } });
     expect(other.data.sealKeys["browser-profile"]).not.toBe(expected);
@@ -232,6 +233,94 @@ describe("minted credentials", () => {
     await worker.scheduled({}, env());
     await worker.scheduled({}, env());
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+  });
+});
+
+describe("seal key rotation", () => {
+  const rotated = (keys: unknown[]) => ({ ...MANIFEST, seal: { keys } });
+  const sealOf = (got: { data: any }, name = "browser-profile") => got.data.seals[name];
+
+  test("raising the version gives a new key; version 1 in seal.keys is the key seal.names gave", async () => {
+    const before = await collect((await approved("env-one")).asked);
+    manifest = rotated([{ name: "browser-profile" }]);
+    const same = await collect((await approved("env-two")).asked);
+    expect(same.data.sealKeys).toEqual(before.data.sealKeys);
+    manifest = rotated([{ name: "browser-profile", version: 2 }]);
+    const after = await collect((await approved("env-three")).asked);
+    expect(after.data.sealKeys["browser-profile"]).not.toBe(before.data.sealKeys["browser-profile"]);
+    expect(sealOf(after)).toEqual({ version: 2, scope: "shared", key: after.data.sealKeys["browser-profile"], previous: [] });
+    // Another environment gets the same version 2: it is still a shared key.
+    expect((await collect((await approved("env-four")).asked)).data.sealKeys).toEqual(after.data.sealKeys);
+  });
+
+  test("a rotation needs a new approval: the environment key and a live grant do not carry it over", async () => {
+    const { asked, envKey } = await approved("known-env");
+    const got = await collect(asked);
+    manifest = rotated([{ name: "browser-profile", version: 2 }]);
+    const byKey = await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-env-key": envKey } });
+    const byToken = await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-grant-token": got.data.token } });
+    expect(byKey.data.status).toBe("pending");
+    expect(byToken.data.status).toBe("pending");
+  });
+
+  test("a previous version is handed out, for opening only, until its date and not after", async () => {
+    const v1 = (await collect((await approved("env-one")).asked)).data.sealKeys["browser-profile"];
+    const until = new Date(now + 3 * 86_400_000).toISOString();
+    manifest = rotated([{ name: "browser-profile", version: 2, previous: [{ version: 1, until }] }]);
+    const { asked, envKey } = await approved("env-two");
+    const during = await collect(asked);
+    expect(sealOf(during).previous).toEqual([{ version: 1, key: v1, until }]);
+    expect(during.data.sealKeys["browser-profile"]).toBe(sealOf(during).key);
+    expect(during.data.seal.keys).toEqual([{ name: "browser-profile", version: 2, scope: "shared", previous: [1] }]);
+    // Past the date the same manifest (so no new approval) stops handing the old key out.
+    now += 3 * 86_400_000 + 1;
+    const renewed = await call("POST", "/grants", { body: { env: "env-two" }, headers: { "x-cloud-env-key": envKey } });
+    expect(renewed.data.status).toBe("approved");
+    const later = await collect(renewed);
+    expect(sealOf(later)).toEqual({ ...sealOf(during), previous: [] });
+    expect(later.data.seal.keys[0].previous).toEqual([]);
+  });
+
+  test("a per-environment key: each environment its own, the same across its renewals, new after a revocation", async () => {
+    manifest = rotated([{ name: "browser-profile", scope: "env" }, { name: "shared-notes" }]);
+    const one = await approved("env-one");
+    const first = await collect(one.asked);
+    const second = await approved("env-two");
+    const other = await collect(second.asked);
+    expect(sealOf(first)).toMatchObject({ version: 1, scope: "env" });
+    expect(sealOf(first).key).not.toBe(sealOf(other).key);
+    expect(sealOf(first, "shared-notes").key).toBe(sealOf(other, "shared-notes").key);
+    // Not the shared key of the same name and version either.
+    manifest = rotated([{ name: "browser-profile" }, { name: "shared-notes" }]);
+    const shared = await collect((await approved("env-three")).asked);
+    expect(sealOf(shared).key).not.toBe(sealOf(first).key);
+    manifest = rotated([{ name: "browser-profile", scope: "env" }, { name: "shared-notes" }]);
+
+    const renewed = await collect(await call("POST", "/grants", { body: { env: "env-one" }, headers: { "x-cloud-env-key": one.envKey } }));
+    expect(sealOf(renewed).key).toBe(sealOf(first).key);
+
+    // Revoked and approved again under the same name: a different key, and the other environment keeps its own.
+    expect((await revoke(one.asked.data.id)).status).toBe(200);
+    const again = await collect((await approved("env-one")).asked);
+    expect(sealOf(again).key).not.toBe(sealOf(first).key);
+    expect(sealOf(again, "shared-notes").key).toBe(sealOf(first, "shared-notes").key);
+    const two = await collect(await call("POST", "/grants", { body: { env: "env-two" }, headers: { "x-cloud-env-key": second.envKey } }));
+    expect(sealOf(two).key).toBe(sealOf(other).key);
+    expect(db.sqlite.query("SELECT env, epoch FROM seal_epochs ORDER BY env").all()).toEqual([{ env: "env-one", epoch: 1 }]);
+  });
+
+  test("a grant collected while its environment is revoked is not handed out with the old per-environment key", async () => {
+    manifest = rotated([{ name: "browser-profile", scope: "env" }]);
+    const { asked } = await approved("env-one");
+    // The revocation lands while the claim is minting (after it read the epoch).
+    onMint = () => {
+      onMint = null;
+      db.sqlite.query("UPDATE grants SET status = 'revoked' WHERE id = ?").run(asked.data.id);
+    };
+    const got = await collect(asked);
+    expect(got.data.status).toBe("revoked");
+    expect(got.data.sealKeys).toBeUndefined();
+    expect(got.data.seals).toBeUndefined();
   });
 });
 
