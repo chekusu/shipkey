@@ -13,6 +13,12 @@ permissions:
   contents: write
   id-token: write
 
+# One release at a time, never cancelled half way: a second push waits until the first has created
+# its tag, and then sees that the version is already released.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   version:
     runs-on: ubuntu-latest
