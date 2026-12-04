@@ -43,7 +43,7 @@ const realFetch = globalThis.fetch;
 function issuerEnv(origin: string, over: Partial<IssuerEnv> = {}): IssuerEnv {
   return {
     DB: db,
-    GRANT_MANIFEST: { tokenHours: 12, renewDays: 7, read: { keys: { workspace: ["SHARED_TEST_TOKEN"] } }, gateway: { providers: ["openai", "internal"] } },
+    GRANT_MANIFEST: { tokenHours: 12, renewDays: 7, read: { keys: { workspace: ["SHARED_TEST_TOKEN"] } }, gateway: { providers: ["openai", "internal"] }, profiles: { deploy: { tokenHours: 2, renewDays: 1, gateway: { providers: ["openai"] } } } },
     APPROVERS: JSON.stringify([{ id: owner.id, name: "owner", publicKey: owner.publicKey }]),
     RP_ID: "127.0.0.1",
     RP_ORIGIN: origin,
@@ -423,8 +423,63 @@ describe("a request the person does not approve", () => {
   });
 
   test("a profile the deployment does not have is refused", async () => {
-    await run("profile", ["setup", "--issuer", issuerUrl, "--profile", "deploy"]);
+    await run("profile", ["setup", "--issuer", issuerUrl, "--profile", "nope"]);
     expect((await run("profile", ["ensure", "--json"])).json.error).toBe("unknown_profile");
+  });
+});
+
+describe("what a review of the first version found", () => {
+  async function granted(home: string, env: string, extra: Record<string, string> = {}) {
+    await run(home, ["setup", "--issuer", issuerUrl, "--gateway", gatewayUrl, "--env", env]);
+    const asked = await run(home, ["ensure", "--json"], extra);
+    expect(asked.code).toBe(2);
+    await decide("approve", asked.json.id, asked.json.code);
+    expect((await run(home, ["wait", "--json"], extra)).code).toBe(0);
+    return saved(home, "grant.json");
+  }
+
+  test("after a rejection, ensure reports it once instead of asking again by itself", async () => {
+    await run("no", ["setup", "--issuer", issuerUrl, "--env", "no-box"]);
+    const asked = await run("no", ["ensure", "--json"]);
+    await decide("reject", asked.json.id, asked.json.code);
+    seen = [];
+    const told = await run("no", ["ensure", "--json"]);
+    expect(told).toMatchObject({ code: 1, json: { status: "rejected" } });
+    expect(seen.some((request) => request.path === "/grants")).toBe(false);
+    expect(existsSync(join(scratch, "no", "pending.json"))).toBe(false);
+    // Asking again is then a new decision (the person told the agent to).
+    const again = await run("no", ["ensure", "--json"]);
+    expect(again).toMatchObject({ code: 2, json: { status: "pending" } });
+    expect(again.json.id).not.toBe(asked.json.id);
+  });
+
+  test("a grant renews under the name the issuer gave it, not the one asked for", async () => {
+    // "ci-box" is taken, so the issuer names this environment itself.
+    const grant = await granted("dup", "ci-box");
+    expect(grant.env).toBe("ci-box-2");
+    expect(saved("dup", "config.json").env).toBe("ci-box");
+    const renewed = await run("dup", ["ensure", "--json"], { SHIPKEY_RENEW_MINUTES: "100000" });
+    expect(renewed.code).toBe(0);
+    expect(saved("dup", "grant.json")).toMatchObject({ env: "ci-box-2", renewedFrom: grant.id });
+    expect(existsSync(join(scratch, "dup", "pending.json"))).toBe(false);
+  });
+
+  test("a grant for one profile is not used, or waited on, for another", async () => {
+    const plain = await granted("prof", "prof-box");
+    expect(plain.profile).toBeNull();
+    expect((await run("prof", ["ensure", "--json"])).code).toBe(0);
+    const other = { SHIPKEY_PROFILE: "deploy" };
+    expect((await run("prof", ["exec", "--", "node", "-e", "0"], other)).code).toBe(3);
+    expect((await run("prof", ["status", "--json"], other)).json).toMatchObject({ profile: "deploy", grant: null });
+    const asked = await run("prof", ["ensure", "--json"], other);
+    expect(asked).toMatchObject({ code: 2, json: { status: "pending" } });
+    expect((await post(issuerUrl, "/approvals/find", { code: asked.json.code })).data).toMatchObject({ profile: "deploy", status: "pending" });
+    // Asking for the other profile left the grant that is there alone.
+    expect((await run("prof", ["status", "--json"])).json).toMatchObject({ grant: { id: plain.id } });
+    await decide("approve", asked.json.id, asked.json.code);
+    const got = await run("prof", ["wait", "--json"], other);
+    expect(got).toMatchObject({ code: 0, json: { grant: { profile: "deploy", gatewayProviders: ["openai"] } } });
+    expect((await run("prof", ["exec", "--", "node", "-e", "0"])).code).toBe(0);
   });
 });
 

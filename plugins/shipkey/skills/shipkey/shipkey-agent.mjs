@@ -193,6 +193,18 @@ function config({ required = true } = {}) {
   };
 }
 
+// The grant and the waiting request in hand, when they are this deployment's and for the profile asked for now:
+// another issuer's, or another profile's, is not what the person is being asked to approve or what a command may use.
+const fits = (cfg, item) => Boolean(item) && item.issuer === cfg.issuer && (!cfg.profile || item.profile === cfg.profile);
+const grantFor = (cfg) => {
+  const grant = read("grant.json");
+  return fits(cfg, grant) ? grant : null;
+};
+const waitingFor = (cfg) => {
+  const pending = read("pending.json");
+  return fits(cfg, pending) ? pending : null;
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // The issuer
 
@@ -245,23 +257,26 @@ async function ask(cfg, { note, enrollCode, renewWith } = {}) {
   const headers = {};
   const envKey = process.env.SHIPKEY_ENV_KEY;
   if (envKey) headers["x-cloud-env-key"] = envKey;
-  else if (renewWith) headers["x-cloud-grant-token"] = renewWith;
+  else if (renewWith) headers["x-cloud-grant-token"] = renewWith.token;
   if (enrollCode) headers["x-cloud-enroll-code"] = enrollCode;
+  // A grant renews under the name the issuer gave its environment, which is not always the one asked for (a taken
+  // name gets a number): under another name the issuer sees a stranger and asks the owner again.
+  const env = !envKey && renewWith?.env ? renewWith.env : cfg.env;
   const answer = await http("POST", `${cfg.issuer}/grants`, {
     headers,
-    body: { env: cfg.env, note: String(note ?? "").slice(0, 200), ...(cfg.profile ? { profile: cfg.profile } : {}) }
+    body: { env, note: String(note ?? "").slice(0, 200), ...(cfg.profile ? { profile: cfg.profile } : {}) }
   });
   if (answer.status !== 201 || !answer.data?.id || !answer.data?.claim) throw refuse(answer, "The issuer");
-  const { id, claim, code, env, status, profile, approveUrl, createdAt } = answer.data;
-  const pending = { issuer: cfg.issuer, id, claim, code, env, status, profile: profile ?? null, approveUrl: approveUrl ?? null, createdAt };
+  const { id, claim, code, status, profile, approveUrl, createdAt } = answer.data;
+  const pending = { issuer: cfg.issuer, id, claim, code, env: answer.data.env, status, profile: profile ?? null, approveUrl: approveUrl ?? null, createdAt };
   write("pending.json", pending);
   return pending;
 }
 
 // Asks the issuer about the waiting request once. "issued" stores the grant; an ended request is forgotten.
 async function collect(cfg) {
-  const pending = read("pending.json");
-  if (!pending || pending.issuer !== cfg.issuer) return { state: "none" };
+  const pending = waitingFor(cfg);
+  if (!pending) return { state: "none" };
   const answer = await http("GET", `${cfg.issuer}/grants/${encodeURIComponent(pending.id)}`, {
     headers: { "x-grant-claim": pending.claim, "x-grant-partial": "1" }
   });
@@ -407,8 +422,8 @@ const shellQuote = (value) => `'${String(value).replaceAll("'", `'\\''`)}'`;
 const isSecret = (name) => !/(_URL|_ACCOUNT_ID)$/.test(name);
 
 function liveGrant(cfg) {
-  const grant = read("grant.json");
-  if (!grant || grant.issuer !== cfg.issuer || !live(grant)) {
+  const grant = grantFor(cfg);
+  if (!live(grant)) {
     throw new Failure("no_grant", "There is no live grant. Run `ensure`; if it prints an approval link, give that to the person and run `wait`.", 3);
   }
   return grant;
@@ -476,20 +491,20 @@ const commands = {
 
   async request(flags) {
     const cfg = config();
-    let pending = read("pending.json");
+    let pending = waitingFor(cfg);
     let reused = false;
-    if (pending && pending.issuer === cfg.issuer && !flags.new) {
+    if (pending && !flags.new) {
       const state = await collect(cfg);
       if (state.state === "issued") return commands.status(flags);
       reused = state.state === "pending";
       if (!reused) pending = null;
     } else pending = null;
     if (!pending) {
-      const grant = read("grant.json");
+      const grant = grantFor(cfg);
       pending = await ask(cfg, {
         note: flags.note,
         enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE,
-        renewWith: grant?.issuer === cfg.issuer && live(grant) ? grant.token : undefined
+        renewWith: live(grant) ? grant : undefined
       });
     }
     if (pending.status === "approved") {
@@ -509,16 +524,17 @@ const commands = {
 
   async ensure(flags) {
     const cfg = config();
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer ? grant : null;
+    const mine = grantFor(cfg);
     const margin = Math.max(0, Number(process.env.SHIPKEY_RENEW_MINUTES ?? 60)) * 60_000;
     if (live(mine) && left(mine.expiresAt) > margin) return commands.status(flags);
     // Something already waits: its answer first.
     let result = await collect(cfg);
     const waited = result.state === "pending";
+    // The person said no (or took the environment away): that is the answer, not a reason to ask once more.
+    if (result.state === "ended" && ["rejected", "revoked"].includes(result.status)) return report(cfg, result, flags);
     if (result.state === "none" || result.state === "ended") {
       try {
-        const pending = await ask(cfg, { note: flags.note, enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE, renewWith: live(mine) ? mine.token : undefined });
+        const pending = await ask(cfg, { note: flags.note, enrollCode: flags["enroll-code"] ?? process.env.SHIPKEY_ENROLL_CODE, renewWith: live(mine) ? mine : undefined });
         result = pending.status === "approved" ? await collect(cfg) : { state: "pending", pending };
       } catch (error) {
         // A grant renews once with its token. The one in hand still works until it expires.
@@ -546,10 +562,8 @@ const commands = {
       say(flags, { setUp: false }, "Not set up. Ask the person for their shipkey issuer's address, then: setup --issuer https://<issuer>");
       return 0;
     }
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer ? grant : null;
-    const pending = read("pending.json");
-    const waiting = pending?.issuer === cfg.issuer ? pending : null;
+    const mine = grantFor(cfg);
+    const waiting = waitingFor(cfg);
     const summary = mine ? grantSummary(mine) : null;
     const lines = [
       `Issuer:   ${cfg.issuer}${cfg.name ? ` (${cfg.name})` : ""}`,
@@ -579,8 +593,8 @@ const commands = {
 
   async gateway(flags, args) {
     const cfg = config();
-    const grant = read("grant.json");
-    const mine = grant?.issuer === cfg.issuer && live(grant) ? grant : null;
+    const grant = grantFor(cfg);
+    const mine = live(grant) ? grant : null;
     const routes = gatewayRoutes(cfg, mine);
     let health = null;
     let token = null;
