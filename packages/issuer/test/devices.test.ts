@@ -227,3 +227,35 @@ describe("pushes", () => {
     });
   });
 });
+
+describe("sealed settings", () => {
+  const root = "r".repeat(40);
+
+  test("a value sealed to the configuration key opens under its name only", async () => {
+    const { configPublicKey, openValue, sealValue } = await import("../src/sealed");
+    const publicKey = await configPublicKey(root);
+    const sealed = await sealValue(publicKey, "APNS_KEY", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n");
+    expect(sealed.startsWith("sealed1.")).toBe(true);
+    expect(sealed).not.toContain("abc");
+    expect(await openValue(root, "APNS_KEY", sealed)).toContain("abc");
+    expect(openValue(root, "OTHER", sealed)).rejects.toThrow();
+    expect(openValue("x".repeat(40), "APNS_KEY", sealed)).rejects.toThrow();
+    expect(openValue(root, "APNS_KEY", "nonsense")).rejects.toThrow();
+  });
+
+  test("the key is published only when there is a root, and a sealed push key switches pushes on", async () => {
+    expect((await worker.fetch(new Request("https://keys.test/config-key.json"), (await setup()).env)).status).toBe(404);
+    const ctx = await setup({ SEAL_ROOT_KEY: root });
+    const res = await worker.fetch(new Request("https://keys.test/config-key.json"), ctx.env);
+    const { publicKey } = (await res.json()) as any;
+    const { sealValue } = await import("../src/sealed");
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey))))}\n-----END PRIVATE KEY-----\n`;
+    ctx.env.APNS_KEY_ID = "KEYID12345";
+    ctx.env.APNS_KEY_SEALED = await sealValue(publicKey, "APNS_KEY", pem);
+    const dev = await paired(ctx);
+    expect((await dev.inbox()).data.pushConfigured).toBe(true);
+    ctx.env.APNS_KEY_SEALED = await sealValue(publicKey, "SOMETHING_ELSE", pem);
+    expect((await dev.inbox()).data.pushConfigured).toBe(false);
+  });
+});

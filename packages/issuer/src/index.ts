@@ -20,6 +20,7 @@
 //   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
 //   GET  {base}/deploy                          the deploy approval page (deploys.ts)
 //   POST {base}/ci/approvals/<id>[/<action>[/options]]   a deploy waiting for a passkey: what is asked, approve | reject
+//   GET  {base}/config-key.json                 the key secrets are sealed to for <NAME>_SEALED settings (sealed.ts)
 //   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
@@ -38,6 +39,7 @@ import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { pairPage } from "./pair-page";
 import { registerPage } from "./register";
+import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
 import { parseApprovers } from "./webauthn";
 
@@ -71,6 +73,7 @@ export interface Env {
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   APPLE_APP_IDS?: unknown;                 // "<team id>.<bundle id>" of the apps that may approve here (app.ts); default none
   APNS_KEY?: string;                       // secret: Apple's .p8 push key (PKCS#8 PEM); with APNS_KEY_ID, paired devices get pushes
+  APNS_KEY_SEALED?: string;                // the same key sealed to this deployment (sealed.ts), instead of the secret
   APNS_KEY_ID?: string;                    // that key's id (10 characters)
   APPLE_APP_LINK_PATHS?: unknown;          // more paths whose links open in those apps, e.g. "/provision/*"
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
@@ -167,17 +170,39 @@ function ciRules(env: Env): CiRule[] {
   }
 }
 
-// Paired devices (devices.ts). Without APNS_KEY and APNS_KEY_ID they still pair and read their inbox; nothing is pushed.
-export function devicesFor(env: Env): Devices {
+const opened = new Map<string, Promise<string | null>>();
+
+// A secret that is either a Worker secret or, sealed, a setting (sealed.ts). Null when neither is usable.
+function secretOrSealed(env: Env, name: string): Promise<string | null> {
+  const plain = env[name];
+  if (typeof plain === "string" && plain) return Promise.resolve(plain);
+  const sealed = env[`${name}_SEALED`];
+  const root = env.SEAL_ROOT_KEY;
+  if (typeof sealed !== "string" || !sealed || !root) return Promise.resolve(null);
+  let value = opened.get(sealed);
+  if (!value) {
+    value = openValue(root, name, sealed).catch((err) => {
+      console.error(`issuer: ${(err as Error).message}`);
+      return null;
+    });
+    opened.set(sealed, value);
+  }
+  return value;
+}
+
+// Paired devices (devices.ts). Without a push key (APNS_KEY or APNS_KEY_SEALED, and APNS_KEY_ID) they still pair and
+// read their inbox; nothing is pushed.
+export async function devicesFor(env: Env): Promise<Devices> {
   let apps: string[] = [];
   try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
+  const pushKey = env.APNS_KEY_ID ? await secretOrSealed(env, "APNS_KEY") : null;
   return new Devices({
     db: env.DB,
     approvers: parseApprovers(env.APPROVERS),
     rpId: env.RP_ID,
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     apps,
-    push: env.APNS_KEY && env.APNS_KEY_ID ? { key: env.APNS_KEY, keyId: env.APNS_KEY_ID } : null,
+    push: pushKey && env.APNS_KEY_ID ? { key: pushKey, keyId: env.APNS_KEY_ID } : null,
     knownTtlMs: Number(env.KNOWN_TTL_HOURS) > 0 ? Number(env.KNOWN_TTL_HOURS) * 3_600_000 : undefined
   });
 }
@@ -193,7 +218,7 @@ export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
     mailer: mailerOf(env),
-    push: (note) => devicesFor(env).push(note)
+    push: async (note) => (await devicesFor(env)).push(note)
   });
 }
 
@@ -241,7 +266,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
     revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     mailer: mailerOf(env),
-    push: (note) => devicesFor(env).push(note),
+    push: async (note) => (await devicesFor(env)).push(note),
     value: (service, key) => {
       const value = env[valueBinding(service, key)];
       return typeof value === "string" ? value : null;
@@ -359,12 +384,17 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/register" && method === "GET") {
     return new Response(registerPage(env.RP_ID, env.RP_NAME || "shipkey issuer"), { headers: PAGE_HEADERS });
   }
+  if (path === "/config-key.json" && method === "GET") {
+    const root = env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null;
+    if (!root) return json(404, { error: "not_found" });
+    return json(200, { publicKey: await configPublicKey(root), algorithm: "X25519", format: "sealed1" }, { "cache-control": "public, max-age=300" });
+  }
   if (path === "/pair" && method === "GET") {
     return new Response(pairPage(base), { headers: PAGE_HEADERS });
   }
   if (method === "POST" && (path.startsWith("/devices/") || path.startsWith("/app/"))) {
     if (await limited(env, request, path.startsWith("/app/") ? "app" : "act")) return json(429, { error: "rate_limited" });
-    const devices = devicesFor(env);
+    const devices = await devicesFor(env);
     if (path === "/devices/pair/options") return json(200, await devices.pairOptions(await body(request)));
     if (path === "/devices/pair") return json(200, await devices.pair(await body(request)));
     const remove = path.match(/^\/devices\/(dv-[0-9a-f]{20})\/remove(\/options)?$/);

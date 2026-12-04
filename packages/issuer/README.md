@@ -67,6 +67,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
 | `GET /register` | A page that creates an approver passkey and shows what to add to `APPROVERS`. |
 | `GET /.well-known/apple-app-site-association` | At the domain's root: the apps in `APPLE_APP_IDS`, for passkeys (`webcredentials`) and approval links (`applinks`). `404` when none is configured. |
+| `GET /config-key.json` | The public key secrets are sealed to for `<NAME>_SEALED` settings ("Sealed settings" below). `404` without `SEAL_ROOT_KEY`. |
 | `GET /pair` | The pairing page: says how to pair the app, and pairs a device key with a passkey when the app opens it. |
 | `POST /devices/pair/options`, `POST /devices/pair` | `{"publicKey", "name"[, "credential"]}`: an approver's passkey pairs a device (its P-256 key, SPKI base64url). |
 | `POST /devices/<id>/remove[/options]` | An approver's passkey removes a paired device. |
@@ -100,7 +101,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
-| `APNS_KEY` (secret), `APNS_KEY_ID` | Optional. Apple's push key (`.p8`) and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
+| `APNS_KEY` (secret) or `APNS_KEY_SEALED`, `APNS_KEY_ID` | Optional. Apple's push key (`.p8`), as a Worker secret or sealed ("Sealed settings" below), and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
@@ -325,6 +326,22 @@ gets a push where a mail is sent; the team id is the prefix of the app id in `AP
 bundle id. A push names the request and carries no check code; its words are localisation keys
 (`push.grant.title`, `push.deploy.title`, …), so the phone shows them in its own language. Deploy approvals are
 sent as time sensitive. Without the key, devices still pair and read their inbox.
+
+### Sealed settings
+
+A secret that comes from outside (Apple's push key) can be a Worker secret, or a *sealed* setting: encrypted to the
+issuer's configuration key, so only the issuer reads it, and then kept in the configuration like any other setting.
+Whoever writes the configuration can hand such a secret over without being able to read it back and without the
+right to change the Worker's secrets; it reaches the Worker through the same reviewed, approved deploy as the rest.
+
+```sh
+bun scripts/seal.ts https://issuer.example.com APNS_KEY < AuthKey_XXXXXXXXXX.p8
+# -> "APNS_KEY_SEALED": "sealed1.…"
+```
+
+The key pair (X25519) is derived from `SEAL_ROOT_KEY`; `GET /config-key.json` publishes the public half. A value is
+bound to its name, so one sealed as `APNS_KEY` opens under no other name. Replacing `SEAL_ROOT_KEY` makes sealed
+values unreadable: seal them again from their originals. `APNS_KEY` is the only sealed setting today.
 
 ## CI: GitHub Actions OIDC
 
