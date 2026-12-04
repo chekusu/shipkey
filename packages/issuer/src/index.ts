@@ -15,6 +15,7 @@
 //   GET  {base}/register                        a page that creates an approver passkey (adds nothing by itself)
 //   GET  {base}/                                the approval page
 //   POST {base}/admin/list[/options]            every grant, behind a passkey
+//   POST {base}/admin/enroll[/options]          a one-time enrolment code for a new environment, behind a passkey
 //   POST {base}/ci/token                        GitHub Actions OIDC -> a short-lived Cloudflare token (ci.ts)
 //   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
 
@@ -22,7 +23,7 @@ import { Ci, parseCiRules } from "./ci";
 import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
-import { normalizeManifest } from "./manifest";
+import { profileManifest, profileNames } from "./manifest";
 import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
@@ -50,6 +51,7 @@ export interface Env {
   KNOWN_TTL_HOURS?: string;                // how long a known environment's request waits for an approval (default 24)
   MAX_LIVE_GRANTS?: string;                // live grants one environment may hold at a time (default 60)
   MINT_ON_DEMAND?: string;                 // "true": Cloudflare token and Tailscale key only when asked (POST /grants/<id>/mint/<kind>)
+  ANONYMOUS_REQUESTS?: string;             // "false": a new environment needs an enrolment code (POST /admin/enroll)
   ALERT_EVENTS?: unknown;                  // which alerts are mailed (list or comma separated; notify.ts ALERT_KINDS)
   REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
   REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
@@ -164,7 +166,9 @@ export async function issuerFor(env: Env): Promise<Issuer> {
   const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
   return new Issuer({
     db: env.DB,
-    manifest: () => normalizeManifest(env.GRANT_MANIFEST),
+    manifest: (profile) => profileManifest(env.GRANT_MANIFEST, profile),
+    profiles: () => profileNames(env.GRANT_MANIFEST),
+    anonymousRequests: env.ANONYMOUS_REQUESTS !== "false",
     approvers: parseApprovers(env.APPROVERS),
     rpId: env.RP_ID,
     origin,
@@ -317,6 +321,14 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/admin/list" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
     return json(200, await issuer.list(await body(request)));
+  }
+  if (path === "/admin/enroll/options" && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.enrollOptions(await body(request)));
+  }
+  if (path === "/admin/enroll" && method === "POST") {
+    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.enroll(await body(request)));
   }
   let match = path.match(/^\/grants\/([^/]+)$/);
   if (match && method === "GET") {

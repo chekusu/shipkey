@@ -696,3 +696,114 @@ describe("minting apart from the claim", () => {
     expect(mails()).toEqual([]);
   });
 });
+
+const approve = async (asked: { data: any }) => {
+  const options = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
+  return call("POST", `/grants/${asked.data.id}/approve`, { body: { code: asked.data.code, credential: await owner.sign(options.data.publicKey.challenge) } });
+};
+
+describe("manifest profiles", () => {
+  const BROWSER = { tokenHours: 2, renewDays: 1, seal: { names: ["browser-profile"] } };
+  const withProfiles = (browser: unknown = BROWSER) => ({ ...MANIFEST, seal: undefined, profiles: { browser } });
+
+  test("a request for a profile is granted that profile's manifest, and renews into it", async () => {
+    manifest = withProfiles();
+    const asked = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    expect(asked.status).toBe(201);
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data).toMatchObject({ profile: "browser", manifest: { tokenHours: 2, cloudflare: [] } });
+    expect(found.data.manifest.gateway).toBeUndefined();
+    const done = await approve(asked);
+    const got = await collect(asked);
+    expect(got.data).toMatchObject({ status: "issued", profile: "browser" });
+    expect(got.data.gatewayToken).toBeFalsy();
+    expect(got.data.cloudflareToken).toBeFalsy();
+    expect(Object.keys(got.data.sealKeys)).toEqual(["browser-profile"]);
+    // The environment key remembers the profile: a renewal that names none stays in it.
+    const again = await ask("browser-env", { "x-cloud-env-key": done.data.envKeyValue });
+    expect(again.data).toMatchObject({ status: "approved", profile: "browser" });
+    expect((await collect(again)).data.gatewayToken).toBeFalsy();
+  });
+
+  test("an approval for one profile is not one for another, and changing one leaves the others' approvals alone", async () => {
+    manifest = withProfiles();
+    const { envKey } = await approved("plain-env");
+    const browser = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    const browserKey = (await approve(browser)).data.envKeyValue;
+    // The plain environment cannot move itself to the profile without an approval.
+    const moved = await call("POST", "/grants", { body: { env: "plain-env", profile: "browser" }, headers: { "x-cloud-env-key": envKey } });
+    expect(moved.data).toMatchObject({ status: "pending", profile: "browser" });
+    // The profile changes: its environment asks again, the plain one renews as before.
+    manifest = withProfiles({ ...BROWSER, tokenHours: 3 });
+    expect((await ask("plain-env", { "x-cloud-env-key": envKey })).data.status).toBe("approved");
+    expect((await ask("browser-env", { "x-cloud-env-key": browserKey })).data.status).toBe("pending");
+  });
+
+  test("a profile the manifest does not have is refused; one that is removed ends its renewals", async () => {
+    manifest = withProfiles();
+    expect((await call("POST", "/grants", { body: { env: "x-env", profile: "nope" } })).status).toBe(400);
+    expect((await call("POST", "/grants", { body: { env: "x-env", profile: "../x" } })).status).toBe(400);
+    const browser = await call("POST", "/grants", { body: { env: "browser-env", profile: "browser" } });
+    const key = (await approve(browser)).data.envKeyValue;
+    manifest = MANIFEST;
+    const gone = await ask("browser-env", { "x-cloud-env-key": key });
+    expect(gone.status).toBe(409);
+    expect((await collect(browser)).status).toBe(409);
+  });
+});
+
+describe("enrolment codes", () => {
+  const code = async (body: Record<string, unknown> = {}, signer = owner) => {
+    const options = await call("POST", "/admin/enroll/options", { body });
+    return call("POST", "/admin/enroll", { body: { ...body, credential: await signer.sign(options.data.publicKey.challenge) } });
+  };
+
+  test("only an approver makes one; it puts one new environment's request with the known ones, once", async () => {
+    expect((await code({}, stranger)).status).toBe(401);
+    const made = await code();
+    expect(made.status).toBe(200);
+    expect(made.data.code).toMatch(/^ce_/);
+    const stored = await db.prepare("SELECT code_hash FROM enroll_codes").all<{ code_hash: string }>();
+    expect(stored.results.length).toBe(1);
+    expect(stored.results[0].code_hash).not.toBe(made.data.code);
+    calls.length = 0;
+    const asked = await ask("fresh-env", { "x-cloud-enroll-code": made.data.code });
+    expect(asked.status).toBe(201);
+    expect(asked.data).toMatchObject({ status: "pending", notified: "sent" });
+    expect(mails()).toEqual(["Grant request from fresh-env"]);
+    // It still needs the approval, and outlives the strangers' hour.
+    now += 2 * 3600_000;
+    expect((await collect(asked)).data.status).toBe("pending");
+    expect((await approve(asked)).status).toBe(200);
+    expect((await collect(asked)).data.status).toBe("issued");
+    // Used up.
+    expect((await ask("second-env", { "x-cloud-enroll-code": made.data.code })).status).toBe(403);
+  });
+
+  test("an expired code is refused; a code made for a profile asks for that profile", async () => {
+    manifest = { ...MANIFEST, profiles: { browser: { tokenHours: 2, renewDays: 1 } } };
+    const old = await code({ hours: 1 });
+    now += 2 * 3600_000;
+    expect((await ask("late-env", { "x-cloud-enroll-code": old.data.code })).data.error).toBe("enroll_code_invalid");
+    expect((await call("POST", "/admin/enroll/options", { body: { profile: "nope" } })).status).toBe(400);
+    const made = await code({ profile: "browser" });
+    expect(made.data.profile).toBe("browser");
+    const asked = await ask("browser-env", { "x-cloud-enroll-code": made.data.code });
+    expect(asked.data.profile).toBe("browser");
+    // A challenge for one profile does not make a code for another.
+    const options = await call("POST", "/admin/enroll/options", { body: { profile: "browser" } });
+    const swapped = await call("POST", "/admin/enroll", { body: { credential: await owner.sign(options.data.publicKey.challenge) } });
+    expect(swapped.status).toBe(400);
+  });
+
+  test("with ANONYMOUS_REQUESTS=false a new environment needs a code; known ones do not", async () => {
+    const { envKey } = await approved("known-env");
+    const closed = { env: { ANONYMOUS_REQUESTS: "false" } };
+    const refused = await call("POST", "/grants", { body: { env: "new-env" }, ...closed });
+    expect(refused.status).toBe(403);
+    expect(refused.data.error).toBe("enroll_code_required");
+    expect((await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-env-key": envKey }, ...closed })).status).toBe(201);
+    const made = await code();
+    expect((await call("POST", "/grants", { body: { env: "new-env" }, headers: { "x-cloud-enroll-code": made.data.code }, ...closed })).status).toBe(201);
+  });
+});

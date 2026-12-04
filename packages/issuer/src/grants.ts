@@ -27,9 +27,9 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { type Manifest, ManifestError, manifestHash, sealSpecs } from "./manifest";
+import { type Manifest, ManifestError, manifestHash, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
-import { type Alert, type Mailer, sendAlert, sendNotice } from "./notify";
+import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
@@ -41,7 +41,8 @@ export class HttpError extends Error {
 
 export interface IssuerConfig {
   db: D1Database;
-  manifest: () => Manifest;            // throws ManifestError when the configuration is broken
+  manifest: (profile?: string) => Manifest;   // "" or none: the manifest itself; throws ManifestError when broken, ProfileError for an unknown profile
+  profiles?: () => string[];           // the manifest's profile names
   approvers: Approver[];
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
@@ -54,6 +55,7 @@ export interface IssuerConfig {
   gatewayAudience?: string;
   approveUrl?: string;                 // where the owner approves, shown to requesters
   anonymousTtlMs?: number;
+  anonymousRequests?: boolean;          // false: a new environment needs an enrolment code (default true)
   knownTtlMs?: number;                  // how long a request of an environment approved before waits (default 24 h)
   maxLiveGrants?: number;               // live grants one environment may hold at a time (default 60)
   mintOnDemand?: boolean;               // Cloudflare token and Tailscale key only when the grant asks (POST /grants/<id>/mint/<kind>)
@@ -91,10 +93,12 @@ const CODE_TRIES = 5;
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
-export type Action = "approve" | "reject" | "revoke" | "list";
+export type Action = "approve" | "reject" | "revoke" | "list" | "enroll";
 export const ACTIONS: Action[] = ["approve", "reject", "revoke"];
 // The list of grants is behind a passkey too: it names every environment. Its challenge is bound to no grant.
 const LIST = { id: "*", env: "*" };
+const ENROLL_HOURS = 24;
+const MAX_ENROLL_HOURS = 168;
 
 interface GrantRow {
   id: string;
@@ -127,6 +131,8 @@ interface GrantRow {
   ts_key_id: string | null;
   ts_deleted_at: number | null;
   notified: string | null;
+  profile: string;
+  enrolled: number;
 }
 
 export function normalizeEnvName(value: unknown): string {
@@ -183,10 +189,12 @@ export class Issuer {
 
   private readonly fetchImpl: typeof fetch;
 
-  private manifest(): Manifest {
+  private manifest(profile = ""): Manifest {
     try {
-      return this.config.manifest();
+      return this.config.manifest(profile);
     } catch (err) {
+      // A profile taken out of the manifest is a changed manifest for whoever was approved for it.
+      if (err instanceof ProfileError) throw new HttpError(409, "manifest_changed", "This profile is no longer in the grant manifest; ask again");
       if (err instanceof ManifestError) throw new HttpError(503, "manifest_invalid", err.message);
       throw err;
     }
@@ -198,6 +206,8 @@ export class Issuer {
     return {
       id: row.id,
       env: row.env,
+      profile: row.profile || null,
+      enrolled: Boolean(row.enrolled),
       anonymous: Boolean(row.anonymous),
       requestedEnv: row.requested_env,
       status: row.status === "issued" && (row.expires_at ?? 0) <= now ? "expired" : row.status,
@@ -237,7 +247,7 @@ export class Issuer {
     await this.db.batch([
       this.db.prepare(
         `UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'timeout'
-         WHERE status = 'pending' AND ((anonymous = 1 AND created_at <= ?) OR (anonymous = 0 AND created_at <= ?))`
+         WHERE status = 'pending' AND ((anonymous = 1 AND enrolled = 0 AND created_at <= ?) OR ((anonymous = 0 OR enrolled = 1) AND created_at <= ?))`
       ).bind(now, now - this.anonymousTtlMs, now - this.knownTtlMs),
       this.db.prepare(
         "UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'unclaimed' WHERE status = 'approved' AND renewed_from IS NOT NULL AND approved_at <= ?"
@@ -272,10 +282,17 @@ export class Issuer {
       .bind(await sha256b64(token), this.now()).first<GrantRow>();
   }
 
-  private async envForKey(key: string): Promise<string | null> {
+  private async envForKey(key: string): Promise<{ env: string; profile: string } | null> {
     if (!key) return null;
-    const row = await this.db.prepare("SELECT env FROM env_keys WHERE key_hash = ?").bind(await sha256b64(key)).first<{ env: string }>();
-    return row?.env ?? null;
+    return this.db.prepare("SELECT env, profile FROM env_keys WHERE key_hash = ?").bind(await sha256b64(key)).first<{ env: string; profile: string }>();
+  }
+
+  // Uses up an enrolment code: null when it is unknown, used or expired. `profile` is the one it was made for, if any.
+  private async takeEnrollCode(code: string, grantId: string): Promise<{ profile: string | null } | null> {
+    const now = this.now();
+    return this.db.prepare(
+      "UPDATE enroll_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING profile"
+    ).bind(now, grantId, await sha256b64(code), now).first<{ profile: string | null }>();
   }
 
   // A name no environment holds: the requested one, else with -2, -3, ... (the agents that ask pick the names, and two
@@ -293,23 +310,45 @@ export class Issuer {
     throw new HttpError(409, "env_names_exhausted", "No free environment name");
   }
 
-  async create(request: Request, body: { env?: unknown; note?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
+  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
     const requestedEnv = normalizeEnvName(body?.env);
     const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
+    const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
+    if (asked !== null && !(PROFILE_NAME.test(asked) && (this.config.profiles?.() ?? []).includes(asked))) {
+      throw new HttpError(400, "unknown_profile", "The grant manifest has no such profile");
+    }
     const presentedKey = request.headers.get("x-cloud-env-key") ?? "";
     // The environment key names the environment, not the name asked for. Without one (and without a current grant
     // token of this very environment) the request is anonymous: a new environment, or anyone on the internet. A name
     // another environment holds is then changed to a free one.
-    const keyEnv = await this.envForKey(presentedKey);
+    const keyRow = await this.envForKey(presentedKey);
+    const keyEnv = keyRow?.env ?? null;
     const token = keyEnv ? "" : grantToken(request);
     const tokenGrant = token ? await this.grantFor(token) : null;
     const anonymous = !keyEnv && tokenGrant?.env !== requestedEnv;
     const env = keyEnv ?? (anonymous ? await this.freeEnvName(requestedEnv) : requestedEnv);
-    const manifest = this.manifest();
-    const hash = await manifestHash(manifest);
+    const id = `cg-${randomHex(10)}`;
+    // A new environment may come with an enrolment code its owner made on the approval page: its request then waits
+    // with the known environments (it is mailed, and the strangers' queue cannot crowd it out). The code is used up
+    // by the first request that presents it; it approves nothing by itself.
+    const enrollCode = anonymous ? request.headers.get("x-cloud-enroll-code") ?? "" : "";
+    let enrolled: { profile: string | null } | null = null;
+    if (enrollCode) {
+      enrolled = await this.takeEnrollCode(enrollCode, id);
+      if (!enrolled) throw new HttpError(403, "enroll_code_invalid", "This enrolment code is unknown, used or expired; ask the owner for a new one");
+      if (enrolled.profile !== null && asked !== null && asked !== enrolled.profile) {
+        throw new HttpError(403, "enroll_code_invalid", "This enrolment code was made for another profile");
+      }
+    } else if (anonymous && this.config.anonymousRequests === false) {
+      throw new HttpError(403, "enroll_code_required", "New environments need an enrolment code from the owner (the approval page makes one)");
+    }
+    // The profile: the one asked for, else the one this environment was approved for, else the manifest itself. An
+    // environment approved for one profile that asks for another waits for a new approval.
+    const profile = asked ?? enrolled?.profile ?? keyRow?.profile ?? (!anonymous && tokenGrant ? tokenGrant.profile : "") ?? "";
+    const manifest = this.manifest(profile);
+    const hash = await manifestHash(manifest, profile);
     const now = this.now();
     const claim = randomB64(32);
-    const id = `cg-${randomHex(10)}`;
     const code = grantCode();
     const claimHash = await sha256b64(claim);
     const from = (request.headers.get("cf-connecting-ip") ?? "").slice(0, 80);
@@ -331,10 +370,10 @@ export class Issuer {
     if (keyEnv) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
-           env_key, renewed_from, approved_by, approved_at, renew_until)
-         SELECT ?, ?, ?, ?, 'approved', 0, ?, ?, ?, ?, ?, 'presented', 'env-key', k.approved_by, ?, k.renew_until
-         FROM env_keys k WHERE k.env = ? AND k.key_hash = ? AND k.manifest_hash = ? AND k.renew_until > ? AND ${liveLimit}`
-      ).bind(id, env, requested, note, hash, claimHash, code, from, now, now, env, await sha256b64(presentedKey), hash, now, env, now, this.maxLiveGrants).run();
+           env_key, renewed_from, approved_by, approved_at, renew_until, profile)
+         SELECT ?, ?, ?, ?, 'approved', 0, ?, ?, ?, ?, ?, 'presented', 'env-key', k.approved_by, ?, k.renew_until, k.profile
+         FROM env_keys k WHERE k.env = ? AND k.key_hash = ? AND k.manifest_hash = ? AND k.profile = ? AND k.renew_until > ? AND ${liveLimit}`
+      ).bind(id, env, requested, note, hash, claimHash, code, from, now, now, env, await sha256b64(presentedKey), hash, profile, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
       await tooManyLive();
     }
@@ -344,12 +383,12 @@ export class Issuer {
     if (tokenGrant && !anonymous) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
-           env_key, renewed_from, approved_by, approved_at, renew_until)
-         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, p.id, p.approved_by, ?, p.renew_until
-         FROM grants p WHERE p.id = ? AND p.status = 'issued' AND p.expires_at > ? AND p.env = ? AND p.manifest_hash = ? AND p.renew_until > ?
+           env_key, renewed_from, approved_by, approved_at, renew_until, profile)
+         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, p.id, p.approved_by, ?, p.renew_until, p.profile
+         FROM grants p WHERE p.id = ? AND p.status = 'issued' AND p.expires_at > ? AND p.env = ? AND p.manifest_hash = ? AND p.profile = ? AND p.renew_until > ?
            AND NOT EXISTS (SELECT 1 FROM grants c WHERE c.renewed_from = p.id AND c.status IN ('approved', 'issued'))
            AND ${liveLimit}`
-      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, now, env, now, this.maxLiveGrants).run();
+      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, profile, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
       const renewed = await this.db.prepare("SELECT id FROM grants WHERE renewed_from = ? AND status IN ('approved', 'issued') LIMIT 1")
         .bind(tokenGrant.id).first<{ id: string }>();
@@ -366,35 +405,36 @@ export class Issuer {
     // (every new container of it asks once when the manifest changes) cannot crowd out the others.
     const counts = await this.db.prepare(
       `SELECT
-         SUM(CASE WHEN status = 'pending' AND anonymous = 0 THEN 1 ELSE 0 END) AS known,
+         SUM(CASE WHEN status = 'pending' AND (anonymous = 0 OR enrolled = 1) THEN 1 ELSE 0 END) AS known,
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? THEN 1 ELSE 0 END) AS same_env,
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND notified = 'sent' THEN 1 ELSE 0 END) AS same_env_mailed,
-         SUM(CASE WHEN status = 'pending' AND anonymous = 1 THEN 1 ELSE 0 END) AS strangers,
-         SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
-         SUM(CASE WHEN anonymous = 1 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
+         SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 THEN 1 ELSE 0 END) AS strangers,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
+         SUM(CASE WHEN anonymous = 1 AND enrolled = 0 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
        FROM grants WHERE status = 'pending' OR created_at > ?`
     ).bind(env, env, from, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
-    const full = anonymous
+    const stranger = anonymous && !enrolled;
+    const full = stranger
       ? (counts?.strangers ?? 0) >= MAX_ANONYMOUS_PENDING || (counts?.last_hour ?? 0) >= ANONYMOUS_PER_HOUR
         || (counts?.same_origin ?? 0) >= MAX_ANONYMOUS_PER_ORIGIN
       : (counts?.known ?? 0) >= MAX_PENDING || (counts?.same_env ?? 0) >= MAX_PENDING_PER_ENV;
     if (full) {
-      if (!anonymous) await this.alert({ kind: "limit_reached", key: env, rows: [["Environment", env], ["Limit", `${MAX_PENDING_PER_ENV} waiting requests`], ["From", from]] });
+      if (!stranger) await this.alert({ kind: "limit_reached", key: env, rows: [["Environment", env], ["Limit", `${MAX_PENDING_PER_ENV} waiting requests`], ["From", from]] });
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv ? "presented" : null).run();
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv ? "presented" : null, profile, enrolled ? 1 : 0).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
-    const notified = anonymous ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
+    const notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from,
-      reason: keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
+      reason: enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
-    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, notified }));
+    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, enrolled: Boolean(enrolled), profile, notified }));
     return done();
   }
 
@@ -413,8 +453,14 @@ export class Issuer {
       await this.end(id, "approved", "lapsed", "renewal-window");
       throw new HttpError(409, "approval_lapsed", "This approval's renewal window has passed; ask again");
     }
-    const manifest = this.manifest();
-    if ((await manifestHash(manifest)) !== row.manifest_hash) {
+    let manifest: Manifest;
+    try {
+      manifest = this.manifest(row.profile);
+    } catch (err) {
+      if (err instanceof HttpError && err.code === "manifest_changed") await this.end(id, "approved", "superseded", "manifest-changed");
+      throw err;
+    }
+    if ((await manifestHash(manifest, row.profile)) !== row.manifest_hash) {
       await this.end(id, "approved", "superseded", "manifest-changed");
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request; ask again");
     }
@@ -565,8 +611,8 @@ export class Issuer {
     if (state !== "failed" && state !== "on_demand") {
       throw new HttpError(409, "nothing_to_mint", state && typeof state === "object" ? "This grant already has that credential" : "This grant has no such credential to mint");
     }
-    const manifest = this.manifest();
-    if ((await manifestHash(manifest)) !== grant.manifest_hash) {
+    const manifest = this.manifest(grant.profile);
+    if ((await manifestHash(manifest, grant.profile)) !== grant.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this grant was issued; ask for a new grant");
     }
     const expiresAt = grant.expires_at!;
@@ -669,8 +715,8 @@ export class Issuer {
     const row = results.find((item) => sameString(normalizeCode(item.code), given));
     if (!row) throw new HttpError(404, "check_code_unknown", "No waiting request has this check code");
     let manifest: Manifest | null = null;
-    try { manifest = this.manifest(); } catch { /* shown as missing */ }
-    return { ...this.view(row), manifest, manifestCurrent: manifest ? (await manifestHash(manifest)) === row.manifest_hash : false };
+    try { manifest = this.manifest(row.profile); } catch { /* shown as missing */ }
+    return { ...this.view(row), manifest, manifestCurrent: manifest ? (await manifestHash(manifest, row.profile)) === row.manifest_hash : false };
   }
 
   private pendingOnly(row: GrantRow): void {
@@ -683,7 +729,7 @@ export class Issuer {
     if (action !== "revoke") this.pendingOnly(row);
     if (action === "approve") {
       await this.requireCode(row, body?.code);
-      if ((await manifestHash(this.manifest())) !== row.manifest_hash) {
+      if ((await manifestHash(this.manifest(row.profile), row.profile)) !== row.manifest_hash) {
         throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
       }
     }
@@ -719,8 +765,8 @@ export class Issuer {
   }
 
   private async approve(row: GrantRow, by: string) {
-    const manifest = this.manifest();
-    if ((await manifestHash(manifest)) !== row.manifest_hash) {
+    const manifest = this.manifest(row.profile);
+    if ((await manifestHash(manifest, row.profile)) !== row.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
     }
     const now = this.now();
@@ -733,23 +779,23 @@ export class Issuer {
       this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ? WHERE id = ? AND status = 'pending'")
         .bind(by, now, renewUntil, envKey ? "issued" : "presented", row.id),
       this.db.prepare(
-        `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at)
-         SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
+        `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at, profile)
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
          ON CONFLICT (env) DO UPDATE SET key_hash = excluded.key_hash, renew_until = excluded.renew_until,
-           manifest_hash = excluded.manifest_hash, approved_by = excluded.approved_by, approved_at = excluded.approved_at`
-      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.id, now),
+           manifest_hash = excluded.manifest_hash, approved_by = excluded.approved_by, approved_at = excluded.approved_at, profile = excluded.profile`
+      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.profile, row.id, now),
       // Other containers of the same environment that asked with the same environment key for the same manifest (each
       // new container asks once when the manifest changes) are approved with it: each would be approved by itself the
       // moment it asked again. Only when the key stays the one they presented.
       this.db.prepare(
         `UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, renewed_from = ?
-         WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND id != ? AND ? = 1
+         WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND profile = ? AND id != ? AND ? = 1
            AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)`
-      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.id, envKey ? 0 : 1, row.id, now)
+      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.profile, row.id, envKey ? 0 : 1, row.id, now)
     ]);
     if (updated.meta.changes !== 1) throw new HttpError(409, "grant_not_pending", "This grant is no longer waiting");
     console.log(JSON.stringify({ event: "grant_approved", grant: row.id, env: row.env, by, newEnvKey: Boolean(envKey) }));
-    if (row.anonymous) {
+    if (row.anonymous && !row.enrolled) {
       await this.alert({ kind: "environment_approved", key: row.env, rows: [["Environment", row.env], ["Request", row.id], ["Approved by", by], ["From", row.requested_from], ["Note", row.note]] });
     }
     return { ...this.view(await this.row(row.id)), ...(envKey ? { envKeyValue: envKey } : {}) };
@@ -799,7 +845,7 @@ export class Issuer {
     // Own properties only: "constructor" or "__proto__" as a service name finds nothing.
     const own = (keys: Record<string, string[]>) => (Object.hasOwn(keys, service) && Array.isArray(keys[service]) ? keys[service] : []);
     const issued = own(JSON.parse(grant.read_scope || "{}"));
-    const current = own(this.manifest().read.keys);
+    const current = own(this.manifest(grant.profile).read.keys);
     const names = issued.filter((name) => current.includes(name));
     if (!names.length) throw new HttpError(403, "service_not_allowed", "This grant reads nothing of that service");
     return names;
@@ -1067,8 +1113,54 @@ export class Issuer {
       cloudflare: Boolean(this.config.cloudflare),
       tailscale: Boolean(this.config.tailscale),
       seal: Boolean(this.config.sealRoot),
-      mail: Boolean(this.config.mailer?.to.length)
+      mail: Boolean(this.config.mailer?.to.length),
+      profiles: this.config.profiles?.() ?? [],
+      anonymousRequests: this.config.anonymousRequests !== false
     };
+  }
+
+  // An enrolment code for one new environment, made by the owner on the approval page: step 1, the options. The
+  // challenge is bound to the profile the code is for ("" for whichever the environment asks).
+  private enrollProfile(value: unknown): string {
+    const profile = value === undefined || value === null ? "" : String(value);
+    if (profile && !(PROFILE_NAME.test(profile) && (this.config.profiles?.() ?? []).includes(profile))) {
+      throw new HttpError(400, "unknown_profile", "The grant manifest has no such profile");
+    }
+    return profile;
+  }
+
+  async enrollOptions(body: { profile?: unknown }) {
+    if (!this.config.approvers.length) throw new HttpError(503, "no_approvers", "No approvers are configured");
+    const profile = this.enrollProfile(body?.profile);
+    const now = this.now();
+    const nonce = randomB64(32);
+    const challenge = await actionChallenge("enroll", { id: "+", env: profile, manifest_hash: "-" }, nonce);
+    await this.db.batch([
+      this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),
+      this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, 'enroll', ?, ?)")
+        .bind(challenge, nonce, `+${profile}`, now + CHALLENGE_TTL_MS)
+    ]);
+    return { publicKey: this.assertionOptions(challenge) };
+  }
+
+  // Step 2: the assertion; answers the code, once. Only its hash is kept. The code lets one new environment's request
+  // wait with the known ones; the request still needs its own approval.
+  async enroll(body: { credential?: AssertionCredential; profile?: unknown; hours?: unknown }) {
+    const credential = body?.credential as AssertionCredential;
+    if (!credential) throw new HttpError(400, "passkey_invalid", "No passkey assertion");
+    const profile = this.enrollProfile(body?.profile);
+    const nonce = await this.takeChallenge(credential, "enroll", `+${profile}`);
+    const approver = await this.verify(credential, await actionChallenge("enroll", { id: "+", env: profile, manifest_hash: "-" }, nonce));
+    const asked = Number(body?.hours ?? ENROLL_HOURS);
+    const hours = Number.isFinite(asked) ? Math.min(MAX_ENROLL_HOURS, Math.max(1, Math.floor(asked))) : ENROLL_HOURS;
+    const now = this.now();
+    const code = `ce_${randomB64(24)}`;
+    await this.db.batch([
+      this.db.prepare("DELETE FROM enroll_codes WHERE expires_at <= ?").bind(now - 30 * DAY),
+      this.db.prepare("INSERT INTO enroll_codes (code_hash, profile, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(await sha256b64(code), profile || null, approver.name, now, now + hours * HOUR)
+    ]);
+    return { code, profile: profile || null, expiresAt: iso(now + hours * HOUR) };
   }
 
   private assertionOptions(challenge: string) {

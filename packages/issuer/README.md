@@ -51,11 +51,12 @@ Paths are relative to `BASE_PATH` (default: the root).
 
 | | |
 |---|---|
-| `POST /grants` | `{"env", "note"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. |
+| `POST /grants` | `{"env", "note", "profile"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest; `x-cloud-enroll-code` is a new environment's enrolment code (below). |
 | `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
 | `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
 | `GET /services/<service>/keys/<KEY>` | One value. |
+| `POST /admin/enroll[/options]` | Behind a passkey: `{"profile", "hours"}` → a one-time enrolment `code` for a new environment (24 hours by default, at most 168). |
 | `GET /revoked` | `{"revoked": [ids]}` for the gateway's `REVOCATION_URL`. Cached 30 s. |
 | `GET /jwks.json` | The public keys the issuer's JWTs verify with (EdDSA). |
 | `GET /keys.json` | Every public key by what it signs, raw base64url: `{"gateway": […], "jwt": […], "sign": […]}`. |
@@ -88,6 +89,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
 | `ALERT_EVENTS` | Which alerts are mailed to `NOTIFY_TO` (below). Unset: all but `ci_token`. |
 | `MAX_LIVE_GRANTS`, `KNOWN_TTL_HOURS` | Live grants per environment (default 60); hours a known environment's request waits (default 24). |
+| `ANONYMOUS_REQUESTS` | `false`: a request from an environment the issuer does not know is refused unless it carries an enrolment code. Default: accepted, into the strangers' queue. |
 | `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
@@ -133,6 +135,38 @@ Without the issuer secrets for them, the grant reports these as `not_configured`
 expired and revoked grants are deleted by the scheduled sweep (Cloudflare keeps expired tokens listed until then).
 The sweep also lists the account's tokens and deletes any that is named after one of this issuer's grants
 (`grant <env> <grant id>`) but that the grant does not record: a token minted for a claim whose record was lost.
+
+### Profiles
+
+One manifest for every environment means every environment holds everything: the session that only needs the
+browser profile's key also holds the deploy token. A manifest can name profiles, each a whole manifest of its own
+(nothing is inherited, so what a profile gives is read in one place):
+
+```jsonc
+{
+  "tokenHours": 12, "renewDays": 7, "gateway": { "providers": ["openai"] }, "cloudflare": [ ... ],
+  "profiles": {
+    "browser": { "tokenHours": 12, "renewDays": 7, "seal": { "keys": [{ "name": "browser-profile", "scope": "env" }] } },
+    "deploy":  { "tokenHours": 2,  "renewDays": 1, "cloudflare": [ ... ] }
+  }
+}
+```
+
+A request says which it wants: `POST /grants {"env", "profile": "browser"}`. The approval page shows the profile and
+exactly what it gives, and the passkey signs that. The environment key remembers the profile it was approved for:
+renewals that name no profile stay in it, and a request for another profile waits for a new approval. An approval
+for one profile is never one for another, and changing one profile only makes its own environments ask again. A
+request without `profile` from an environment that has none gets the manifest itself, as before.
+
+### Enrolment codes
+
+A new environment's first request is anonymous: anyone on the internet can make one, so it is not mailed, waits an
+hour at most, and shares a small queue with every other stranger. The owner can instead make an enrolment code on
+the approval page (Grants → A new environment; one passkey touch) and hand it to the new environment, which sends it
+as `x-cloud-enroll-code` with its first request. That request is mailed and waits like a known environment's. The
+code is good for one request, expires (24 hours by default), is stored only as a hash, and approves nothing: the
+request still needs the passkey. With `ANONYMOUS_REQUESTS=false` a request without a code or an environment key is
+refused, so strangers cannot fill the queue or the approval page at all.
 
 ### Seal keys
 
