@@ -41,7 +41,8 @@ async function cloudflareCall(f: Fetch, cf: CloudflareIssuer, method: string, pa
 // An account API token with the manifest's policies (permission groups by name), expiring at expiresAt. A name
 // Cloudflare does not know is left out and reported, so one renamed group does not stop every grant.
 export async function mintCloudflareToken(args: {
-  cf: CloudflareIssuer; name: string; policies: (CloudflarePolicy | (Omit<CloudflarePolicy, "scope"> & { scope: "custom"; resources?: Record<string, unknown> }))[];
+  cf: CloudflareIssuer; name: string;
+  policies: (CloudflarePolicy | (Omit<CloudflarePolicy, "scope"> & { scope: "custom" | "worker"; resources?: Record<string, unknown>; workers?: string[] }))[];
   expiresAt: number; fetchImpl?: Fetch;
 }): Promise<{ id: string; value: string; missing: string[] }> {
   const { cf, name, policies, expiresAt } = args;
@@ -55,6 +56,9 @@ export async function mintCloudflareToken(args: {
     permission_groups: policy.permissions.filter((p) => byName.has(p) || (missing.push(p), false)).map((p) => ({ id: byName.get(p) })),
     resources: policy.scope === "custom" && "resources" in policy && policy.resources
       ? policy.resources
+      // Single Workers, by id (script tag), nested under the account: a Worker key at the top level is not accepted.
+      : policy.scope === "worker" && "workers" in policy && policy.workers?.length
+      ? { [account]: Object.fromEntries(policy.workers.map((id) => [`com.cloudflare.edge.worker.script.${id}`, "*"])) }
       : policy.scope === "zones"
       ? { [account]: { "com.cloudflare.api.account.zone.*": "*" } }
       : policy.scope === "r2-bucket"
