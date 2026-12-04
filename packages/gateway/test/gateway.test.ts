@@ -221,7 +221,7 @@ describe("gateway", () => {
     expect((await call("/openai/v1/models", {}, { USAGE })).status).toBe(401);
     expect(points).toHaveLength(1);
     expect(points[0].indexes).toEqual(["cg-test0000000001"]);
-    expect(points[0].blobs).toEqual(["my-agent", "openai", "GET", "200"]);
+    expect(points[0].blobs).toEqual(["my-agent", "openai", "GET", "200", ""]);
     expect(points[0].doubles[0]).toBe(1);
     // A dataset that throws does not fail the call.
     expect((await call("/openai/v1/models", { headers: { authorization: `Bearer ${t}` } }, { USAGE: { writeDataPoint: () => { throw new Error("full"); } } })).status).toBe(200);
