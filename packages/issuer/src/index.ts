@@ -20,7 +20,10 @@
 //   POST {base}/ci/sign                         GitHub Actions OIDC -> a signature over an artifact's sha256
 //   GET  {base}/deploy                          the deploy approval page (deploys.ts)
 //   POST {base}/ci/approvals/<id>[/<action>[/options]]   a deploy waiting for a passkey: what is asked, approve | reject
+//   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
+//   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
 
+import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
@@ -63,6 +66,8 @@ export interface Env {
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
   DEPLOY_APPROVE_URL?: string;             // where deploys are approved; default ISSUER_URL + /deploy
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
+  APPLE_APP_IDS?: unknown;                 // "<team id>.<bundle id>" of the apps that may approve here (app.ts); default none
+  APPLE_APP_LINK_PATHS?: unknown;          // more paths whose links open in those apps, e.g. "/provision/*"
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -278,9 +283,46 @@ function decode(segment: string): string {
   }
 }
 
+function wellKnown(pathname: string, base: string, env: Env): Response {
+  let apps: string[];
+  let paths: string[];
+  try {
+    apps = appleAppIds(list(env.APPLE_APP_IDS));
+    paths = appLinkPaths(base, list(env.APPLE_APP_LINK_PATHS));
+  } catch (err) {
+    // A broken setting names no app rather than a wrong one.
+    console.error(`issuer: ${(err as Error).message}`);
+    return json(503, { error: "app_configuration_invalid" });
+  }
+  if (pathname === "/.well-known/apple-app-site-association") {
+    if (!apps.length) return json(404, { error: "not_found" });
+    return json(200, appSiteAssociation(apps, paths), { "cache-control": "public, max-age=300" });
+  }
+  if (pathname === "/.well-known/shipkey.json") {
+    const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
+    let deployApprovals = false;
+    try { deployApprovals = parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
+    const info: DeploymentInfo = {
+      version: 1,
+      name: env.RP_NAME || "shipkey issuer",
+      rpId: env.RP_ID,
+      origin,
+      issuer: env.ISSUER_URL,
+      api: `${origin}${base}`,
+      gatewayAudience: env.GATEWAY_AUDIENCE || null,
+      deployApprovals,
+      apps
+    };
+    return json(200, info, { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" });
+  }
+  return json(404, { error: "not_found" });
+}
+
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const base = String(env.BASE_PATH || "").replace(/\/$/, "");
+  // At the root of the domain whatever the base path is: where iOS and a pairing app look.
+  if (request.method === "GET" && url.pathname.startsWith("/.well-known/")) return wellKnown(url.pathname, base, env);
   if (base && url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return json(404, { error: "not_found" });
   const path = url.pathname.slice(base.length) || "/";
   const method = request.method;

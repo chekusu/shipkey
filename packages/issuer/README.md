@@ -66,6 +66,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GET /` | The approval page: type a check code, approve or reject with a passkey; list grants and revoke. |
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
 | `GET /register` | A page that creates an approver passkey and shows what to add to `APPROVERS`. |
+| `GET /.well-known/apple-app-site-association` | At the domain's root: the apps in `APPLE_APP_IDS`, for passkeys (`webcredentials`) and approval links (`applinks`). `404` when none is configured. |
+| `GET /.well-known/shipkey.json` | At the domain's root: what this deployment is (name, relying party, origin, where the API is), for an app that pairs with it. |
 | `GET /healthz` | Says the issuer is up. |
 
 ## Configuration
@@ -93,6 +95,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
+| `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 
@@ -277,6 +280,22 @@ should hold two (the current and the next), or it cannot be moved without a gap.
 cannot present it to another service. `jwtToken` (also `npmToken`) is the JWT that names every audience, kept for
 clients that read it; once they send `jwtTokens[<audience>]` instead, set `JWT_COMBINED=false`. A JWT cannot be
 recalled before it expires; a service that wants revocation to reach it checks its `grant` claim against `/revoked`.
+
+## A native app
+
+The approval pages are not the only way to sign. A native app ([shipkey for iOS](https://github.com/chekusu/shipkey-ios))
+asks the system for the same passkey and posts the assertion to the same endpoints: iOS puts the origin
+`https://<RP_ID>` into a native assertion, so nothing in the verification differs. iOS only lets an app do that for
+a domain that names the app, and the app for a domain it was built with:
+
+```jsonc
+"APPLE_APP_IDS": ["ABCDE12345.com.example.shipkey"],     // <Apple team id>.<bundle id> of your build of the app
+"APPLE_APP_LINK_PATHS": ["/provision/*"]                 // optional: more pages whose links open in the app
+```
+
+The issuer then serves `/.well-known/apple-app-site-association` (at the root of the domain, whatever `BASE_PATH`
+is). Naming an app lets it *ask* for an approver's passkey on a device where the approver uses it, as a page on the
+domain can; it approves nothing by itself. List only apps you built or trust as you trust the approval page.
 
 ## CI: GitHub Actions OIDC
 
