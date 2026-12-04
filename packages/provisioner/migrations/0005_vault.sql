@@ -27,7 +27,7 @@ CREATE TABLE key_plans (
   provider TEXT NOT NULL UNIQUE,
   key_name TEXT NOT NULL,
   secret TEXT NOT NULL,             -- the gateway secret it ends up in
-  item TEXT NOT NULL,               -- the vault item that holds it (field "credential")
+  item TEXT NOT NULL,               -- the vault item that holds it
   rotate_days INTEGER,
   mode TEXT NOT NULL,               -- agent | manual
   status TEXT NOT NULL,             -- waiting | creating | active | failed

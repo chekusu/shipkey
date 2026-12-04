@@ -157,7 +157,8 @@ A plan is the owner's signature under "this provider's key is kept in that item 
 always reaches the gateway through the vault and the sync.
 
 - `manual`: the owner made the key and pasted it into the app. It arrives sealed (`KEY_VALUE`), is stored in the
-  plan's item (field `credential`), mapped to the provider's secret and dropped. When the rotation is due the plan
+  plan's item (the field that secret is already read from when it is mapped to that item, else `credential`), mapped to
+  the provider's secret and dropped. When the rotation is due the plan
   waits for the owner's next key.
 - `agent`: a key agent, a browser session that runs outside this Worker, makes the key. It reads the plans that
   wait (`GET /keys/agent/plans`, with the configuration key), and answers `POST /keys/agent/plans/<id>/result` with

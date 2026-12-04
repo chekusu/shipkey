@@ -305,6 +305,17 @@ describe("key plans", () => {
     expect(JSON.stringify([db.sqlite.query("SELECT * FROM key_plans").all(), res.data])).not.toContain("acme-key-1");
   });
 
+  test("a plan for a key that is already mapped to that item replaces the value in its field", async () => {
+    await connect();
+    puts = [];
+    const res = await plan({ provider: "openai", keyName: "gateway", item: "workspace", mode: "manual", value: "sk-openai-new" });
+    expect(res.status).toBe(200);
+    expect(held["gateway/workspace/vas/OPENAI_API_KEY"]).toBe("sk-openai-new");
+    expect(held["gateway/workspace/credential"]).toBeUndefined();
+    expect(res.data.vault.items).toContainEqual(ITEMS[0]);
+    expect(puts).toEqual([{ worker: "the-gateway", name: "OPENAI_API_KEY", text: "sk-openai-new" }]);
+  });
+
   test("the signature is for every field of the plan and for this key", async () => {
     await connect();
     const configKey = (await state()).configKey;

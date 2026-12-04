@@ -473,16 +473,19 @@ export class Vault {
     let value: string;
     try { value = await openValue(this.root(), KEY_VALUE, sealedValue); } catch { return fail(400, "sealed_invalid", "The key was not sealed to this deployment's configuration key"); }
     if (!value.trim() || value.length > MAX_VALUE) return fail(400, "bad_request", "The key is empty or too long");
+    // The field the secret is already read from, when the plan keeps it in that same item; else the item's "credential".
+    const mapping = JSON.parse(row.items) as Item[];
+    const field = mapping.find((i) => i.secret === plan.secret && i.item === plan.item)?.field ?? PLAN_FIELD;
     try {
-      await reader.store(await openValue(this.root(), VAULT_TOKEN, row.token), row.name, { item: plan.item, field: PLAN_FIELD }, value);
+      await reader.store(await openValue(this.root(), VAULT_TOKEN, row.token), row.name, { item: plan.item, field }, value);
     } catch (err) {
       const reason = short(err);
       if (/permission|forbidden|read.?only|not allowed|unauthori[sz]ed/i.test(reason)) await this.db.prepare("UPDATE vault SET can_write = 0 WHERE id = 1").run();
       return fail(502, "vault_write_failed", `The key could not be stored in the vault: ${reason}`);
     }
     const now = this.now();
-    const items = (JSON.parse(row.items) as Item[]).filter((i) => i.secret !== plan.secret)
-      .concat({ item: plan.item, field: PLAN_FIELD, secret: plan.secret }).sort((a, b) => (a.secret < b.secret ? -1 : 1));
+    const items = mapping.filter((i) => i.secret !== plan.secret)
+      .concat({ item: plan.item, field, secret: plan.secret }).sort((a, b) => (a.secret < b.secret ? -1 : 1));
     await this.db.batch([
       this.db.prepare("UPDATE vault SET items = ?, can_write = 1 WHERE id = 1").bind(JSON.stringify(items)),
       this.db.prepare("UPDATE key_plans SET status = 'active', detail = NULL, handoff = NULL, updated_at = ?, last_rotated_at = ?, next_rotation_at = ? WHERE id = ?")
