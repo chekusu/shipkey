@@ -1,0 +1,6 @@
+{
+  "name": "shipkey",
+  "version": "0.1.0",
+  "description": "Keys for your coding agent without handing it your keys: ask your own shipkey deployment for a short-lived grant, approve it on your phone with a passkey, and call model APIs through your gateway.",
+  "contextFileName": "plugins/shipkey/skills/shipkey/SKILL.md"
+}
