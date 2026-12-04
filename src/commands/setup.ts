@@ -1,122 +1,58 @@
 import { Command } from "commander";
 import { resolve, join } from "path";
 import { readFile, writeFile } from "fs/promises";
-import { loadConfig, buildSecretRefMap } from "../config";
+import { loadConfigIfPresent, mergeConfigs, configuredSecretRefs, validateConfig } from "../config";
 import { scanProject, printScanSummary } from "../scanner/project";
-import type { ShipkeyConfig, TargetConfig } from "../config";
+import type { ShipkeyConfig } from "../config";
 import { getBackend } from "../backends";
 import { scan } from "../scanner";
-import { guessProvider } from "../providers";
 import type { SecretBackend } from "../backends/types";
 import { writeEnvFile } from "../env-writer";
-import { GitHubTarget } from "../targets/github";
-import { CloudflareTarget } from "../targets/cloudflare";
-import type { SyncTarget, TargetStatus } from "../targets/types";
+import type { TargetStatus } from "../targets/types";
 import { TICK } from "../symbols";
+import { TARGETS, readDestinationSecrets } from "./sync";
+import { collectPushEntries } from "./push";
+import { itemTitle } from "@shipkey/core";
 
-const TARGETS: Record<string, SyncTarget> = {
-  github: new GitHubTarget(),
-  cloudflare: new CloudflareTarget(),
-};
+const DEFAULT_WEB_URL = "https://shipkey.dev";
 
-function mergeConfigs(
-  existing: ShipkeyConfig,
-  scanned: ShipkeyConfig
-): ShipkeyConfig {
-  const merged: ShipkeyConfig = {
-    project: existing.project,
-    vault: existing.vault,
-    ...(existing.backend && { backend: existing.backend }),
-  };
-
-  // Merge providers: keep existing + add new from scan
-  const mergedProviders: NonNullable<ShipkeyConfig["providers"]> = {};
-
-  const existingProviders = existing.providers || {};
-  const scannedProviders = scanned.providers || {};
-  const allNames = new Set([
-    ...Object.keys(existingProviders),
-    ...Object.keys(scannedProviders),
-  ]);
-
-  for (const name of allNames) {
-    const ep = existingProviders[name];
-    const sp = scannedProviders[name];
-
-    if (ep && sp) {
-      // Both exist: merge fields (union), update permissions from scan
-      const fieldSet = new Set([...ep.fields, ...sp.fields]);
-      mergedProviders[name] = {
-        fields: [...fieldSet],
-        ...(ep.guide_url && { guide_url: ep.guide_url }),
-        ...(ep.guide && { guide: ep.guide }),
-        ...(sp.permissions &&
-          sp.permissions.length > 0 && { permissions: sp.permissions }),
-      };
-    } else if (ep) {
-      // Only in existing: keep as-is (user added manually)
-      mergedProviders[name] = ep;
-    } else if (sp) {
-      // Only in scan: add new
-      mergedProviders[name] = sp;
-    }
-  }
-
-  if (Object.keys(mergedProviders).length > 0) {
-    merged.providers = mergedProviders;
-  }
-
-  // Merge targets: keep existing + add new destinations from scan
-  const et = existing.targets;
-  const st = scanned.targets;
-
-  if (et || st) {
-    merged.targets = {};
-
-    for (const key of ["github", "cloudflare"] as const) {
-      const existingTarget = et?.[key] || {};
-      const scannedTarget = st?.[key] || {};
-      const allDests = new Set([
-        ...Object.keys(existingTarget),
-        ...Object.keys(scannedTarget),
-      ]);
-
-      if (allDests.size > 0) {
-        const mergedTarget: TargetConfig = {};
-        for (const dest of allDests) {
-          const eKeys = existingTarget[dest];
-          const sKeys = scannedTarget[dest];
-
-          if (eKeys && sKeys && Array.isArray(eKeys) && Array.isArray(sKeys)) {
-            mergedTarget[dest] = [...new Set([...eKeys, ...sKeys])];
-          } else {
-            mergedTarget[dest] = eKeys || sKeys;
-          }
-        }
-        merged.targets[key] = mergedTarget;
-      }
-    }
-
-    if (Object.keys(merged.targets).length === 0) {
-      delete merged.targets;
-    }
-  }
-
-  return merged;
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
 }
 
-function corsHeaders(): Record<string, string> {
+/**
+ * Who may call the local API from a browser: the wizard's own site, and pages served from this machine.
+ *
+ * The server stores and syncs secrets, so "any site" is not an answer: with `Access-Control-Allow-Origin: *`
+ * every page open in the browser while the wizard ran could overwrite stored keys and push them to
+ * GitHub and Cloudflare.
+ */
+export function isAllowedOrigin(origin: string, webOrigin: string): boolean {
+  if (origin === webOrigin) return true;
+  try {
+    const url = new URL(origin);
+    return (url.protocol === "http:" || url.protocol === "https:") && isLoopbackHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function corsHeaders(origin: string | null): Record<string, string> {
+  if (!origin) return {};
   return {
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
+    // Chrome asks for this before a public site may call an address on this machine.
+    "Access-Control-Allow-Private-Network": "true",
+    Vary: "Origin",
   };
 }
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...corsHeaders() },
+    headers: { "Content-Type": "application/json; charset=utf-8" },
   });
 }
 
@@ -156,7 +92,8 @@ async function getFieldStatus(
 
     for (const [providerName, provider] of Object.entries(config.providers)) {
       statuses[providerName] = {};
-      const itemFields = allFields.get(providerName);
+      // The item is stored under the provider's name without the characters op:// cannot carry.
+      const itemFields = allFields.get(itemTitle(providerName)) ?? allFields.get(providerName);
 
       if (itemFields) {
         const storedFields = new Set<string>();
@@ -204,10 +141,13 @@ async function handleStore(
   projectRoot: string,
   body: { provider: string; fields: Record<string, string> },
   backend: SecretBackend
-): Promise<Response> {
-  const providerConfig = config.providers?.[body.provider];
+): Promise<{ response: Response; stored: string[] }> {
+  const providerConfig = typeof body?.provider === "string" ? config.providers?.[body.provider] : undefined;
   if (!providerConfig) {
-    return json({ success: false, error: `Unknown provider: ${body.provider}` }, 400);
+    return { response: json({ success: false, error: `Unknown provider: ${body?.provider}` }, 400), stored: [] };
+  }
+  if (typeof body.fields !== "object" || body.fields === null) {
+    return { response: json({ success: false, error: "fields must be an object" }, 400), stored: [] };
   }
 
   const results: { field: string; status: "ok" | "error"; error?: string }[] = [];
@@ -216,7 +156,12 @@ async function handleStore(
   // Collect entries for batch write
   const entries: { ref: { vault: string; provider: string; project: string; env: string; field: string }; value: string }[] = [];
   for (const [field, value] of Object.entries(body.fields)) {
-    if (!value.trim()) continue;
+    // Only the fields shipkey.json lists for this provider: the page cannot add others.
+    if (!providerConfig.fields.includes(field)) {
+      results.push({ field, status: "error", error: `${field} is not a field of ${body.provider} in shipkey.json` });
+      continue;
+    }
+    if (typeof value !== "string" || !value.trim()) continue;
     entries.push({
       ref: {
         vault: config.vault,
@@ -271,7 +216,10 @@ async function handleStore(
     }
   }
 
-  return json({ success: results.every((r) => r.status === "ok"), results });
+  return {
+    response: json({ success: results.every((r) => r.status === "ok"), results }),
+    stored: results.filter((r) => r.status === "ok").map((r) => r.field),
+  };
 }
 
 async function handleSync(
@@ -280,89 +228,40 @@ async function handleSync(
   body: { target: string },
   backend: SecretBackend
 ): Promise<Response> {
-  const target = TARGETS[body.target];
+  const target = typeof body?.target === "string" && Object.hasOwn(TARGETS, body.target) ? TARGETS[body.target] : undefined;
   if (!target) {
-    return json({ success: false, error: `Unknown target: ${body.target}` }, 400);
+    return json({ success: false, error: `Unknown target: ${body?.target}` }, 400);
   }
 
-  const targetConfig = config.targets?.[body.target as keyof typeof config.targets];
+  const targetConfig = config.targets?.[body.target as keyof NonNullable<ShipkeyConfig["targets"]>];
   if (!targetConfig) {
     return json({ success: false, error: `No config for target: ${body.target}` }, 400);
   }
 
-  if (!(await target.isAvailable())) {
-    return json({ success: false, error: target.installHint() }, 400);
+  const status = await target.checkStatus();
+  if (status !== "ready") {
+    return json({ success: false, error: target.installHint(status) }, 400);
   }
 
-  const refMap = buildSecretRefMap(config, backend, env);
+  // The same reading as `shipkey sync`, so the wizard and the command cannot disagree.
+  const refMap = configuredSecretRefs(config, env);
   const results: { destination: string; synced: string[]; failed: { name: string; error: string }[] }[] = [];
 
   for (const [destination, secretRefs] of Object.entries(targetConfig)) {
-    const secrets: { name: string; value: string }[] = [];
-    const readFailed: { name: string; error: string }[] = [];
+    const { secrets, failed: readFailed } = await readDestinationSecrets(secretRefs, refMap, backend);
 
-    const readSecret = async (envKey: string) => {
-      const inlineRef = refMap.get(envKey);
-      if (inlineRef && "readRaw" in backend) {
-        try {
-          const value = await (backend as any).readRaw(inlineRef);
-          secrets.push({ name: envKey, value });
-          return;
-        } catch {
-          // fall through to standard read
-        }
-      }
-      try {
-        const providerEntry = Object.entries(config.providers || {}).find(
-          ([, p]) => p.fields.includes(envKey)
-        );
-        if (!providerEntry) {
-          readFailed.push({ name: envKey, error: "No provider found for this key" });
-          return;
-        }
-        const value = await backend.read({
-          vault: config.vault,
-          provider: providerEntry[0],
-          project: config.project,
-          env,
-          field: envKey,
-        });
-        secrets.push({ name: envKey, value });
-      } catch (err) {
-        readFailed.push({ name: envKey, error: "Key not found in password manager - store it first" });
-      }
-    };
-
-    if (Array.isArray(secretRefs)) {
-      for (const envKey of secretRefs) {
-        await readSecret(envKey);
-      }
-    } else {
-      for (const [name, ref] of Object.entries(secretRefs)) {
-        if (typeof ref === "string" && ref.startsWith("op://") && "readRaw" in backend) {
-          try {
-            const value = await (backend as any).readRaw(ref);
-            secrets.push({ name, value });
-          } catch {
-            readFailed.push({ name, error: "Key not found in password manager - store it first" });
-          }
-        } else {
-          await readSecret(name);
-        }
-      }
-    }
-
-    if (secrets.length === 0 && readFailed.length > 0) {
+    if (secrets.length === 0) {
       results.push({ destination, synced: [], failed: readFailed });
       continue;
     }
 
-    if (secrets.length === 0) {
-      results.push({ destination, synced: [], failed: [] });
-      continue;
+    let result;
+    try {
+      result = await target.sync(secrets, destination);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      result = { success: [], failed: secrets.map(({ name }) => ({ name, error })) };
     }
-
-    const result = await target.sync(secrets, destination);
     results.push({
       destination,
       synced: result.success,
@@ -386,21 +285,8 @@ async function handlePush(
   backend: SecretBackend
 ): Promise<Response> {
   try {
-    const result = await scan(projectRoot);
-
-    const entries = result.groups.flatMap((g) =>
-      g.files
-        .filter((f) => !f.isTemplate)
-        .flatMap((f) =>
-          f.vars
-            .filter((v) => v.value && v.value.length > 0)
-            .map((v) => ({
-              key: v.key,
-              value: v.value!,
-              provider: guessProvider(v.key),
-            }))
-        )
-    );
+    // The same choice of files and providers as `shipkey push`.
+    const { entries } = collectPushEntries(await scan(projectRoot), env, config);
 
     if (entries.length === 0) {
       return json({ success: true, pushed: 0, results: [] });
@@ -447,11 +333,14 @@ export function startServer(
   env: string,
   projectRoot: string,
   backend: SecretBackend,
-  port?: number
+  port?: number,
+  webUrl: string = process.env.SHIPKEY_WEB_URL || DEFAULT_WEB_URL
 ): ReturnType<typeof Bun.serve> {
+  const webOrigin = new URL(webUrl).origin;
+
   async function reloadConfig(): Promise<ShipkeyConfig> {
     const raw = await readFile(configPath, "utf-8");
-    return JSON.parse(raw) as ShipkeyConfig;
+    return validateConfig(JSON.parse(raw), configPath);
   }
 
   // Cache status results to minimize op CLI calls (each call triggers macOS TCC prompts)
@@ -477,16 +366,7 @@ export function startServer(
     cached.time = Date.now(); // refresh TTL
   }
 
-  return Bun.serve({
-    port: port ?? 0,
-    idleTimeout: 120,
-    async fetch(req) {
-      const url = new URL(req.url);
-
-      if (req.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: corsHeaders() });
-      }
-
+  async function route(req: Request, url: URL): Promise<Response> {
       // Allow frontend to override env via query param or request body
       function resolveEnv(urlObj: URL, body?: any): string {
         return urlObj.searchParams.get("env") || body?.env || env;
@@ -562,11 +442,10 @@ export function startServer(
           const config = await reloadConfig();
           const body = await req.json();
           const currentEnv = resolveEnv(url, body);
-          const result = await handleStore(config, currentEnv, projectRoot, body, backend);
-          // Update cache optimistically instead of invalidating (avoids re-querying op)
-          const storedFields = Object.keys(body.fields).filter((f: string) => body.fields[f]?.trim());
-          updateCacheFields(currentEnv, body.provider, storedFields);
-          return result;
+          const { response, stored } = await handleStore(config, currentEnv, projectRoot, body, backend);
+          // Update the cache instead of invalidating it (avoids re-querying op), with what was really stored.
+          if (stored.length > 0) updateCacheFields(currentEnv, body.provider, stored);
+          return response;
         }
 
         if (url.pathname === "/api/sync" && req.method === "POST") {
@@ -583,6 +462,33 @@ export function startServer(
           500
         );
       }
+  }
+
+  return Bun.serve({
+    port: port ?? 0,
+    // This machine only. The default listens on every interface, which offers the API to the whole network.
+    hostname: "127.0.0.1",
+    idleTimeout: 120,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const origin = req.headers.get("origin");
+
+      // A request under another host name is a page that pointed its own domain at 127.0.0.1 (DNS rebinding).
+      if (!isLoopbackHost(url.hostname)) {
+        return json({ error: "This API is only served on localhost" }, 403);
+      }
+      // Browsers name the calling page in Origin on every cross-site request; commands on this machine send none.
+      if (origin && !isAllowedOrigin(origin, webOrigin)) {
+        return json({ error: `Origin ${origin} may not use the shipkey setup API` }, 403);
+      }
+
+      const cors = corsHeaders(origin);
+      if (req.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: cors });
+      }
+      const res = await route(req, url);
+      for (const [name, value] of Object.entries(cors)) res.headers.set(name, value);
+      return res;
     },
   });
 }
@@ -611,13 +517,9 @@ export const setupCommand = new Command("setup")
     printScanSummary(result);
 
     // Merge with existing config if present
+    // A shipkey.json that exists but cannot be read stops here: scanning over it would replace it.
     let config: ShipkeyConfig;
-    let existing: ShipkeyConfig | null = null;
-    try {
-      existing = await loadConfig(projectRoot);
-    } catch {
-      // No existing config
-    }
+    const existing = await loadConfigIfPresent(projectRoot);
 
     if (existing) {
       config = mergeConfigs(existing, result.config);
@@ -637,11 +539,14 @@ export const setupCommand = new Command("setup")
     const backend = getBackend(config.backend);
 
     const configPath = join(projectRoot, "shipkey.json");
-    const port = opts.port ? parseInt(opts.port, 10) : undefined;
-    const server = startServer(configPath, opts.env, projectRoot, backend, port);
+    const port = opts.port ? Number(opts.port) : undefined;
+    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+      throw new Error(`--port must be a number between 1 and 65535, not "${opts.port}"`);
+    }
+    const webHost = (process.env.SHIPKEY_WEB_URL || DEFAULT_WEB_URL).replace(/\/+$/, "");
+    const server = startServer(configPath, opts.env, projectRoot, backend, port, webHost);
     const actualPort = server.port;
 
-    const webHost = process.env.SHIPKEY_WEB_URL || "https://shipkey.dev";
     const webUrl = `${webHost}/setup?port=${actualPort}`;
 
     console.log(`\n  shipkey setup wizard`);

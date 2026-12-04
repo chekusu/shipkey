@@ -1,8 +1,13 @@
 import type { SecretBackend, SecretRef, SecretEntry } from "./types";
-import { exec as execCmd } from "../exec";
+import { exec as execCmd, execInput as execInputCmd } from "../exec";
 
 async function exec(args: string[]): Promise<string> {
   return execCmd("bw", args);
+}
+
+/** `bw create` and `bw edit` read the encoded item from stdin, so values stay out of argv (`ps` shows argv). */
+async function execInput(args: string[], input: string): Promise<string> {
+  return execInputCmd("bw", args, input);
 }
 
 /** Bitwarden custom field types */
@@ -102,11 +107,14 @@ export class BitwardenBackend implements SecretBackend {
     }
   }
 
+  private async findFolder(name: string): Promise<string | null> {
+    const folders: BwFolder[] = JSON.parse(await exec(["list", "folders"]));
+    return folders.find((f) => f.name === name)?.id ?? null;
+  }
+
   private async findOrCreateFolder(name: string): Promise<string> {
-    const foldersRaw = await exec(["list", "folders"]);
-    const folders: BwFolder[] = JSON.parse(foldersRaw);
-    const existing = folders.find((f) => f.name === name);
-    if (existing) return existing.id;
+    const existing = await this.findFolder(name);
+    if (existing) return existing;
 
     // Create folder via template
     const templateRaw = await exec(["get", "template", "folder"]);
@@ -115,36 +123,41 @@ export class BitwardenBackend implements SecretBackend {
     const encodedFolder = Buffer.from(JSON.stringify(template)).toString(
       "base64",
     );
-    const created = await exec(["create", "folder", encodedFolder]);
+    const created = await execInput(["create", "folder"], encodedFolder);
     const folder: BwFolder = JSON.parse(created);
     return folder.id;
   }
 
+  /**
+   * The item named exactly `provider` in the folder, or null. A failing `bw` is an error, not
+   * "no such item": reading it as missing would make `write` create a second item of that name.
+   */
   private async findItem(
     provider: string,
     folderId: string,
   ): Promise<BwItem | null> {
-    try {
-      const raw = await exec([
-        "list",
-        "items",
-        "--folderid",
-        folderId,
-        "--search",
-        provider,
-      ]);
-      const items: BwItem[] = JSON.parse(raw);
-      return items.find((i) => i.name === provider) || null;
-    } catch {
-      return null;
+    const raw = await exec([
+      "list",
+      "items",
+      "--folderid",
+      folderId,
+      "--search",
+      provider,
+    ]);
+    const items: BwItem[] = JSON.parse(raw);
+    const matches = items.filter((i) => i.name === provider);
+    if (matches.length > 1) {
+      throw new Error(`${matches.length} Bitwarden items are named "${provider}" in this folder. Merge or rename them, then retry.`);
     }
+    return matches[0] ?? null;
   }
 
   async read(ref: SecretRef): Promise<string> {
     await this.ensureUnlocked();
 
-    const folderId = await this.findOrCreateFolder(ref.vault);
-    const item = await this.findItem(ref.provider, folderId);
+    // Reading never creates the folder.
+    const folderId = await this.findFolder(ref.vault);
+    const item = folderId ? await this.findItem(ref.provider, folderId) : null;
     if (!item) {
       throw new Error(
         `Item "${ref.provider}" not found in folder "${ref.vault}"`,
@@ -189,7 +202,7 @@ export class BitwardenBackend implements SecretBackend {
       const encoded = Buffer.from(JSON.stringify(existingItem)).toString(
         "base64",
       );
-      await exec(["edit", "item", existingItem.id, encoded]);
+      await execInput(["edit", "item", existingItem.id], encoded);
     } else {
       // Create new Secure Note item
       const templateRaw = await exec(["get", "template", "item"]);
@@ -206,7 +219,7 @@ export class BitwardenBackend implements SecretBackend {
         },
       ];
       const encoded = Buffer.from(JSON.stringify(template)).toString("base64");
-      await exec(["create", "item", encoded]);
+      await execInput(["create", "item"], encoded);
     }
   }
 

@@ -80,6 +80,11 @@ async function execShell(command: string): Promise<string> {
   return execShellCmd(command, opEnv());
 }
 
+/** The 1Password item title a provider is stored under: its name without the characters op:// cannot carry. */
+export function itemTitle(provider: string): string {
+  return provider.replace(/[()[\]{}]/g, "").replace(/\s+/g, " ").trim();
+}
+
 export class OnePasswordBackend implements SecretBackend {
   readonly name = "1Password";
 
@@ -94,7 +99,7 @@ export class OnePasswordBackend implements SecretBackend {
 
   /** Strip characters that are invalid in op:// secret references */
   private sanitizeRef(name: string): string {
-    return name.replace(/[()[\]{}]/g, "").replace(/\s+/g, " ").trim();
+    return itemTitle(name);
   }
 
   buildRef(ref: SecretRef): string {
@@ -259,12 +264,25 @@ export class OnePasswordBackend implements SecretBackend {
     await this.writeMany([entry]);
   }
 
+  /**
+   * The item with exactly this title, or null when the vault has none.
+   *
+   * It is looked up in the vault's listing, never by asking `op item get <title>` and reading a
+   * failure as "no such item": that failure is also what a lapsed sign-in or two items with one
+   * title look like, and creating an item then leaves the vault with duplicates that no later
+   * read can tell apart.
+   */
   private async getItem(title: string, vault: string): Promise<OpItem | null> {
-    try {
-      return JSON.parse(await exec(["item", "get", title, "--vault", vault, "--format", "json"]));
-    } catch {
-      return null;
+    const raw = await exec(["item", "list", "--vault", vault, "--format", "json"]);
+    const items = (raw ? JSON.parse(raw) : []) as { id: string; title: string }[];
+    const matches = items.filter((i) => i.title === title);
+    if (matches.length === 0) return null;
+    if (matches.length > 1) {
+      throw new Error(
+        `${matches.length} items are named "${title}" in the 1Password vault "${vault}". Merge or rename them, then retry.`,
+      );
     }
+    return JSON.parse(await exec(["item", "get", matches[0].id, "--vault", vault, "--format", "json"]));
   }
 
   async writeMany(entries: SecretEntry[]): Promise<void> {
@@ -321,6 +339,8 @@ export class OnePasswordBackend implements SecretBackend {
         "item",
         "get",
         item.id,
+        "--vault",
+        vault,
         "--format",
         "json",
       ]);
@@ -328,7 +348,7 @@ export class OnePasswordBackend implements SecretBackend {
       if (!parsed.fields) continue;
 
       for (const field of parsed.fields) {
-        if (!field.section?.label) continue;
+        if (!field.section?.label || !field.label) continue;
         const sectionLabel = field.section.label as string;
         const dashIndex = sectionLabel.lastIndexOf("-");
         if (dashIndex === -1) continue;

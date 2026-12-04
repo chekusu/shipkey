@@ -14,23 +14,52 @@ export const TARGETS: Record<string, SyncTarget> = {
   cloudflare: new CloudflareTarget(),
 };
 
-async function resolveSecret(
-  nameOrRef: string,
+type Secret = { name: string; value: string };
+type Failure = { name: string; error: string };
+
+function canReadRaw(backend: SecretBackend): backend is SecretBackend & { readRaw(ref: string): Promise<string> } {
+  return typeof (backend as { readRaw?: unknown }).readRaw === "function";
+}
+
+/**
+ * Read what one destination lists.
+ *
+ * - `["FIELD", …]`: each name is a field under `providers`, set at the destination under that name.
+ * - `{ "NAME": "op://…" }`: NAME gets what the reference holds (1Password only).
+ * - `{ "NAME": "FIELD" }`: NAME gets the configured field FIELD, so a destination can use another name.
+ */
+export async function readDestinationSecrets(
+  secretRefs: string[] | Record<string, string>,
   refMap: Map<string, SecretRef>,
-  backend: SecretBackend
-): Promise<{ name: string; value: string }> {
-  // For 1Password backend, check if it's a direct op:// reference
-  if (nameOrRef.startsWith("op://") && "readRaw" in backend) {
-    const value = await (backend as any).readRaw(nameOrRef);
-    return { name: nameOrRef, value };
+  backend: SecretBackend,
+): Promise<{ secrets: Secret[]; failed: Failure[] }> {
+  const secrets: Secret[] = [];
+  const failed: Failure[] = [];
+  const wanted: [name: string, source: string][] = Array.isArray(secretRefs)
+    ? secretRefs.map((name) => [name, name])
+    : Object.entries(secretRefs);
+
+  for (const [name, source] of wanted) {
+    try {
+      if (source.startsWith("op://")) {
+        if (Array.isArray(secretRefs)) {
+          throw new Error(`a list takes field names; write { "SECRET_NAME": "${source}" } to use a reference`);
+        }
+        if (!canReadRaw(backend)) throw new Error(`op:// references need the 1Password backend, not ${backend.name}`);
+        secrets.push({ name, value: await backend.readRaw(source) });
+        continue;
+      }
+      // A value that is no configured field falls back to the name, as older configs relied on.
+      const ref = refMap.get(source) ?? refMap.get(name);
+      if (!ref) {
+        throw new Error(`Cannot resolve secret "${source}". Ensure it's configured in providers in shipkey.json.`);
+      }
+      secrets.push({ name, value: await backend.read(ref) });
+    } catch (err) {
+      failed.push({ name, error: err instanceof Error ? err.message : String(err) });
+    }
   }
-
-  const ref = refMap.get(nameOrRef);
-  if (ref) return { name: nameOrRef, value: await backend.read(ref) };
-
-  throw new Error(
-    `Cannot resolve secret "${nameOrRef}". Ensure it's configured in providers in shipkey.json.`
-  );
+  return { secrets, failed };
 }
 
 export async function syncTarget(
@@ -41,54 +70,35 @@ export async function syncTarget(
 ): Promise<number> {
   console.log(`Syncing to ${target.name}...\n`);
 
-  if (!(await target.isAvailable())) {
-    console.error(`Error: ${target.installHint()}`);
-    return 1;
+  const status = await target.checkStatus();
+  if (status !== "ready") {
+    console.error(`Error: ${target.installHint(status)}`);
+    // Every secret of this target stays unsynced: count them, so callers that add up failures see them all.
+    return Object.values(config).reduce(
+      (n, refs) => n + (Array.isArray(refs) ? refs.length : Object.keys(refs).length),
+      0,
+    ) || 1;
   }
 
   let totalSynced = 0;
   let totalFailed = 0;
 
   for (const [destination, secretRefs] of Object.entries(config)) {
-    const secrets: { name: string; value: string }[] = [];
-
-    if (Array.isArray(secretRefs)) {
-      // Array format: ["NPM_TOKEN", "CLOUDFLARE_API_TOKEN"]
-      // Resolve env key names via providers config
-      for (const envKey of secretRefs) {
-        try {
-          const secret = await resolveSecret(envKey, refMap, backend);
-          secrets.push(secret);
-        } catch (err) {
-          console.error(
-            `  ${CROSS} ${envKey} — ${err instanceof Error ? err.message : err}`
-          );
-          totalFailed++;
-        }
-      }
-    } else {
-      // Record format: { "SECRET_NAME": "op://..." }
-      for (const [name, ref] of Object.entries(secretRefs)) {
-        try {
-          if (ref.startsWith("op://") && "readRaw" in backend) {
-            const value = await (backend as any).readRaw(ref);
-            secrets.push({ name, value });
-          } else {
-            const secret = await resolveSecret(name, refMap, backend);
-            secrets.push(secret);
-          }
-        } catch (err) {
-          console.error(
-            `  ${CROSS} ${name} — ${err instanceof Error ? err.message : err}`
-          );
-          totalFailed++;
-        }
-      }
+    const { secrets, failed } = await readDestinationSecrets(secretRefs, refMap, backend);
+    for (const { name, error } of failed) {
+      console.error(`  ${CROSS} ${name} — ${error}`);
+      totalFailed++;
     }
 
     if (secrets.length === 0) continue;
 
-    const result = await target.sync(secrets, destination);
+    let result;
+    try {
+      result = await target.sync(secrets, destination);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      result = { success: [], failed: secrets.map(({ name }) => ({ name, error })) };
+    }
 
     for (const name of result.success) {
       console.log(`  ${TICK} ${name} ${ARROW} ${destination}`);
@@ -114,7 +124,8 @@ export const syncCommand = new Command("sync")
   )
   .argument("[target]", "target platform (github, cloudflare)")
   .argument("[dir]", "project directory", ".")
-  .action(async (targetArg: string | undefined, dir: string) => {
+  .option("-e, --env <env>", "environment whose values are synced (dev/prod)", "prod")
+  .action(async (targetArg: string | undefined, dir: string, opts: { env: string }) => {
     const projectRoot = resolve(dir);
     const config = await loadConfig(projectRoot);
 
@@ -133,7 +144,7 @@ export const syncCommand = new Command("sync")
       process.exit(1);
     }
 
-    const refMap = configuredSecretRefs(config);
+    const refMap = configuredSecretRefs(config, opts.env);
 
     // Determine which targets to sync
     const targetNames = targetArg
@@ -156,6 +167,8 @@ export const syncCommand = new Command("sync")
         console.log(
           `No configuration for target "${name}" in shipkey.json. Skipping.`
         );
+        // Asked for by name and not there: that is a failure, not a skip.
+        if (targetArg) process.exitCode = 1;
         continue;
       }
 

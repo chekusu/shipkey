@@ -4,7 +4,8 @@ export interface SyncTarget {
   readonly name: string;
   isAvailable(): Promise<boolean>;
   checkStatus(): Promise<TargetStatus>;
-  installHint(): string;
+  /** What to tell the person; `status` says whether the CLI is missing or only signed out. */
+  installHint(status?: TargetStatus): string;
   sync(
     secrets: { name: string; value: string }[],
     destination: string

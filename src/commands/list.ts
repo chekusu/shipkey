@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { getBackend } from "../backends";
-import { loadConfig } from "../config";
-import { resolve, basename } from "path";
+import { resolveProjectContext } from "../config";
+import { resolve } from "path";
 import { BULLET } from "../symbols";
 
 export const listCommand = new Command("list")
@@ -9,23 +9,15 @@ export const listCommand = new Command("list")
   .option("-e, --env <env>", "filter by environment")
   .option("--vault <vault>", "Vault or folder name (defaults to shipkey.json vault)")
   .option("--all", "list all projects", false)
-  .option("--project <name>", "project name (defaults to directory name)")
+  .option("--project <name>", "project name (defaults to shipkey.json project, then the directory name)")
   .argument("[dir]", "project directory", ".")
   .action(async (dir: string, opts) => {
     const projectRoot = resolve(dir);
-    const project = opts.all ? undefined : (opts.project || basename(projectRoot));
+    const ctx = await resolveProjectContext(projectRoot, opts);
+    const project = opts.all ? undefined : ctx.project;
     const env = opts.env;
-
-    let backendName = "1password";
-    let vault: string | undefined = opts.vault;
-    try {
-      const config = await loadConfig(projectRoot);
-      if (config.backend) backendName = config.backend;
-      if (!vault && config.vault) vault = config.vault;
-    } catch {
-      // No config file — use default backend
-    }
-    const backend = getBackend(backendName);
+    const vault = ctx.vault;
+    const backend = getBackend(ctx.backend);
 
     if (!(await backend.isAvailable())) {
       console.error(

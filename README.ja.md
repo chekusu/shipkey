@@ -48,6 +48,8 @@ npx shipkey setup
 bunx shipkey pull
 ```
 
+npm パッケージは [Bun](https://bun.sh) で動きます（起動行は `#!/usr/bin/env bun`）。Bun のインストールが必要です。スタンドアロンバイナリには不要です。
+
 または `package.json` にスクリプトを追加：
 
 ```json
@@ -179,6 +181,8 @@ shipkey scan                   # スキャンして設定を書き出し
 shipkey scan --dry-run         # プレビューのみ（書き込みなし）
 ```
 
+既存の `shipkey.json` は置き換えずに更新します。vault、backend、`rotation`、手書きの targets、各フィールドが属する provider はそのまま残り、スキャンで見つかったものが追加されます。
+
 検出対象：
 - `.env`、`.env.local`、`.env.example`、`.dev.vars`、`.envrc`
 - GitHub Actions ワークフローの secrets
@@ -205,8 +209,10 @@ shipkey push --vault myteam    # カスタム保管庫
 shipkey pull                   # prod 環境を取得（デフォルト）
 shipkey pull -e dev            # dev 環境を取得
 shipkey pull --no-envrc        # .envrc の生成をスキップ
-shipkey pull --no-dev-vars     # .dev.vars の生成をスキップ
+shipkey pull --no-dev-vars     # 既存の .dev.vars に触れない
 ```
+
+`push`、`pull`、`list` のプロジェクト名と vault は `shipkey.json` から取ります（`--project`、`--vault` で上書き可。設定がなければディレクトリ名と `shipkey`）。`push -e <env>` は別の環境用のファイルを飛ばします（`dev` を push するときの `.env.production.local` など）。
 
 環境別にローカルファイルを生成：
 
@@ -216,7 +222,9 @@ shipkey pull --no-dev-vars     # .dev.vars の生成をスキップ
 | `prod` | `.env.production.local` | `.dev.vars.production` |
 
 その他：
-- `.envrc` — `op://` 参照付き（1Password）または直接値（Bitwarden）、direnv 用
+- `.envrc` — `op://` 参照付き（1Password）または直接値（Bitwarden）、direnv 用。shipkey が生成したものではない `.envrc` は変更しません。
+
+値を含むファイルはモード 600 で書き込みます。ルートに `wrangler.toml`、`wrangler.jsonc`、`wrangler.json` のいずれかがあるプロジェクトを Cloudflare Workers として扱います。それ以外では既存の `.dev.vars` を更新するだけで、新規作成はしません。
 
 ### `shipkey sync [target] [dir]`
 
@@ -226,7 +234,10 @@ shipkey pull --no-dev-vars     # .dev.vars の生成をスキップ
 shipkey sync                   # すべてのターゲットに同期
 shipkey sync github            # GitHub Actions のみ
 shipkey sync cloudflare        # Cloudflare Workers のみ
+shipkey sync -e dev            # dev 環境の値を同期（既定は prod）
 ```
+
+同期先にはフィールド名のリスト（`["NPM_TOKEN"]`）か、同期先で使う名前からフィールドまたは `op://` 参照への対応（`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`）を書けます。
 
 対応ターゲット：
 - **GitHub Actions** — `gh secret set` でリポジトリシークレットを設定

@@ -48,6 +48,8 @@ npx shipkey setup
 bunx shipkey pull
 ```
 
+The npm package runs on [Bun](https://bun.sh) (its launcher is `#!/usr/bin/env bun`), so Bun has to be installed; the standalone binary needs nothing.
+
 Or add scripts to your `package.json`:
 
 ```json
@@ -179,6 +181,8 @@ shipkey scan                   # Scan and write config
 shipkey scan --dry-run         # Preview without writing
 ```
 
+An existing `shipkey.json` is updated, not replaced: its vault, backend, `rotation`, hand-written targets and the provider each field sits under are kept, and what the scan found is added.
+
 Detects:
 - `.env`, `.env.local`, `.env.example`, `.dev.vars`, `.envrc`
 - GitHub Actions workflow secrets
@@ -205,8 +209,10 @@ Pull secrets from your password manager and generate local env files.
 shipkey pull                   # Pull prod env (default)
 shipkey pull -e dev            # Pull dev env
 shipkey pull --no-envrc        # Skip .envrc generation
-shipkey pull --no-dev-vars     # Skip .dev.vars generation
+shipkey pull --no-dev-vars     # Leave an existing .dev.vars alone
 ```
+
+`push`, `pull` and `list` take the project name and the vault from `shipkey.json` (`--project` and `--vault` override them; without a config they fall back to the directory name and `shipkey`). `push -e <env>` skips files named for another environment, such as `.env.production.local` when pushing `dev`.
 
 Generates environment-specific local files:
 
@@ -216,7 +222,9 @@ Generates environment-specific local files:
 | `prod` | `.env.production.local` | `.dev.vars.production` |
 
 Also generates:
-- `.envrc` with `op://` references for direnv (1Password) or direct values (Bitwarden)
+- `.envrc` with `op://` references for direnv (1Password) or direct values (Bitwarden). An `.envrc` that shipkey did not write is left as it is.
+
+Files with values are written with mode 600. A project counts as Cloudflare Workers when its root has `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`; elsewhere an existing `.dev.vars` is updated but none is created.
 
 ### `shipkey sync [target] [dir]`
 
@@ -226,7 +234,10 @@ Sync secrets to external platforms.
 shipkey sync                   # Sync all targets
 shipkey sync github            # GitHub Actions only
 shipkey sync cloudflare        # Cloudflare Workers only
+shipkey sync -e dev            # Values of the dev environment (default: prod)
 ```
+
+A destination lists field names (`["NPM_TOKEN"]`), or maps the name it uses to a field or an `op://` reference (`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`).
 
 Supported targets:
 - **GitHub Actions** — sets repository secrets via `gh secret set`
@@ -252,7 +263,7 @@ Configure it under `rotation` in `shipkey.json`:
 }
 ```
 
-Order: rotate at the provider → save (3 tries; if all fail the value goes to `~/.shipkey/recovery/`, mode 600) → sync targets → revoke the old value only if every target took the new one.
+Order: rotate at the provider → keep the new value in `~/.shipkey/recovery/` (mode 600) until it is saved → save (3 tries; if all fail the recovery file stays and is named) → sync targets → revoke the old value only if every target took the new one. Each step that fails says what state it left: nothing is lost if the command is interrupted after the provider issued the new value.
 
 Rotators:
 - **cloudflare** — rolls an API token in place (same id and permissions). `account_id` for account-owned tokens. Rolling needs API Tokens Write; use `admin_field` to name a separate admin token. Cloudflare invalidates the old value at once.

@@ -5,7 +5,7 @@ export type {
   SecretBackend,
 } from "./backends/types";
 export { getBackend, listBackends } from "./backends/index";
-export { OnePasswordBackend, usesServiceAccount, mergeConcealedFields } from "./backends/onepassword";
+export { OnePasswordBackend, usesServiceAccount, mergeConcealedFields, itemTitle } from "./backends/onepassword";
 export { BitwardenBackend } from "./backends/bitwarden";
 
 // Providers

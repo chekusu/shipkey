@@ -1,4 +1,4 @@
-import { readFile, writeFile, access } from "fs/promises";
+import { readFile, writeFile, access, chmod } from "fs/promises";
 import { join } from "path";
 
 /**
@@ -13,11 +13,19 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
+/** A Cloudflare Workers project keeps its config in wrangler.toml, wrangler.jsonc or wrangler.json. */
+export async function isWranglerProject(projectRoot: string): Promise<boolean> {
+  for (const name of ["wrangler.toml", "wrangler.jsonc", "wrangler.json"]) {
+    if (await fileExists(join(projectRoot, name))) return true;
+  }
+  return false;
+}
+
 /**
  * Detect which env file to write to based on the project root contents and environment.
  *
  * When `env` is provided:
- *  - Cloudflare Workers (`wrangler.toml`): dev → `.dev.vars`, prod → `.dev.vars.production`
+ *  - Cloudflare Workers (`wrangler.toml`, `wrangler.jsonc` or `wrangler.json`): dev → `.dev.vars`, prod → `.dev.vars.production`
  *  - Other projects: dev → `.env.development.local`, prod → `.env.production.local`
  *
  * When `env` is omitted (backward-compatible):
@@ -27,7 +35,7 @@ async function fileExists(path: string): Promise<boolean> {
  *  4. default → `.env`
  */
 export async function detectEnvFile(projectRoot: string, env?: string): Promise<string> {
-  const isCloudflare = await fileExists(join(projectRoot, "wrangler.toml"));
+  const isCloudflare = await isWranglerProject(projectRoot);
 
   if (env) {
     if (isCloudflare) {
@@ -52,8 +60,12 @@ export async function detectEnvFile(projectRoot: string, env?: string): Promise<
 
 /**
  * Format a value for env file output.
- * Wraps in double quotes and escapes special characters when the value
- * contains newlines, leading/trailing whitespace, or inline comments.
+ *
+ * A plain value is written as is. One that a reader would cut or misread (newlines, edge
+ * whitespace, a `#`, a leading quote) is quoted:
+ *  - in single quotes when it holds `"` or `\` and fits on one line: every reader takes single
+ *    quotes literally, while dotenv and wrangler do not undo `\"` or `\\` in double quotes;
+ *  - otherwise in double quotes with `\n` for newlines, which every reader expands.
  */
 export function formatEnvValue(value: string): string {
   const needsQuoting =
@@ -61,9 +73,13 @@ export function formatEnvValue(value: string): string {
     value.includes("\r") ||
     value.startsWith(" ") ||
     value.endsWith(" ") ||
-    value.includes("#");
+    value.includes("#") ||
+    /^["'`]/.test(value);
 
   if (!needsQuoting) return value;
+
+  const multiline = value.includes("\n") || value.includes("\r");
+  if (!multiline && /["\\]/.test(value) && !value.includes("'")) return `'${value}'`;
 
   const escaped = value
     .replace(/\\/g, "\\\\")
@@ -109,6 +125,7 @@ function hasClosingQuote(line: string): boolean {
 
 interface EnvFileEntry {
   key?: string; // undefined for comments, blanks, non-kv lines
+  prefix?: string; // what stands before the key, e.g. "export "
   startLine: number;
   endLine: number; // inclusive
 }
@@ -134,7 +151,10 @@ function parseEnvEntries(lines: string[]): EnvFileEntry[] {
     }
 
     const eqIdx = line.indexOf("=");
-    const potentialKey = eqIdx > 0 ? line.slice(0, eqIdx).trim() : "";
+    // `export KEY=value` is a key like any other; the prefix is kept when the line is rewritten.
+    const head = eqIdx > 0 ? /^(\s*(?:export\s+)?)(.*)$/.exec(line.slice(0, eqIdx))! : null;
+    const prefix = head ? head[1] : "";
+    const potentialKey = head ? head[2].trim() : "";
 
     // Not a valid KEY=VALUE line — likely orphan continuation from corrupted multi-line write
     if (eqIdx === -1 || !isValidEnvKey(potentialKey)) {
@@ -161,9 +181,9 @@ function parseEnvEntries(lines: string[]): EnvFileEntry[] {
         i++;
         if (hasClosingQuote(lines[i])) break;
       }
-      entries.push({ key, startLine: start, endLine: i });
+      entries.push({ key, prefix, startLine: start, endLine: i });
     } else {
-      entries.push({ key, startLine: i, endLine: i });
+      entries.push({ key, prefix, startLine: i, endLine: i });
     }
 
     i++;
@@ -194,7 +214,7 @@ export function mergeEnvContent(
       : undefined;
 
     if (matchingKey) {
-      newLines.push(`${matchingKey}=${formatEnvValue(envVars[matchingKey])}`);
+      newLines.push(`${entry.prefix ?? ""}${matchingKey}=${formatEnvValue(envVars[matchingKey])}`);
       updatedKeys.add(matchingKey);
     } else {
       // Preserve original lines
@@ -253,6 +273,19 @@ export async function writeEnvFile(
   }
 
   const content = mergeEnvContent(existing, envVars);
-  await writeFile(envPath, content);
+  await writeSecretFile(envPath, content);
   return envFile;
+}
+
+/**
+ * Write a file that holds secret values so that only its owner can read it.
+ * `mode` on writeFile only applies to a new file, so an existing one is tightened too.
+ */
+export async function writeSecretFile(path: string, content: string): Promise<void> {
+  await writeFile(path, content, { mode: 0o600 });
+  try {
+    await chmod(path, 0o600);
+  } catch {
+    // Filesystems without modes (some mounts, Windows) keep whatever they have.
+  }
 }
