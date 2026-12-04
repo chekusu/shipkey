@@ -8,6 +8,11 @@ import { CloudflareTarget } from "../targets/cloudflare";
 import type { SyncTarget } from "../targets/types";
 import { loadConfig, configuredSecretRefs } from "../config";
 import type { TargetConfig } from "../config";
+import { Ledger, ledgerKey } from "../ledger";
+
+/** Said once per run, on stderr, where a command keeps long-lived copies that the issuer and gateway make unnecessary. */
+export const GITHUB_LEGACY_NOTE =
+  "Note: GitHub secrets are long-lived copies. A workflow can get short-lived credentials from the shipkey issuer instead (CI rules, no stored secret). Keep this for secrets the issuer cannot mint.";
 
 export const TARGETS: Record<string, SyncTarget> = {
   github: new GitHubTarget(),
@@ -66,7 +71,9 @@ export async function syncTarget(
   target: SyncTarget,
   config: TargetConfig,
   refMap: Map<string, SecretRef>,
-  backend: SecretBackend
+  backend: SecretBackend,
+  /** When given, each secret a destination took is noted, so `shipkey status` can tell when it falls behind the vault. */
+  record?: { ledger: Ledger; project: string; target: string; env: string }
 ): Promise<number> {
   console.log(`Syncing to ${target.name}...\n`);
 
@@ -103,6 +110,10 @@ export async function syncTarget(
     for (const name of result.success) {
       console.log(`  ${TICK} ${name} ${ARROW} ${destination}`);
       totalSynced++;
+      const sent = secrets.find((s) => s.name === name);
+      if (record && sent) {
+        record.ledger.record(ledgerKey(record.project, record.target, destination, name), sent.value, record.env);
+      }
     }
     for (const { name, error } of result.failed) {
       console.error(`  ${CROSS} ${name} ${ARROW} ${destination} — ${error}`);
@@ -120,7 +131,7 @@ export async function syncTarget(
 
 export const syncCommand = new Command("sync")
   .description(
-    "Sync secrets to external platforms (GitHub Actions, Cloudflare)"
+    "Send secrets from the vault to where they must live (Cloudflare Workers; GitHub Actions is legacy)"
   )
   .argument("[target]", "target platform (github, cloudflare)")
   .argument("[dir]", "project directory", ".")
@@ -139,12 +150,13 @@ export const syncCommand = new Command("sync")
     const backend = getBackend(config.backend);
     if (!(await backend.isAvailable())) {
       console.error(
-        `Error: ${backend.name} CLI not available. Run 'shipkey setup' for installation instructions.`
+        `Error: ${backend.name} CLI not available. Run 'shipkey status' to see what is missing.`
       );
       process.exit(1);
     }
 
     const refMap = configuredSecretRefs(config, opts.env);
+    const ledger = await Ledger.open();
 
     // Determine which targets to sync
     const targetNames = targetArg
@@ -172,6 +184,10 @@ export const syncCommand = new Command("sync")
         continue;
       }
 
-      if (await syncTarget(target, targetConfig, refMap, backend)) process.exitCode = 1;
+      if (name === "github") console.error(`${GITHUB_LEGACY_NOTE}\n`);
+      const record = { ledger, project: config.project, target: name, env: opts.env };
+      if (await syncTarget(target, targetConfig, refMap, backend, record)) process.exitCode = 1;
     }
+    // Losing the ledger costs nothing but a "not known" in `shipkey status`.
+    await ledger.save().catch(() => {});
   });

@@ -10,6 +10,8 @@ export interface SyncTarget {
     secrets: { name: string; value: string }[],
     destination: string
   ): Promise<SyncResult>;
+  /** Names of the secrets the destination holds now (never their values), or null when it cannot be asked. */
+  listSecrets?(destination: string): Promise<string[] | null>;
 }
 
 export interface SyncResult {

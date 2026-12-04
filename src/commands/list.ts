@@ -21,7 +21,7 @@ export const listCommand = new Command("list")
 
     if (!(await backend.isAvailable())) {
       console.error(
-        `Error: ${backend.name} CLI not available. Run 'shipkey setup' for installation instructions.`
+        `Error: ${backend.name} CLI not available. Run 'shipkey status' to see what is missing.`
       );
       process.exit(1);
     }

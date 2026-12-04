@@ -117,4 +117,16 @@ export class CloudflareTarget implements SyncTarget {
 
     return result;
   }
+
+  async listSecrets(projectName: string): Promise<string[] | null> {
+    try {
+      const proc = Bun.spawn(["wrangler", "secret", "list", "--name", projectName, "--format", "json"], { stdout: "pipe", stderr: "pipe" });
+      const stdout = await new Response(proc.stdout).text();
+      if ((await proc.exited) !== 0) return null;
+      const parsed = JSON.parse(stdout);
+      return Array.isArray(parsed) ? parsed.map((s: { name?: string }) => s.name).filter((n): n is string => !!n) : null;
+    } catch {
+      return null;
+    }
+  }
 }

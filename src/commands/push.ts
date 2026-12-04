@@ -1,5 +1,7 @@
 import { Command } from "commander";
-import { basename, resolve } from "path";
+import { basename, join, resolve } from "path";
+import { readFile } from "fs/promises";
+import { mergeEnvContent, writeSecretFile } from "../env-writer";
 import { scan } from "../scanner";
 import type { ScanResult } from "../scanner/types";
 import { getBackend } from "../backends";
@@ -24,6 +26,11 @@ export function envOfFile(path: string): string | null {
   return ENV_ALIASES[tag] ?? tag;
 }
 
+/** A value that points into the vault instead of being the secret itself. */
+export function isReference(value: string): boolean {
+  return value.startsWith("op://");
+}
+
 export interface PushEntry {
   key: string;
   value: string;
@@ -39,15 +46,18 @@ export interface PushEntry {
  * - A file named for this environment wins over a general one for the same key.
  * - A key goes to the provider shipkey.json lists it under, so that sync and rotate find it;
  *   the name-based guess is only for keys the config does not know.
+ * - A value that is already a reference into the vault (`op://…`) is not a secret to store;
+ *   such keys are returned apart.
  */
 export function collectPushEntries(
   result: ScanResult,
   env: string,
   config: ShipkeyConfig | null,
-): { entries: PushEntry[]; warnings: string[] } {
+): { entries: PushEntry[]; warnings: string[]; references: { key: string; source: string }[] } {
   const providers = fieldProviders(config);
   const chosen = new Map<string, PushEntry & { rank: number }>();
   const warnings: string[] = [];
+  const references: { key: string; source: string }[] = [];
 
   for (const group of result.groups) {
     for (const file of group.files) {
@@ -57,6 +67,10 @@ export function collectPushEntries(
       const rank = fileEnv === null ? 0 : 1;
       for (const v of file.vars) {
         if (!v.value) continue;
+        if (isReference(v.value)) {
+          references.push({ key: v.key, source: file.path });
+          continue;
+        }
         const previous = chosen.get(v.key);
         if (previous && previous.rank > rank) continue;
         if (previous && previous.rank === rank && previous.value !== v.value) {
@@ -73,7 +87,42 @@ export function collectPushEntries(
     }
   }
 
-  return { entries: [...chosen.values()].map(({ rank: _rank, ...entry }) => entry), warnings };
+  const entries = [...chosen.values()].map(({ rank: _rank, ...entry }) => entry);
+  // A key that one file gives as a value and another as a reference is still a value to store.
+  const stored = new Set(entries.map((e) => e.key));
+  return { entries, warnings, references: references.filter((r) => !stored.has(r.key)) };
+}
+
+/**
+ * After a push: replace, in the project's env files, each value that is now in the vault by its
+ * reference, so that the secret no longer sits in the repository's directory. Only a value equal
+ * to the one stored is replaced, and only in files of this environment; everything else in the
+ * file stays. Returns the files changed.
+ */
+export async function replaceWithReferences(
+  projectRoot: string,
+  result: ScanResult,
+  env: string,
+  refs: Map<string, { value: string; ref: string }>,
+): Promise<string[]> {
+  const changed: string[] = [];
+  for (const group of result.groups) {
+    for (const file of group.files) {
+      if (file.isTemplate) continue;
+      const fileEnv = envOfFile(file.path);
+      if (fileEnv !== null && fileEnv !== env) continue;
+      const updates: Record<string, string> = {};
+      for (const v of file.vars) {
+        const stored = refs.get(v.key);
+        if (stored && v.value === stored.value) updates[v.key] = stored.ref;
+      }
+      if (Object.keys(updates).length === 0) continue;
+      const path = join(projectRoot, file.path);
+      await writeSecretFile(path, mergeEnvContent(await readFile(path, "utf-8"), updates));
+      changed.push(file.path);
+    }
+  }
+  return changed;
 }
 
 export const pushCommand = new Command("push")
@@ -81,6 +130,10 @@ export const pushCommand = new Command("push")
   .option("-e, --env <env>", "environment (dev/prod)", "prod")
   .option("--vault <vault>", "Vault or folder name (defaults to shipkey.json vault, then \"shipkey\")")
   .option("--project <name>", "project name (defaults to shipkey.json project, then the directory name)")
+  .option(
+    "--references",
+    "then replace the pushed values in the local env files by op:// references, so no secret stays on disk (1Password)",
+  )
   .argument("[dir]", "project directory", ".")
   .action(async (dir: string, opts) => {
     const projectRoot = resolve(dir);
@@ -91,13 +144,14 @@ export const pushCommand = new Command("push")
 
     if (!(await backend.isAvailable())) {
       console.error(
-        `Error: ${backend.name} CLI not available. Run 'shipkey setup' for installation instructions.`
+        `Error: ${backend.name} CLI not available. Run 'shipkey status' to see what is missing.`
       );
       process.exit(1);
     }
 
     console.log(`Scanning ${projectRoot}...\n`);
-    const { entries, warnings } = collectPushEntries(await scan(projectRoot), env, ctx.config);
+    const scanResult = await scan(projectRoot);
+    const { entries, warnings } = collectPushEntries(scanResult, env, ctx.config);
 
     if (entries.length === 0) {
       console.log(`No env values found to push for ${project}.${env}. Only template files, or files of another environment?`);
@@ -108,19 +162,14 @@ export const pushCommand = new Command("push")
     console.log(`Pushing ${entries.length} keys to ${backend.name} as ${project}.${env}...\n`);
 
     let failed = 0;
+    const pushed = new Map<string, { value: string; ref: string }>();
     for (const entry of entries) {
       try {
-        await backend.write({
-          ref: {
-            vault,
-            provider: entry.provider,
-            project,
-            env,
-            field: entry.key,
-          },
-          value: entry.value,
-        });
+        const ref = { vault, provider: entry.provider, project, env, field: entry.key };
+        await backend.write({ ref, value: entry.value });
         console.log(`  ${TICK} ${entry.key} ${ARROW} ${backend.name}`);
+        const inline = backend.buildInlineRef?.(ref);
+        if (inline) pushed.set(entry.key, { value: entry.value, ref: inline });
       } catch (err) {
         failed++;
         console.error(
@@ -135,4 +184,18 @@ export const pushCommand = new Command("push")
       return;
     }
     console.log(`\nDone. Saved to vault: ${vault}`);
+
+    if (opts.references) {
+      if (pushed.size === 0) {
+        console.log(`\n${backend.name} has no references an env file can hold; the local files were left as they are.`);
+        return;
+      }
+      const changed = await replaceWithReferences(projectRoot, scanResult, env, pushed);
+      for (const file of changed) console.log(`  ${TICK} ${file}: values replaced by references`);
+      if (changed.length > 0) {
+        console.log(`\nRun your commands through 1Password so they get the values: op run --env-file ${changed[0]} -- <command>`);
+      }
+    } else if (pushed.size > 0) {
+      console.log(`The values are still in your local env files. shipkey push --references replaces them by references.`);
+    }
   });

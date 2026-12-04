@@ -7,6 +7,8 @@ export interface RotationResult {
   value: string;
   /** Present when the old secret still works until revoked. */
   revokeOld?: () => Promise<void>;
+  /** What the person has to do themselves to end the old secret, said only after every target has the new one. */
+  manualRevoke?: string;
   /** Shown to the person: what was rotated, never the value. */
   note: string;
 }

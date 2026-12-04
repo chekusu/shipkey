@@ -23,11 +23,13 @@ shipkey solves all of this.
 # Install (standalone binary)
 curl -fsSL https://shipkey.dev/install.sh | bash
 
-# Scan your project and launch the setup wizard
-shipkey setup
+# Find the keys this project uses, then move them out of your .env files into your password manager
+shipkey scan
+shipkey push --references     # store them; leave op:// references on disk instead of the values
+shipkey status                # what is missing, what is only on this disk, what is out of date
 ```
 
-> **Tip:** `shipkey setup` will automatically open a web-based wizard connected to a local API server, guiding you through each provider with step-by-step instructions and saving keys to your password manager (1Password or Bitwarden).
+> **Why:** keys end up in local `.env` files because adding them to a password manager one by one is tedious. `shipkey push` moves all of them in one go; `--references` then takes the plain text off the disk, where coding agents and stray commits can read it.
 
 ### Install via npm
 
@@ -44,7 +46,7 @@ bun add -d shipkey
 Then run via `npx` / `bunx`:
 
 ```bash
-npx shipkey setup
+npx shipkey status
 bunx shipkey pull
 ```
 
@@ -55,7 +57,7 @@ Or add scripts to your `package.json`:
 ```json
 {
   "scripts": {
-    "setup": "shipkey setup",
+    "keys:status": "shipkey status",
     "keys:pull": "shipkey pull",
     "keys:push": "shipkey push"
   }
@@ -68,15 +70,19 @@ Or add scripts to your `package.json`:
 shipkey scan     →  Detect .env files, workflows, wrangler configs
                     Generate shipkey.json with providers & permissions
 
-shipkey setup    →  Open browser wizard to enter API keys
-                    Save to password manager + env-specific local files
+shipkey push     →  Move what your .env files hold into the password manager
+shipkey set      →  Add one key by typing or piping it in
 
-shipkey pull     →  Restore all keys from password manager to local files
-                    New machine ready in seconds
+shipkey status   →  What the vault lacks, what is only on this disk,
+                    which destinations hold an old value
 
-shipkey sync     →  Push secrets to GitHub Actions, Cloudflare Workers
-                    One command, all platforms
+shipkey sync     →  Send keys from the vault to where they must live
+                    (Cloudflare Worker secrets, including your shipkey gateway)
+
+shipkey rotate   →  Replace a key, save it, sync it everywhere it is used
 ```
+
+The CLI is the **operator's** tool: it reads your vault, so it runs on your own machine, never inside an agent's sandbox. Agents and CI get short-lived credentials from the [gateway and issuer](#keys-for-cloud-agents-gateway-and-issuer) instead of copies of your keys.
 
 ## Supported Backends
 
@@ -155,22 +161,36 @@ Unrecognized variables are grouped under **General**. To request a new provider,
 
 ## Commands
 
-### `shipkey setup [dir]`
+### `shipkey status [dir]`
 
-Launch an interactive browser-based setup wizard.
+Show where things stand. Names and states only, never a value.
 
 ```bash
-shipkey setup                  # Current directory, prod env
-shipkey setup -e dev           # Dev environment
-shipkey setup --port 3000      # Specify API port
-shipkey setup --no-open        # Don't auto-open browser
+shipkey status                 # prod
+shipkey status -e dev
+shipkey status --json          # for scripts; exits 1 when something needs doing
 ```
 
-The wizard provides:
-- Step-by-step guides for each provider (Cloudflare, AWS, Stripe, etc.)
-- Auto-inferred permission recommendations from your project code
-- One-click save to 1Password or Bitwarden
-- CLI status checks (op/bw, gh, wrangler) with install instructions
+It reports:
+- whether the password manager's CLI and each target's CLI (`gh`, `wrangler`) are ready
+- configured keys the vault does not hold yet
+- keys in local env files that are **only on this disk**, or differ from the vault
+- env files with values that git tracks, or that `.gitignore` does not cover
+- per destination: whether each secret is there, and whether it is still the value the vault holds (**stale** after the vault changed). shipkey remembers a salted fingerprint of what it last sent in `~/.shipkey/synced.json`; a secret synced from another machine shows as "not known".
+
+### `shipkey set <FIELD> [dir]`
+
+Store one key. The value is typed without echo, or piped in; it is never a command-line argument.
+
+```bash
+shipkey set STRIPE_SECRET_KEY              # asks for it
+pbpaste | shipkey set STRIPE_SECRET_KEY    # or pipe it
+shipkey set MY_KEY --provider Custom -e dev
+```
+
+A field that `shipkey.json` does not list yet is added to it.
+
+> `shipkey setup`, the browser wizard, was removed in 0.4.0: it needed a local web server next to your vault. `scan`, `push`, `set` and `status` cover what it did.
 
 ### `shipkey scan [dir]`
 
@@ -199,11 +219,16 @@ Push local env values to your password manager.
 shipkey push                   # Push prod env (default)
 shipkey push -e dev            # Push dev env
 shipkey push --vault myteam    # Custom vault
+shipkey push --references      # then replace the values on disk by op:// references
 ```
+
+With `--references` (1Password), each pushed value in your env files is replaced by its `op://` reference. Run your commands with `op run --env-file .env -- <command>` and they get the values; the files no longer hold secrets. Only a value equal to the one just stored is replaced, and a reference is never pushed back as a value.
 
 ### `shipkey pull [dir]`
 
-Pull secrets from your password manager and generate local env files.
+Write keys from your password manager into local env files, in plain text.
+
+> **Legacy for keys the gateway serves.** A pulled key is a long-lived secret on disk. For model and media APIs, let agents and local tools call through your [gateway](#keys-for-cloud-agents-gateway-and-issuer) with a short-lived token instead. Keep `pull` for what the gateway cannot serve (database URLs, webhook secrets, …), or use `push --references` and `op run`.
 
 ```bash
 shipkey pull                   # Pull prod env (default)
@@ -240,8 +265,8 @@ shipkey sync -e dev            # Values of the dev environment (default: prod)
 A destination lists field names (`["NPM_TOKEN"]`), or maps the name it uses to a field or an `op://` reference (`{ "CF_TOKEN": "CLOUDFLARE_API_TOKEN" }`).
 
 Supported targets:
-- **GitHub Actions** — sets repository secrets via `gh secret set`
-- **Cloudflare Workers** — sets secrets via `wrangler secret put`
+- **Cloudflare Workers** — sets secrets via `wrangler secret put`. This is also how your gateway's provider keys get from the vault into the gateway Worker: list them under its name.
+- **GitHub Actions** (legacy) — sets repository secrets via `gh secret set`. A stored secret is a long-lived copy; the issuer's CI rules give a workflow short-lived credentials without one. Keep this for secrets the issuer cannot mint.
 
 ### Running unattended (servers)
 
@@ -265,7 +290,16 @@ Configure it under `rotation` in `shipkey.json`:
 
 Order: rotate at the provider → keep the new value in `~/.shipkey/recovery/` (mode 600) until it is saved → save (3 tries; if all fail the recovery file stays and is named) → sync targets → revoke the old value only if every target took the new one. Each step that fails says what state it left: nothing is lost if the command is interrupted after the provider issued the new value.
 
+For a provider with no rotation API (most model and payment APIs), rotate by hand without losing the rest of the procedure:
+
+```bash
+shipkey rotate OPENAI_API_KEY --manual
+```
+
+You make the new key in the provider's dashboard and enter it (not shown, never an argument); shipkey saves it, syncs every target that lists it, and only then tells you to delete the old key, which keeps working until you do. `"rotation": { "OPENAI_API_KEY": { "rotator": "manual" } }` makes that the default for a field.
+
 Rotators:
+- **manual** — you supply the new value; the old one is yours to delete once every target has the new one.
 - **cloudflare** — rolls an API token in place (same id and permissions). `account_id` for account-owned tokens. Rolling needs API Tokens Write; use `admin_field` to name a separate admin token. Cloudflare invalidates the old value at once.
 
 ### `shipkey list [dir]`
