@@ -51,7 +51,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 
 | | |
 |---|---|
-| `POST /grants` | `{"env", "note", "profile"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest; `x-cloud-enroll-code` is a new environment's enrolment code (below). |
+| `POST /grants` | `{"env", "note", "profile"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest, `capability` for a capability (below); `x-cloud-enroll-code` is a new environment's enrolment code (below). |
 | `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
 | `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
@@ -168,6 +168,32 @@ exactly what it gives, and the passkey signs that. The environment key remembers
 renewals that name no profile stay in it, and a request for another profile waits for a new approval. An approval
 for one profile is never one for another, and changing one profile only makes its own environments ask again. A
 request without `profile` from an environment that has none gets the manifest itself, as before.
+
+### Capabilities
+
+A capability is something only some environments need for some tasks (sending mail, writing one zone's DNS): a grant of
+its own next to the environment's grant, so the shared manifest stays small and stable.
+
+```jsonc
+"capabilities": {
+  "email-send": { "mode": "standing", "description": "Send mail from the product domains",
+                  "cloudflare": [{ "scope": "account", "permissions": ["Email Sending Write"] }] },
+  "zone.write": { "mode": "once", "tokenHours": 2, "cloudflare": [{ "scope": "zones", "permissions": ["DNS Write"] }] }
+}
+```
+
+`POST /grants {"env", "capability": "email-send", "note": "why"}` with the environment's key or a live grant token of it
+(a stranger cannot ask for one). It waits for the owner's passkey like any request; the approval page and the mail name
+the capability, its description and exactly what it gives. The claim carries only what the capability's manifest lists.
+
+- `standing`: the approval is remembered for that environment and that capability (`env_caps`) for `renewDays`; its other
+  containers get it by themselves while the capability's manifest is unchanged.
+- `once` (default): only this request, collected within 30 minutes, never renewed.
+
+Approving a capability never touches the environment key, and changing or adding one capability never makes an
+environment ask again for its grant or its other capabilities. Revoking the environment ends its capabilities too.
+`mode` and `description` are not part of the hash: a capability changed from `standing` to `once` keeps existing
+approvals until their window ends.
 
 ### Enrolment codes
 
