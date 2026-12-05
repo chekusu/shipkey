@@ -7,6 +7,8 @@
 // (another region's base URL, another secret name, path rules), is the deployment's own configuration: the PROVIDERS
 // variable (see README.md). Nothing about a particular deployment belongs in this file.
 
+import { parseJwtSigning, type JwtSigning } from "./jwt";
+
 export type Inject =
   | { type: "bearer" }                       // Authorization: Bearer <key>
   | { type: "prefix"; prefix: string }        // Authorization: <prefix> <key>   (fal: "Key")
@@ -33,6 +35,8 @@ export interface Provider {
   allow?: Rule[];
   // These requests are never forwarded (checked before allow): key management, billing, account deletion, ...
   deny?: Rule[];
+  // The secret is a private key: the gateway signs a short-lived JWT with it and injects that instead (jwt.ts).
+  jwt?: JwtSigning;
 }
 
 export const PRESETS: Record<string, Provider> = {
@@ -55,6 +59,15 @@ export const PRESETS: Record<string, Provider> = {
   // RunPod's REST API is api.runpod.io/v2 (v1 at rest.runpod.io is gone); its GraphQL API reads the key from ?api_key=.
   "runpod-rest": { base: "https://api.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }] },
   "runpod-graphql": { base: "https://api.runpod.io", key: "RUNPOD_KEY", inject: [{ type: "bearer" }, { type: "query", name: "api_key" }], queryToken: true },
+  // App Store Connect API: the secret is the .p8 key (or {"kid","iss","key"}); the gateway signs the 20-minute ES256
+  // JWT Apple asks for. Team members and invitations are never reached through it.
+  asc: {
+    base: "https://api.appstoreconnect.apple.com",
+    key: "ASC_PRIVATE_KEY",
+    inject: [{ type: "bearer" }],
+    jwt: { alg: "ES256", aud: "appstoreconnect-v1", ttlSeconds: 1200 },
+    deny: [{ path: "/v1/users" }, { path: "/v1/userInvitations" }]
+  },
   browseruse: {
     base: "https://api.browser-use.com",
     key: "BROWSERUSE_API_KEY",
@@ -114,7 +127,8 @@ function provider(name: string, value: unknown): Provider {
       ? { protocolToken: /^[A-Za-z0-9._-]{1,64}$/.test(String(merged.protocolToken)) ? String(merged.protocolToken) : fail(`${name}: protocolToken must be a subprotocol prefix`) }
       : {}),
     ...(merged.allow !== undefined ? { allow: rules(merged.allow, `${name}.allow`) } : {}),
-    ...(merged.deny !== undefined ? { deny: rules(merged.deny, `${name}.deny`) } : {})
+    ...(merged.deny !== undefined ? { deny: rules(merged.deny, `${name}.deny`) } : {}),
+    ...(merged.jwt !== undefined && merged.jwt !== null ? { jwt: parseJwtSigning(name, merged.jwt) } : {})
   };
 }
 
