@@ -7,6 +7,7 @@
 // providers it may call. The real keys are Worker secrets. See README.md.
 import { coolDown, coolingUntil, parsePools, poolFor, rankMembers, readVerdict, verifyPoolDocument, type Pool, type PoolMember, type Pools, type PoolStore } from "./pools";
 import { configuredRoutes, ruleAllows, type Provider, type Routes } from "./providers";
+import { providerJwt } from "./jwt";
 import { isRevoked, type RevocationSources, type RevocationStore } from "./revocations";
 import { looksLikeGrantToken, parseKeyRules, verifyGrantToken, type GrantClaims, type KeyRule } from "./token";
 import { isUpgrade, offeredProtocols, relay, runtime, type Socket } from "./websocket";
@@ -327,6 +328,12 @@ export default {
     for (let index = 0; index < attempts.length; index++) {
       used = attempts[index];
       key = env[used ? used.secret : provider.key] as string;
+      if (provider.jwt) {
+        try { key = await providerJwt(provider.jwt, key); } catch (err) {
+          console.log(JSON.stringify({ grant: claims.gid, provider: name, error: "jwt_signing_failed", reason: (err as Error)?.message?.slice(0, 100) }));
+          return json(503, { error: "key_not_configured", provider: name, message: "The provider's signing key cannot be read" });
+        }
+      }
       target = upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery)!;
       const started = Date.now();
       const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);

@@ -523,3 +523,53 @@ describe("gateway", () => {
     expect(JSON.parse(lines[0]).error).toBe("TypeError");
   });
 });
+
+describe("providers that take a signed JWT", () => {
+  let pem = "";
+  let verifyKey: CryptoKey;
+  beforeAll(async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+    verifyKey = pair.publicKey;
+  });
+  const decode = (part: string) => JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/")));
+  const sentJwt = (index: number) => new Headers(calls[index].init.headers).get("authorization")!.replace(/^Bearer /, "");
+
+  test("App Store Connect: the gateway signs Apple's ES256 JWT with the key, and reuses it", async () => {
+    const t = await token({ p: ["asc"] });
+    const secret = JSON.stringify({ kid: "KEYID12345", iss: "issuer-uuid", key: pem });
+    expect((await call("/asc/v1/apps", { headers: { authorization: `Bearer ${t}` } }, { ASC_PRIVATE_KEY: secret })).status).toBe(200);
+    await call("/asc/v1/apps?limit=1", { headers: { authorization: `Bearer ${t}` } }, { ASC_PRIVATE_KEY: secret });
+    expect(calls[0].url).toBe("https://api.appstoreconnect.apple.com/v1/apps");
+    const jwt = sentJwt(0);
+    const [head, body, sig] = jwt.split(".");
+    expect(decode(head)).toEqual({ alg: "ES256", kid: "KEYID12345", typ: "JWT" });
+    const claims = decode(body);
+    expect(claims.iss).toBe("issuer-uuid");
+    expect(claims.aud).toBe("appstoreconnect-v1");
+    expect(claims.exp - claims.iat).toBe(1200);
+    const raw = Uint8Array.from(atob(sig.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+    expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, verifyKey, raw, new TextEncoder().encode(`${head}.${body}`))).toBe(true);
+    expect(sentJwt(1)).toBe(jwt);
+    expect(jwt).not.toContain(t);
+  });
+
+  test("the key id and issuer can come from the configuration with a bare PEM; users and invitations stay closed", async () => {
+    const t = await token({ p: ["asc"] });
+    const PROVIDERS = JSON.stringify({ asc: { jwt: { alg: "ES256", aud: "appstoreconnect-v1", kid: "CFGKID", iss: "cfg-issuer" } } });
+    await call("/asc/v1/apps", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS, ASC_PRIVATE_KEY: pem });
+    expect(decode(sentJwt(0).split(".")[0]).kid).toBe("CFGKID");
+    expect((await call("/asc/v1/users", { headers: { authorization: `Bearer ${t}` } }, { PROVIDERS, ASC_PRIVATE_KEY: pem })).status).toBe(403);
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a key it cannot read answers 503 without calling the provider; a bad jwt setting stops the gateway", async () => {
+    const t = await token({ p: ["asc"] });
+    const res = await call("/asc/v1/apps", { headers: { authorization: `Bearer ${t}` } }, { ASC_PRIVATE_KEY: "not a key" });
+    expect(res.status).toBe(503);
+    expect(calls).toHaveLength(0);
+    expect(() => configuredRoutes(JSON.stringify({ asc: { jwt: { alg: "HS256", aud: "x" } } }))).toThrow();
+    expect(() => configuredRoutes(JSON.stringify({ asc: { jwt: { alg: "ES256", aud: "x", ttlSeconds: 99999 } } }))).toThrow();
+  });
+});

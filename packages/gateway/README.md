@@ -109,6 +109,10 @@ changes, or a provider of your own.
 - `key`: the name of the Worker secret that holds the real key.
 - `inject`: how the provider takes the key: `{"type":"bearer"}`, `{"type":"prefix","prefix":"Key"}`,
   `{"type":"header","name":"x-api-key"}`, `{"type":"query","name":"api_key"}`.
+- `jwt`: the secret is a private key, not the key itself: the gateway signs a short-lived JWT with it and injects
+  that, `{"alg":"ES256","aud":"appstoreconnect-v1","ttlSeconds":1200,"kid"?:"…","iss"?:"…"}`. The secret is the
+  PKCS#8 PEM (e.g. Apple's `.p8`), or `{"kid","iss","key"}` when the key id and issuer travel with it. A signed JWT is
+  reused until two minutes before it ends. The `asc` preset (App Store Connect API) uses it with `ASC_PRIVATE_KEY`.
 - `queryToken`: also read the grant token from `?key=` / `?api_key=` (only where the provider's SDKs put it there).
 - `protocolToken`: also read it from a WebSocket subprotocol with this prefix (e.g. `"openai-insecure-api-key."`).
 - `allow` / `deny`: lists of `{ "methods"?: ["GET", …], "path": "/prefix" }`. `deny` wins and ignores case; with
