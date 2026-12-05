@@ -752,6 +752,78 @@ describe("manifest profiles", () => {
   });
 });
 
+describe("capabilities", () => {
+  const SEND = { mode: "standing", description: "Send mail from the product domains", tokenHours: 12, renewDays: 7,
+    cloudflare: [{ scope: "account", permissions: ["Workers Scripts Read"] }] };
+  const ZONE = { mode: "once", tokenHours: 2, renewDays: 1, cloudflare: [{ scope: "zones", permissions: ["Workers Scripts Read"] }] };
+  const withCaps = (send: unknown = SEND) => ({ ...MANIFEST, capabilities: { "email-send": send, "zone.write": ZONE } });
+  const askCap = (name: string, capability: string, headers: Record<string, string>) =>
+    call("POST", "/grants", { body: { env: name, capability }, headers });
+
+  test("only a known environment asks; a stranger, an unknown name or a profile with it is refused", async () => {
+    manifest = withCaps();
+    expect((await askCap("new-env", "email-send", {})).data.error).toBe("capability_needs_grant");
+    const { envKey } = await approved("dev-env");
+    expect((await askCap("dev-env", "nope", { "x-cloud-env-key": envKey })).status).toBe(400);
+    const both = await call("POST", "/grants", { body: { env: "dev-env", capability: "email-send", profile: "x" }, headers: { "x-cloud-env-key": envKey } });
+    expect(both.status).toBe(400);
+  });
+
+  test("a standing capability waits for one approval, then the environment's other containers get it by themselves", async () => {
+    manifest = withCaps();
+    const { envKey } = await approved("dev-env");
+    calls.length = 0;
+    const asked = await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey });
+    expect(asked.data).toMatchObject({ status: "pending", profile: "cap:email-send" });
+    expect(mails().length).toBe(1);
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data.capability).toMatchObject({ name: "email-send", mode: "standing", description: "Send mail from the product domains" });
+    const done = await approve(asked);
+    expect(done.status).toBe(200);
+    expect(done.data.envKeyValue).toBeUndefined();
+    const got = await collect(asked);
+    expect(got.data).toMatchObject({ status: "issued", profile: "cap:email-send" });
+    expect(got.data.cloudflareToken).toBeTruthy();
+    expect(got.data.gatewayToken).toBeFalsy();
+    // Another container: approved at once with the environment key.
+    const next = await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey });
+    expect(next.data.status).toBe("approved");
+    // The environment's own grant still renews with its key, in the plain manifest.
+    const plain = await ask("dev-env", { "x-cloud-env-key": envKey });
+    expect(plain.data).toMatchObject({ status: "approved", profile: null });
+  });
+
+  test("changing a capability makes only that capability ask again; the grant and the other capabilities stay", async () => {
+    manifest = withCaps();
+    const { envKey } = await approved("dev-env");
+    await approve(await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey }));
+    manifest = withCaps({ ...SEND, cloudflare: [{ scope: "account", permissions: ["Workers Scripts Read", "Renamed Group"] }] });
+    expect((await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey })).data.status).toBe("pending");
+    expect((await ask("dev-env", { "x-cloud-env-key": envKey })).data.status).toBe("approved");
+  });
+
+  test("a once capability is never approved by itself and is not renewed with its token", async () => {
+    manifest = withCaps();
+    const { envKey } = await approved("dev-env");
+    const asked = await askCap("dev-env", "zone.write", { "x-cloud-env-key": envKey });
+    await approve(asked);
+    const got = await collect(asked);
+    expect(got.data.status).toBe("issued");
+    expect((await askCap("dev-env", "zone.write", { "x-cloud-env-key": envKey })).data.status).toBe("pending");
+    const renew = await askCap("dev-env", "zone.write", { "x-cloud-grant-token": got.data.token });
+    expect(renew.data.status).toBe("pending");
+  });
+
+  test("revoking the environment ends its standing capabilities", async () => {
+    manifest = withCaps();
+    const { asked: first, envKey } = await approved("dev-env");
+    await approve(await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey }));
+    expect((await revoke(first.data.id)).status).toBe(200);
+    const rows = await db.prepare("SELECT COUNT(*) AS n FROM env_caps").first<{ n: number }>();
+    expect(rows!.n).toBe(0);
+  });
+});
+
 describe("enrolment codes", () => {
   const code = async (body: Record<string, unknown> = {}, signer = owner) => {
     const options = await call("POST", "/admin/enroll/options", { body });

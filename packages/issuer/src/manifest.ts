@@ -15,7 +15,16 @@
 //                        "previous": [{ "version": 1, "until": "2027-01-10" }],   // older ones, to open old data until a date
 //                        "scope": "env" }] }                                // "env": each environment gets its own key
 //   "profiles": { "browser": { ...a whole manifest... } }  // what a request with {"profile": "browser"} is for
+//   "capabilities": { "email-send": {                      // what a request with {"capability": "email-send"} adds
+//       "mode": "standing",                                 // standing: approved once per environment, renews with it;
+//                                                           // once: this grant only, no renewal
+//       "description": "Send mail from the product domains", // shown on the approval page and in the mail
+//       ...a whole manifest... } }
 // }
+//
+// A capability is a grant of its own next to the environment's grant: asking for one needs the environment's key or a
+// live grant token of it, the approval is per environment and per capability, and its hash is its own. Adding or
+// changing one capability never makes an environment ask again for its grant or its other capabilities.
 
 import { sha256b64 } from "./crypto";
 
@@ -171,6 +180,10 @@ export function normalizeManifest(input: unknown): Manifest {
 }
 
 export const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,40}$/;
+export const CAPABILITY_NAME = /^[a-z0-9][a-z0-9.-]{0,40}$/;
+// The profile a capability grant is recorded under (grants.profile): "cap:<name>". PROFILE_NAME never matches it.
+export const CAP_PREFIX = "cap:";
+export type CapabilityMode = "standing" | "once";
 
 function manifestObject(input: unknown): Record<string, any> {
   let m = input;
@@ -191,10 +204,41 @@ export function profileNames(input: unknown): string[] {
   return names.sort();
 }
 
-// The manifest of a profile: "" is the manifest itself; a name, the whole manifest under profiles.<name> (nothing is
+function capabilityObject(input: unknown, name: string): Record<string, any> {
+  const o = manifestObject(input);
+  if (!CAPABILITY_NAME.test(name) || !capabilityNames(o).includes(name)) throw new ProfileError(`manifest: no capability "${name.slice(0, 41)}"`);
+  const cap = o.capabilities[name];
+  if (!cap || typeof cap !== "object" || Array.isArray(cap)) fail(`capabilities.${name} must be an object`);
+  if (cap.profiles !== undefined || cap.capabilities !== undefined) fail(`capabilities.${name} cannot have profiles or capabilities of its own`);
+  if (cap.mode !== undefined && cap.mode !== "standing" && cap.mode !== "once") fail(`capabilities.${name}.mode must be standing or once`);
+  if (cap.description !== undefined && typeof cap.description !== "string") fail(`capabilities.${name}.description must be text`);
+  return cap;
+}
+
+// The capabilities a manifest names.
+export function capabilityNames(input: unknown): string[] {
+  const caps = manifestObject(input).capabilities;
+  if (caps === undefined || caps === null) return [];
+  if (typeof caps !== "object" || Array.isArray(caps)) fail("capabilities must be an object");
+  const list = Object.keys(caps);
+  for (const name of list) if (!CAPABILITY_NAME.test(name)) fail(`capabilities: "${name}" is not a capability name`);
+  return list.sort();
+}
+
+// How a capability is approved and what the approval page says about it.
+export function capabilityInfo(input: unknown, name: string): { name: string; mode: CapabilityMode; description: string } {
+  const cap = capabilityObject(input, name);
+  return { name, mode: cap.mode ?? "once", description: String(cap.description ?? "").slice(0, 200) };
+}
+
+// The manifest of a profile: "" is the manifest itself; "cap:<name>" a capability (without its mode and description); a name, the whole manifest under profiles.<name> (nothing is
 // inherited, so what a profile gives is all in one place).
 export function profileManifest(input: unknown, profile = ""): Manifest {
   if (!profile) return normalizeManifest(input);
+  if (profile.startsWith(CAP_PREFIX)) {
+    const { mode: _mode, description: _description, ...rest } = capabilityObject(input, profile.slice(CAP_PREFIX.length));
+    return normalizeManifest(rest);
+  }
   const o = manifestObject(input);
   if (!PROFILE_NAME.test(profile) || !profileNames(o).includes(profile)) throw new ProfileError(`manifest: no profile "${profile.slice(0, 41)}"`);
   if (o.profiles[profile]?.profiles !== undefined) fail(`profiles.${profile} cannot have profiles of its own`);

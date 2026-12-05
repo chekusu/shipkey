@@ -33,7 +33,7 @@ import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
-import { profileManifest, profileNames } from "./manifest";
+import { capabilityInfo, capabilityNames, profileManifest, profileNames } from "./manifest";
 import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
@@ -243,6 +243,8 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     db: env.DB,
     manifest: (profile) => profileManifest(env.GRANT_MANIFEST, profile),
     profiles: () => profileNames(env.GRANT_MANIFEST),
+    capabilities: () => capabilityNames(env.GRANT_MANIFEST),
+    capability: (name) => capabilityInfo(env.GRANT_MANIFEST, name),
     anonymousRequests: env.ANONYMOUS_REQUESTS !== "false",
     approvers: parseApprovers(env.APPROVERS),
     rpId: env.RP_ID,

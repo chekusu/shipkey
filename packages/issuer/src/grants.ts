@@ -27,7 +27,7 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { type Manifest, ManifestError, manifestHash, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
+import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type Manifest, ManifestError, manifestHash, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
@@ -44,6 +44,8 @@ export interface IssuerConfig {
   db: D1Database;
   manifest: (profile?: string) => Manifest;   // "" or none: the manifest itself; throws ManifestError when broken, ProfileError for an unknown profile
   profiles?: () => string[];           // the manifest's profile names
+  capabilities?: () => string[];       // the manifest's capability names
+  capability?: (name: string) => { name: string; mode: CapabilityMode; description: string };   // throws like manifest()
   approvers: Approver[];
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
@@ -95,6 +97,8 @@ const CODE_TRIES = 5;
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+// How long an approved "once" capability waits to be collected.
+const CAPABILITY_CLAIM_MS = 30 * 60_000;
 export type Action = "approve" | "reject" | "revoke" | "list" | "enroll";
 export const ACTIONS: Action[] = ["approve", "reject", "revoke"];
 // The list of grants is behind a passkey too: it names every environment. Its challenge is bound to no grant.
@@ -202,6 +206,10 @@ export class Issuer {
     }
   }
 
+  private capabilityView(name: string) {
+    try { return this.config.capability?.(name) ?? { name, mode: "once", description: "" }; } catch { return { name, mode: null, description: "" }; }
+  }
+
   view(row: GrantRow) {
     const parts = row.parts ? JSON.parse(row.parts) : {};
     const now = this.now();
@@ -209,6 +217,7 @@ export class Issuer {
       id: row.id,
       env: row.env,
       profile: row.profile || null,
+      capability: row.profile.startsWith(CAP_PREFIX) ? this.capabilityView(row.profile.slice(CAP_PREFIX.length)) : null,
       enrolled: Boolean(row.enrolled),
       anonymous: Boolean(row.anonymous),
       requestedEnv: row.requested_env,
@@ -312,7 +321,7 @@ export class Issuer {
     throw new HttpError(409, "env_names_exhausted", "No free environment name");
   }
 
-  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
+  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
     const requestedEnv = normalizeEnvName(body?.env);
     const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
     const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
@@ -328,6 +337,18 @@ export class Issuer {
     const token = keyEnv ? "" : grantToken(request);
     const tokenGrant = token ? await this.grantFor(token) : null;
     const anonymous = !keyEnv && tokenGrant?.env !== requestedEnv;
+    // A capability (manifest.ts): a grant of its own next to the environment's, asked for by an environment that is
+    // already known: its key, or a live grant token of it. Never by a stranger, so a capability never names a new one.
+    const capName = body?.capability === undefined || body?.capability === null || body?.capability === "" ? null : String(body.capability);
+    let capMode: CapabilityMode = "once";
+    if (capName !== null) {
+      if (!(CAPABILITY_NAME.test(capName) && (this.config.capabilities?.() ?? []).includes(capName))) {
+        throw new HttpError(400, "unknown_capability", "The grant manifest has no such capability");
+      }
+      if (asked !== null) throw new HttpError(400, "capability_and_profile", "Ask for a profile or a capability, not both");
+      if (anonymous) throw new HttpError(403, "capability_needs_grant", "Ask for a capability with this environment's key or a live grant token of it");
+      capMode = this.config.capability?.(capName).mode ?? "once";
+    }
     const env = keyEnv ?? (anonymous ? await this.freeEnvName(requestedEnv) : requestedEnv);
     const id = `cg-${randomHex(10)}`;
     // A new environment may come with an enrolment code its owner made on the approval page: its request then waits
@@ -346,7 +367,8 @@ export class Issuer {
     }
     // The profile: the one asked for, else the one this environment was approved for, else the manifest itself. An
     // environment approved for one profile that asks for another waits for a new approval.
-    const profile = asked ?? enrolled?.profile ?? keyRow?.profile ?? (!anonymous && tokenGrant ? tokenGrant.profile : "") ?? "";
+    const profile = capName !== null ? CAP_PREFIX + capName
+      : asked ?? enrolled?.profile ?? keyRow?.profile ?? (!anonymous && tokenGrant && !tokenGrant.profile.startsWith(CAP_PREFIX) ? tokenGrant.profile : "") ?? "";
     const manifest = this.manifest(profile);
     const hash = await manifestHash(manifest, profile);
     const now = this.now();
@@ -368,8 +390,20 @@ export class Issuer {
       throw new HttpError(429, "too_many_live_grants", "This environment holds too many live grants; wait for some to expire");
     };
 
+    // A standing capability this environment was approved for: approved again by itself inside its window, while the
+    // capability's manifest is the approved one (a new container asks once, like for its grant).
+    if (capName !== null) {
+      const { meta } = await this.db.prepare(
+        `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
+           env_key, renewed_from, approved_by, approved_at, renew_until, profile)
+         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, 'env-cap', c.approved_by, ?, c.renew_until, ?
+         FROM env_caps c WHERE c.env = ? AND c.cap = ? AND c.cap_hash = ? AND c.renew_until > ? AND ${liveLimit}`
+      ).bind(id, env, note, hash, claimHash, code, from, now, now, profile, env, capName, hash, now, env, now, this.maxLiveGrants).run();
+      if (meta.changes === 1) return done();
+      await tooManyLive();
+    }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
-    if (keyEnv) {
+    if (keyEnv && capName === null) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -382,7 +416,8 @@ export class Issuer {
     // A running container: the current grant's token, same environment and manifest, inside the approved window.
     // One renewal per grant: the container that holds a grant renews it once, shortly before it expires. A second
     // renewal of the same grant means its token is in use somewhere else too (or a retry), and is refused loudly.
-    if (tokenGrant && !anonymous) {
+    // A capability for this grant only ("once") is never renewed.
+    if (tokenGrant && !anonymous && !(capName !== null && capMode === "once")) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -409,12 +444,12 @@ export class Issuer {
       `SELECT
          SUM(CASE WHEN status = 'pending' AND (anonymous = 0 OR enrolled = 1) THEN 1 ELSE 0 END) AS known,
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? THEN 1 ELSE 0 END) AS same_env,
-         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND notified IN ('sent', 'pushed') THEN 1 ELSE 0 END) AS same_env_mailed,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND profile = ? AND notified IN ('sent', 'pushed') THEN 1 ELSE 0 END) AS same_env_mailed,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 THEN 1 ELSE 0 END) AS strangers,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
          SUM(CASE WHEN anonymous = 1 AND enrolled = 0 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
        FROM grants WHERE status = 'pending' OR created_at > ?`
-    ).bind(env, env, from, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
+    ).bind(env, env, profile, from, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
     const stranger = anonymous && !enrolled;
     const full = stranger
       ? (counts?.strangers ?? 0) >= MAX_ANONYMOUS_PENDING || (counts?.last_hour ?? 0) >= ANONYMOUS_PER_HOUR
@@ -427,13 +462,14 @@ export class Issuer {
     await this.db.prepare(
       `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled)
        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv ? "presented" : null, profile, enrolled ? 1 : 0).run();
+    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv && capName === null ? "presented" : null, profile, enrolled ? 1 : 0).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from,
-      reason: enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
+      reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
+        : enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
     if (this.config.push && !notified.startsWith("not_sent")) {
@@ -776,6 +812,7 @@ export class Issuer {
     if ((await manifestHash(manifest, row.profile)) !== row.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
     }
+    if (row.profile.startsWith(CAP_PREFIX)) return this.approveCapability(row, manifest, by);
     const now = this.now();
     const renewUntil = now + manifest.renewDays * DAY;
     // The environment key: kept when the request came with the current one, otherwise a new one, shown once here.
@@ -808,6 +845,30 @@ export class Issuer {
     return { ...this.view(await this.row(row.id)), ...(envKey ? { envKeyValue: envKey } : {}) };
   }
 
+  // A capability touches neither the environment key nor the environment's own approval. "standing": remembered for
+  // the environment (env_caps) until its renewal window ends, so its other containers get it by themselves; "once":
+  // only this request, collected within CAPABILITY_CLAIM_MS, never renewed.
+  private async approveCapability(row: GrantRow, manifest: Manifest, by: string) {
+    const name = row.profile.slice(CAP_PREFIX.length);
+    let mode: CapabilityMode;
+    try { mode = this.config.capability?.(name).mode ?? "once"; } catch { throw new HttpError(409, "manifest_changed", "This capability is no longer in the grant manifest; ask again"); }
+    const now = this.now();
+    const renewUntil = mode === "standing" ? now + manifest.renewDays * DAY : now + CAPABILITY_CLAIM_MS;
+    const [updated] = await this.db.batch([
+      this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = NULL WHERE id = ? AND status = 'pending'")
+        .bind(by, now, renewUntil, row.id),
+      this.db.prepare(
+        `INSERT INTO env_caps (env, cap, cap_hash, renew_until, approved_by, approved_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE ? = 1 AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
+         ON CONFLICT (env, cap) DO UPDATE SET cap_hash = excluded.cap_hash, renew_until = excluded.renew_until,
+           approved_by = excluded.approved_by, approved_at = excluded.approved_at`
+      ).bind(row.env, name, row.manifest_hash, renewUntil, by, now, mode === "standing" ? 1 : 0, row.id, now)
+    ]);
+    if (updated.meta.changes !== 1) throw new HttpError(409, "grant_not_pending", "This grant is no longer waiting");
+    console.log(JSON.stringify({ event: "capability_approved", grant: row.id, env: row.env, capability: name, mode, by }));
+    return this.view(await this.row(row.id));
+  }
+
   // Revoking ends every live grant of the environment at once (grant tokens stop working, the gateway refuses their
   // gateway tokens within its refresh time) and drops the environment key, so it has to be approved again.
   private async revoke(env: string, by: string) {
@@ -821,6 +882,7 @@ export class Issuer {
       // before" on the approval page: they end too, so the environment starts over as a new one.
       this.db.prepare("UPDATE grants SET status = 'rejected', ended_at = ?, ended_by = ? WHERE env = ? AND status = 'pending'").bind(now, by, env),
       this.db.prepare("DELETE FROM env_keys WHERE env = ?").bind(env),
+      this.db.prepare("DELETE FROM env_caps WHERE env = ?").bind(env),
       // Its own seal keys (scope "env") change: whatever held the old ones, or takes this name next, cannot derive
       // the new ones, and a grant being collected right now loses the race above before it is handed out.
       this.db.prepare(
