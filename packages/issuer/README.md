@@ -205,6 +205,18 @@ lead with them, before the agent's reason and the technical detail: the mail's s
 the page a red capability's detail is folded and must be opened before the approve button works. None of the three is
 part of the hash: rewording them, or rating a capability, asks nobody again.
 
+A `green` standing capability is kept by use: each time the environment uses it (its own grant is collected, or the
+environment's grant that carries it), its window moves to a full `renewDays` from then, up to 90 days after the approval
+that gave it. Yellow and red capabilities keep the window they were approved with.
+
+#### Weekly digest
+
+On Mondays, the first scheduled run at or after 00:00 UTC (09:00 in Tokyo) mails the owner one look back over the last 7
+days: approvals by tier and by approver, requests that waited and how they ended (rejected, lapsed, still waiting),
+grants that renewed by themselves, the busiest environments, the standing capabilities held and which end within a week.
+It goes out once a week (table `digests`); a failed send is tried again by the next run. Usage of what was granted
+(gateway calls, mail sent) is not known to the issuer, and the digest says so.
+
 #### Chosen on the approval page
 
 The standing capabilities are also what the owner picks for an environment when approving its grant, so each
