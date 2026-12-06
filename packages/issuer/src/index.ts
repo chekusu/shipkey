@@ -550,6 +550,12 @@ export default {
     } catch (err) {
       console.error(`issuer: CI sweep skipped: ${(err as Error).message}`);
     }
+    try {
+      const digest = await issuer.digest();
+      if (digest !== "not_due" && digest !== "already_sent") console.log(JSON.stringify({ event: "weekly_digest", result: digest }));
+    } catch (err) {
+      console.error(`issuer: weekly digest skipped: ${(err as Error).message}`);
+    }
     for (const [what, ids] of Object.entries(pending)) if (ids.length) console.error(`issuer: ${what}: ${ids.join(", ")}`);
   }
 };

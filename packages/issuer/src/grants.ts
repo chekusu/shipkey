@@ -15,6 +15,7 @@
 // Every state change is one conditional SQL statement (or one batch), so two requests racing each other (a renewal
 // and a revocation, two claims) cannot both win.
 
+import { sendDigest } from "./digest";
 import {
   type SigningKey,
   jwkOf,
@@ -97,6 +98,8 @@ const CODE_TRIES = 5;
 const CHALLENGE_TTL_MS = 5 * 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+// The longest a green capability is kept by use alone after one approval (keepGreen).
+const GREEN_MAX_MS = 90 * DAY;
 // How long an approved "once" capability waits to be collected.
 const CAPABILITY_CLAIM_MS = 30 * 60_000;
 // The most standing capabilities one request may name, or one approval may tick.
@@ -274,6 +277,26 @@ export class Issuer {
       else changed.push(row.cap);
     }
     return { held, changed: changed.sort() };
+  }
+
+  // A green standing capability (read-only or undone easily) stays held while it is used: each use moves its window to
+  // a full renewDays from now, up to GREEN_MAX_MS after the approval, so it never asks again for as long as an
+  // environment works with it, and still ends some weeks after anyone last looked. Yellow and red ones keep the window
+  // they were approved with.
+  private async keepGreen(env: string, names: string[]): Promise<void> {
+    const now = this.now();
+    for (const name of names) {
+      let renewDays: number;
+      try {
+        if ((this.config.capability?.(name).tier ?? "red") !== "green") continue;
+        renewDays = this.config.manifest(CAP_PREFIX + name).renewDays;
+      } catch {
+        continue;
+      }
+      await this.db.prepare(
+        "UPDATE env_caps SET renew_until = MAX(renew_until, MIN(?, approved_at + ?)) WHERE env = ? AND cap = ? AND renew_until > ?"
+      ).bind(now + renewDays * DAY, GREEN_MAX_MS, env, name, now).run();
+    }
   }
 
   // What a grant gives: its manifest, with the standing capabilities in `caps` ({name: hash}) folded in while each is
@@ -507,7 +530,10 @@ export class Issuer {
          SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, 'env-cap', c.approved_by, ?, c.renew_until, ?
          FROM env_caps c WHERE c.env = ? AND c.cap = ? AND c.cap_hash = ? AND c.renew_until > ? AND ${liveLimit}`
       ).bind(id, env, note, hash, claimHash, code, from, now, now, profile, env, capName, hash, now, env, now, this.maxLiveGrants).run();
-      if (meta.changes === 1) return done();
+      if (meta.changes === 1) {
+        await this.keepGreen(env, [capName]);
+        return done();
+      }
       await tooManyLive();
     }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
@@ -626,6 +652,7 @@ export class Issuer {
     if (!row.profile.startsWith(CAP_PREFIX)) {
       const caps = await this.envCaps(row.env);
       folded = caps.held;
+      await this.keepGreen(row.env, Object.keys(folded));
       manifest = await this.effective(manifest, folded);
       if (Object.keys(folded).length || caps.changed.length) parts.capabilities = { held: Object.keys(folded).sort(), changed: caps.changed };
     }
@@ -1110,6 +1137,21 @@ export class Issuer {
 
   // Writes the revoked ids to the store, when the deployment has one: after every revocation and on every scheduled
   // run. false when the write failed (the next run writes again).
+  // The weekly digest (digest.ts), when one is due and not sent yet this week.
+  digest(): Promise<string> {
+    return sendDigest({
+      db: this.db, mailer: this.config.mailer ?? null, now: this.now(), approveUrl: this.config.approveUrl ?? null, fetchImpl: this.fetchImpl,
+      cap: (name) => {
+        try {
+          const info = this.config.capability?.(name);
+          return info ? { name, tier: info.tier ?? "red", effect: info.effect ?? "" } : null;
+        } catch {
+          return null;   // no longer in the manifest
+        }
+      }
+    });
+  }
+
   publishRevoked(): Promise<boolean> {
     return publishRevoked(this.config.revoked, () => this.revokedIds(), this.now(), "issuer");
   }

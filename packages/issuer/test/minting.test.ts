@@ -923,6 +923,28 @@ describe("standing capabilities chosen on the approval page", () => {
     expect(renew.data.status).toBe("pending");
   });
 
+  test("a green capability stays held while it is used, up to 90 days after its approval; others keep their window", async () => {
+    manifest = withParts();
+    const first = await approveWith(await askWith("dev-env", []), ["haya", "mail"]);
+    const envKey = first.data.envKeyValue;
+    const until = async () => Object.fromEntries((await db.prepare("SELECT cap, renew_until FROM env_caps").all<any>()).results.map((r: any) => [r.cap, r.renew_until]));
+    const before = await until();
+    const start = now;
+    now += 3 * 86_400_000;
+    expect((await collect(await ask("dev-env", { "x-cloud-env-key": envKey }))).data.status).toBe("issued");
+    const after = await until();
+    expect(after.haya).toBeGreaterThan(before.haya);
+    expect(after.mail).toBe(before.mail);
+    // Used every few days, it is still capped at 90 days after the approval.
+    for (let i = 0; i < 40; i++) {
+      now += 3 * 86_400_000;
+      if ((await until()).haya <= now) break;
+      await db.prepare("UPDATE env_keys SET renew_until = ?").bind(now + 86_400_000).run();
+      await collect(await ask("dev-env", { "x-cloud-env-key": envKey }));
+    }
+    expect((await until()).haya).toBeLessThanOrEqual(start + 90 * 86_400_000);
+  });
+
   test("a capability's own request takes no list, and an unknown or once capability cannot be ticked", async () => {
     manifest = withParts();
     const asked = await askWith("dev-env", []);
@@ -1045,5 +1067,43 @@ describe("enrolment codes", () => {
     expect((await call("POST", "/grants", { body: { env: "known-env" }, headers: { "x-cloud-env-key": envKey }, ...closed })).status).toBe(201);
     const made = await code();
     expect((await call("POST", "/grants", { body: { env: "new-env" }, headers: { "x-cloud-enroll-code": made.data.code }, ...closed })).status).toBe(201);
+  });
+});
+
+describe("weekly digest", () => {
+  const MONDAY = Date.UTC(2026, 11, 7, 0, 20);   // 09:20 in Tokyo
+  const digests = () => mails().filter((s) => s.startsWith("Grants "));
+
+  test("on Monday morning one mail looks back over the week; a second run, or another day, sends nothing", async () => {
+    now = MONDAY - 2 * 86_400_000;
+    const { envKey } = await approved("dev-env");
+    await call("POST", "/grants", { body: { env: "dev-env" }, headers: { "x-cloud-env-key": envKey } });
+    await call("POST", "/grants", { body: { env: "other-env" } });
+    now = MONDAY - 3_600_000;   // Sunday night in UTC, Monday morning has not come yet
+    await worker.scheduled({}, env());
+    expect(digests()).toEqual([]);
+    now = MONDAY;
+    await worker.scheduled({}, env());
+    await worker.scheduled({}, env());
+    expect(digests()).toEqual(["Grants 2026-11-30 – 2026-12-07: 1 approved (0 red)"]);
+    const mail = calls.find((c) => String(c.body?.subject).startsWith("Grants "))!.body;
+    expect(mail.text).toContain("Renewed by themselves");
+    expect(mail.text).toContain("2: rejected 0, lapsed unanswered 1, still waiting 0");
+    expect(mail.text).toContain("Usage");
+    now = MONDAY + 86_400_000;
+    await worker.scheduled({}, env());
+    expect(digests()).toHaveLength(1);
+  });
+
+  test("a failed send is tried again by the next run", async () => {
+    now = MONDAY;
+    const fetchBefore = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/email/sending/send") ? new Response("down", { status: 500 }) : fetchBefore(input, init)) as typeof fetch;
+    await worker.scheduled({}, env());
+    globalThis.fetch = fetchBefore;
+    calls.length = 0;
+    await worker.scheduled({}, env());
+    expect(digests()).toHaveLength(1);
   });
 });
