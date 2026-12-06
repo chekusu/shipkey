@@ -530,10 +530,7 @@ export class Issuer {
          SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, 'env-cap', c.approved_by, ?, c.renew_until, ?
          FROM env_caps c WHERE c.env = ? AND c.cap = ? AND c.cap_hash = ? AND c.renew_until > ? AND ${liveLimit}`
       ).bind(id, env, note, hash, claimHash, code, from, now, now, profile, env, capName, hash, now, env, now, this.maxLiveGrants).run();
-      if (meta.changes === 1) {
-        await this.keepGreen(env, [capName]);
-        return done();
-      }
+      if (meta.changes === 1) return done();
       await tooManyLive();
     }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
@@ -655,6 +652,9 @@ export class Issuer {
       await this.keepGreen(row.env, Object.keys(folded));
       manifest = await this.effective(manifest, folded);
       if (Object.keys(folded).length || caps.changed.length) parts.capabilities = { held: Object.keys(folded).sort(), changed: caps.changed };
+    } else {
+      // A capability's own grant, collected: that is a use of it.
+      await this.keepGreen(row.env, [row.profile.slice(CAP_PREFIX.length)]);
     }
     const expiresAt = now + manifest.tokenHours * HOUR;
     const exp = Math.floor(expiresAt / 1000);

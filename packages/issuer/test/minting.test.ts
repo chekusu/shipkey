@@ -935,6 +935,12 @@ describe("standing capabilities chosen on the approval page", () => {
     const after = await until();
     expect(after.haya).toBeGreaterThan(before.haya);
     expect(after.mail).toBe(before.mail);
+    // Collecting the capability's own grant is a use too; asking for it without collecting is not.
+    now += 86_400_000;
+    const own = await call("POST", "/grants", { body: { env: "dev-env", capability: "haya" }, headers: { "x-cloud-env-key": envKey } });
+    expect((await until()).haya).toBe(after.haya);
+    expect((await collect(own)).data.status).toBe("issued");
+    expect((await until()).haya).toBeGreaterThan(after.haya);
     // Used every few days, it is still capped at 90 days after the approval.
     for (let i = 0; i < 40; i++) {
       now += 3 * 86_400_000;
@@ -1093,6 +1099,16 @@ describe("weekly digest", () => {
     now = MONDAY + 86_400_000;
     await worker.scheduled({}, env());
     expect(digests()).toHaveLength(1);
+  });
+
+  test("an approval is counted in the week it was given, whenever it was asked", async () => {
+    now = MONDAY - 86_400_000;
+    const { asked } = await approved("late-env");
+    // Asked nine days ago, approved yesterday.
+    await db.prepare("UPDATE grants SET created_at = ? WHERE id = ?").bind(MONDAY - 9 * 86_400_000, asked.data.id).run();
+    now = MONDAY;
+    await worker.scheduled({}, env());
+    expect(digests()).toEqual(["Grants 2026-11-30 – 2026-12-07: 1 approved (0 red)"]);
   });
 
   test("a failed send is tried again by the next run", async () => {

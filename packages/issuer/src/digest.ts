@@ -48,7 +48,11 @@ export async function collectDigest(db: D1Database, now: number, cap: (name: str
      WHERE created_at >= ? AND created_at < ?`
   ).bind(from, now).all<Row>()).results;
   const waited = rows.filter((r) => r.notified !== null && r.notified !== undefined);
-  const passkey = waited.filter((r) => typeof r.approved_by === "string" && r.approved_by.startsWith("passkey:") && r.approved_at !== null);
+  // Approvals by when they were given, so a request asked last week and approved this week is counted this week.
+  const passkey = (await db.prepare(
+    `SELECT env, profile, approved_by FROM grants
+     WHERE approved_at >= ? AND approved_at < ? AND approved_by LIKE 'passkey:%' AND notified IS NOT NULL`
+  ).bind(from, now).all<Row>()).results;
   const tierOf = (profile: string): CapabilityTier | "grant" => {
     if (!profile.startsWith("cap:")) return "grant";
     return cap(profile.slice(4))?.tier ?? "red";
@@ -61,7 +65,11 @@ export async function collectDigest(db: D1Database, now: number, cap: (name: str
   for (const r of waited) {
     const e = envs.get(r.env) ?? { asked: 0, approved: 0 };
     e.asked++;
-    if (passkey.includes(r)) e.approved++;
+    envs.set(r.env, e);
+  }
+  for (const r of passkey) {
+    const e = envs.get(r.env) ?? { asked: 0, approved: 0 };
+    e.approved++;
     envs.set(r.env, e);
   }
   const pending = await db.prepare("SELECT COUNT(*) AS n FROM grants WHERE status = 'pending'").first<Row>();
@@ -145,9 +153,9 @@ export async function sendDigest(args: {
   const claimed = await args.db.prepare("INSERT INTO digests (week, sent_at, result) VALUES (?, ?, 'sending') ON CONFLICT (week) DO NOTHING")
     .bind(week, args.now).run();
   if (!claimed.meta.changes) return "already_sent";
-  const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale);
   let result: string;
   try {
+    const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale);
     const res = await (args.fetchImpl ?? fetch)(`${args.mailer.api}/accounts/${args.mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${args.mailer.token}`, "content-type": "application/json; charset=utf-8" },
@@ -156,7 +164,8 @@ export async function sendDigest(args: {
       signal: AbortSignal.timeout(15_000)
     });
     result = res.ok ? "sent" : `failed_${res.status}`;
-  } catch {
+  } catch (err) {
+    console.error(`issuer: weekly digest failed: ${(err as Error).message}`);
     result = "failed";
   }
   // A failed send gives the week back, so the next run tries again.
