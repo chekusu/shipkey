@@ -864,12 +864,20 @@ export class Issuer {
     if (row.status !== "pending") throw new HttpError(409, "grant_not_pending", `This grant is already ${row.status}`);
     const why = whyText(body?.why);
     if (!why) throw new HttpError(400, "why_required", "Say why this environment needs the grant");
-    await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending'").bind(why, id).run();
-    const mailed = (row.notified === "sent" || row.notified === "pushed") && !row.why;
+    // Only the call that gives the first reason may mail again: the conditional update decides it atomically, so two
+    // calls at once cannot both send. A later reason only replaces the text the page and the app show.
+    const first = await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending' AND why IS NULL RETURNING id")
+      .bind(why, id).first<{ id: string }>();
+    if (!first) await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending'").bind(why, id).run();
+    const mailed = Boolean(first) && (row.notified === "sent" || row.notified === "pushed");
     if (mailed) {
+      const capName = row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null;
+      let described: string | undefined;
+      try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
       let notified = await sendNotice(this.config.mailer ?? null, {
         id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, again: true,
-        reason: row.profile.startsWith(CAP_PREFIX) ? `it asks for the capability ${row.profile.slice(CAP_PREFIX.length)}` : "its approval window is over or the manifest changed"
+        reason: capName !== null ? `it asks for the capability ${capName}${described ? ` (${described})` : ""}`
+          : row.enrolled ? ENROLLED_REASON : row.env_key ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
       }, this.config.approveUrl ?? null, this.fetchImpl);
       if (this.config.push) {
         const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: why });
