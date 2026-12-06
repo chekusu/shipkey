@@ -904,6 +904,20 @@ describe("standing capabilities chosen on the approval page", () => {
     expect(await caps()).toEqual([]);
   });
 
+  test("a standing capability's own grant stops renewing once it is unticked", async () => {
+    manifest = withParts();
+    const first = await approveWith(await askWith("dev-env", []), ["mail"]);
+    const envKey = first.data.envKeyValue;
+    const cap = await call("POST", "/grants", { body: { env: "dev-env", capability: "mail" }, headers: { "x-cloud-env-key": envKey } });
+    expect(cap.data.status).toBe("approved");
+    const held = await collect(cap);
+    expect(held.data.status).toBe("issued");
+    await db.prepare("UPDATE env_keys SET manifest_hash = 'old'").run();
+    expect((await approveWith(await ask("dev-env", { "x-cloud-env-key": envKey }), [])).status).toBe(200);
+    const renew = await call("POST", "/grants", { body: { env: "dev-env", capability: "mail" }, headers: { "x-cloud-grant-token": held.data.token } });
+    expect(renew.data.status).toBe("pending");
+  });
+
   test("a capability's own request takes no list, and an unknown or once capability cannot be ticked", async () => {
     manifest = withParts();
     const asked = await askWith("dev-env", []);

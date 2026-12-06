@@ -492,6 +492,8 @@ export class Issuer {
     // One renewal per grant: the container that holds a grant renews it once, shortly before it expires. A second
     // renewal of the same grant means its token is in use somewhere else too (or a retry), and is refused loudly.
     // A capability for this grant only ("once") is never renewed.
+    // A standing capability renews only while the environment still holds it (env_caps): the owner may have unticked it
+    // on the approval page, or approved the environment again without it.
     if (tokenGrant && !anonymous && !(capName !== null && capMode === "once")) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
@@ -499,8 +501,10 @@ export class Issuer {
          SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, p.id, p.approved_by, ?, p.renew_until, p.profile
          FROM grants p WHERE p.id = ? AND p.status = 'issued' AND p.expires_at > ? AND p.env = ? AND p.manifest_hash = ? AND p.profile = ? AND p.renew_until > ?
            AND NOT EXISTS (SELECT 1 FROM grants c WHERE c.renewed_from = p.id AND c.status IN ('approved', 'issued'))
+           AND (? IS NULL OR EXISTS (SELECT 1 FROM env_caps e WHERE e.env = p.env AND e.cap = ? AND e.cap_hash = ? AND e.renew_until > ?))
            AND ${liveLimit}`
-      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, profile, now, env, now, this.maxLiveGrants).run();
+      ).bind(id, env, note, hash, claimHash, code, from, now, now, tokenGrant.id, now, env, hash, profile, now,
+        capName, capName, hash, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
       const renewed = await this.db.prepare("SELECT id FROM grants WHERE renewed_from = ? AND status IN ('approved', 'issued') LIMIT 1")
         .bind(tokenGrant.id).first<{ id: string }>();
