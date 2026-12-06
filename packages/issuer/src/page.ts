@@ -315,7 +315,7 @@ async function act(action) {
       box.append(secret);
     }
   } catch (err) {
-    $("yes").disabled = $("no").disabled = false;
+    $("no").disabled = false; gate();
     notice($("result"), err.message, "bad");
   }
 }
