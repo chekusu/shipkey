@@ -22,6 +22,9 @@ export interface Notice {
   note: string;
   requestedFrom: string;
   reason: string;           // why it waits (window over, manifest changed, ...)
+  why?: string | null;      // why the agent asks, in its own words
+  account?: string | null;  // the account the environment belongs to, as the agent names it
+  again?: boolean;          // the agent explained a request that was mailed before
 }
 
 
@@ -50,23 +53,28 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const reason = zh ? REASONS_ZH[notice.reason] ?? notice.reason : notice.reason;
   // A new environment that came with an enrolment code was never approved before.
   const fresh = notice.reason === ENROLLED_REASON;
+  const why = (notice.why ?? "").trim();
+  const who = notice.account ? `${notice.env}（${notice.account}）` : notice.env;
+  const whoEn = notice.account ? `${notice.env} (${notice.account})` : notice.env;
   const parts: MailParts = zh ? {
-    preheader: fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
-    eyebrow: "授权申请",
+    preheader: why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
+    eyebrow: notice.again ? "授权申请 · 补充了理由" : "授权申请",
     title: `${notice.env} 申请授权`,
-    intro: fresh ? `一个新环境来申请授权：${reason}。打开申请，用 passkey 批准。` : `一个你之前批准过的环境又来申请了：${reason}。打开申请，用 passkey 批准。`,
-    rows: [["环境", notice.env], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
+    intro: (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
+      + (fresh ? `这是一个新环境：${reason}。打开申请，用 passkey 批准。` : `这个环境你之前批准过，又来申请了：${reason}。打开申请，用 passkey 批准。`),
+    rows: [["环境", notice.env], ["账户", notice.account ?? ""], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
     codeLabel: "核对码",
     outro: "没在等这个申请？不用理它：你不批准就什么都不会发出去，申请过一段时间会自己失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
   } : {
-    preheader: `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
-    eyebrow: "grant request",
+    preheader: why ? `${whoEn}: ${why}` : `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
+    eyebrow: notice.again ? "grant request · reason added" : "grant request",
     title: `${notice.env} asks for a grant`,
-    intro: `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
-    rows: [["Environment", notice.env], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
+    intro: (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")
+      + `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
+    rows: [["Environment", notice.env], ["Account", notice.account ?? ""], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
     outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",

@@ -3,6 +3,7 @@
 //
 //   POST {base}/grants                          ask for a grant (or renew with x-cloud-grant-token / x-cloud-env-key)
 //   GET  {base}/grants/<id>                     collect it once approved (x-grant-claim: <claim>; x-grant-partial: 1)
+//   POST {base}/grants/<id>/why                 the asking agent says why, while it waits ({"why"}; x-grant-claim)
 //   POST {base}/grants/<id>/mint/<kind>         cloudflare | tailscale: a credential the claim left out (grant token)
 //   GET  {base}/services/<service>/env          the values the grant reads, KEY='value' lines (?format=json)
 //   GET  {base}/services/<service>/keys/<KEY>   one value
@@ -492,6 +493,11 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (match && method === "GET") {
     const partial = request.headers.get("x-grant-partial") === "1" || url.searchParams.get("partial") === "1";
     return json(200, await issuer.claim(decode(match[1]), request.headers.get("x-grant-claim") ?? "", partial));
+  }
+  match = path.match(/^\/grants\/([^/]+)\/why$/);
+  if (match && method === "POST") {
+    if (await limited(env, request, "grants")) return json(429, { error: "rate_limited" });
+    return json(200, await issuer.explain(decode(match[1]), request.headers.get("x-grant-claim") ?? "", await body(request)));
   }
   match = path.match(/^\/grants\/([^/]+)\/mint\/(cloudflare|tailscale)$/);
   if (match && method === "POST") {

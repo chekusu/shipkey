@@ -141,8 +141,21 @@ interface GrantRow {
   notified: string | null;
   profile: string;
   wanted_caps?: string | null;
+  why?: string | null;
+  account?: string | null;
   caps?: string | null;
   enrolled: number;
+}
+
+// What an agent writes about its request: plain text, control characters out, at most 500 characters.
+export function whyText(value: unknown): string | null {
+  const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 500);
+  return text || null;
+}
+
+function accountLabel(value: unknown): string | null {
+  const text = String(value ?? "").replace(/[^\w.@+-]/g, "").slice(0, 120);
+  return text || null;
 }
 
 export function normalizeEnvName(value: unknown): string {
@@ -292,6 +305,9 @@ export class Issuer {
       requestedEnv: row.requested_env,
       status: row.status === "issued" && (row.expires_at ?? 0) <= now ? "expired" : row.status,
       note: row.note,
+      // What the asking agent wrote: why it needs this, and whose environment it is (a label, not proof).
+      why: row.why ?? null,
+      account: row.account ?? null,
       requestedFrom: row.requested_from,
       createdAt: iso(row.created_at),
       manifestHash: row.manifest_hash,
@@ -394,9 +410,11 @@ export class Issuer {
     throw new HttpError(409, "env_names_exhausted", "No free environment name");
   }
 
-  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
+  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown; why?: unknown; account?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
     const requestedEnv = normalizeEnvName(body?.env);
     const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
+    const why = whyText(body?.why);
+    const account = accountLabel(body?.account);
     const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
     if (asked !== null && !(PROFILE_NAME.test(asked) && (this.config.profiles?.() ?? []).includes(asked))) {
       throw new HttpError(400, "unknown_profile", "The grant manifest has no such profile");
@@ -539,21 +557,21 @@ export class Issuer {
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv && capName === null ? "presented" : null, profile, enrolled ? 1 : 0,
-      wanted.length ? JSON.stringify(wanted) : null).run();
+      wanted.length ? JSON.stringify(wanted) : null, why, account).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
-      id, code, env, note, requestedFrom: from,
+      id, code, env, note, requestedFrom: from, why, account,
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
         : enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
     if (this.config.push && !notified.startsWith("not_sent")) {
-      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: note });
+      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: why ?? note });
       if (pushed === "sent" && notified !== "sent") notified = "pushed";
     }
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
@@ -836,6 +854,38 @@ export class Issuer {
        WHERE id = ? AND status = 'pending'`
     ).bind(CODE_TRIES, CODE_TRIES, this.now(), CODE_TRIES, row.id).run();
     throw new HttpError(403, "check_code_mismatch", "That is not the check code this request's session shows");
+  }
+
+  // The asking agent explains a request that waits, with the request's claim (only its own session holds it): why it
+  // needs this. A request that was mailed without a reason is mailed (and pushed) once more, now with it.
+  async explain(id: string, claim: string, body: { why?: unknown }) {
+    const row = await this.row(id);
+    if (!claim || !sameString(row.claim_hash, await sha256b64(claim))) throw new HttpError(403, "claim_invalid", "This claim does not match the grant");
+    if (row.status !== "pending") throw new HttpError(409, "grant_not_pending", `This grant is already ${row.status}`);
+    const why = whyText(body?.why);
+    if (!why) throw new HttpError(400, "why_required", "Say why this environment needs the grant");
+    // Only the call that gives the first reason may mail again: the conditional update decides it atomically, so two
+    // calls at once cannot both send. A later reason only replaces the text the page and the app show.
+    const first = await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending' AND why IS NULL RETURNING id")
+      .bind(why, id).first<{ id: string }>();
+    if (!first) await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending'").bind(why, id).run();
+    const mailed = Boolean(first) && (row.notified === "sent" || row.notified === "pushed");
+    if (mailed) {
+      const capName = row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null;
+      let described: string | undefined;
+      try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
+      let notified = await sendNotice(this.config.mailer ?? null, {
+        id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, again: true,
+        reason: capName !== null ? `it asks for the capability ${capName}${described ? ` (${described})` : ""}`
+          : row.enrolled ? ENROLLED_REASON : row.env_key ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
+      }, this.config.approveUrl ?? null, this.fetchImpl);
+      if (this.config.push) {
+        const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: why });
+        if (pushed === "sent" && notified !== "sent") notified = "pushed";
+      }
+      console.log(JSON.stringify({ event: "grant_explained", grant: id, env: row.env, notified }));
+    }
+    return this.requesterView(await this.row(id));
   }
 
   // The waiting request a check code belongs to (the approval page asks with what its owner typed).
