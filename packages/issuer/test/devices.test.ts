@@ -113,13 +113,14 @@ describe("the inbox", () => {
     grant("cg-known", "laptop", 0, 0);
     grant("cg-stranger", "someone", 1, 0);
     grant("cg-enrolled", "new-box", 1, 1);
+    sqlite.query("UPDATE grants SET why = 'nightly report', account = 'yu@example.com' WHERE id = 'cg-known'").run();
     sqlite.query(
       "INSERT INTO ci_approvals (id, rule, rule_hash, repository, ref, sha, workflow, run_id, actor, status, created_at, expires_at) VALUES ('ca-000000000000000000000001', 'deploy', 'h', 'example/app', 'refs/heads/main', ?, 'deploy.yml', '1', 'octocat', 'pending', ?, ?)"
     ).run("a".repeat(40), now, now + 60_000);
     const res = await dev.inbox();
     expect(res.status).toBe(200);
     expect(res.data.grants.map((g: any) => g.id).sort()).toEqual(["cg-enrolled", "cg-known"]);
-    expect(res.data.grants.find((g: any) => g.id === "cg-known")).toMatchObject({ env: "laptop", note: "a note", code: "cg-known-code", requestedFrom: "Tokyo, JP" });
+    expect(res.data.grants.find((g: any) => g.id === "cg-known")).toMatchObject({ env: "laptop", note: "a note", why: "nightly report", account: "yu@example.com", code: "cg-known-code", requestedFrom: "Tokyo, JP" });
     expect(res.data.deploys).toEqual([expect.objectContaining({ id: "ca-000000000000000000000001", rule: "deploy", repository: "example/app" })]);
     expect(res.data.device).toMatchObject({ id: dev.id, current: true });
     expect(res.data.pushConfigured).toBe(false);
