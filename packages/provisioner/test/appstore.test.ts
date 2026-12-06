@@ -17,7 +17,7 @@ let ascPublic: CryptoKey;
 const realFetch = globalThis.fetch;
 
 // The fake App Store Connect: what exists, and every call.
-let asc: { bundleIds: string[]; apps: Record<string, string>; groups: { id: string; app: string; name: string; internal: boolean }[]; testers: Record<string, string[]> };
+let asc: { bundleIds: string[]; apps: Record<string, string>; groups: { id: string; app: string; name: string; internal: boolean }[]; testers: Record<string, string[]>; testerBodies: Record<string, string>[] };
 let calls: { url: string; method: string; body: any; auth: string }[];
 let hayabuildStatus: number;
 let hayabuildApps: Set<string>;
@@ -48,7 +48,7 @@ async function ascAuthorized(auth: string): Promise<boolean> {
 beforeEach(() => {
   db = sqliteD1();
   calls = [];
-  asc = { bundleIds: [], apps: {}, groups: [], testers: {} };
+  asc = { bundleIds: [], apps: {}, groups: [], testers: {}, testerBodies: [] };
   hayabuildStatus = 200;
   hayabuildApps = new Set();
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
@@ -77,13 +77,16 @@ beforeEach(() => {
         asc.groups.push(g);
         return json(201, { data: { id: g.id } });
       }
-      if (path === "/v1/users") return json(200, { data: [{ attributes: { username: "owner@team.test" } }, { attributes: { username: "admin@team.test" } }] });
+      if (path === "/v1/users") return json(200, { data: [{ attributes: { username: "owner@team.test", firstName: "Own", lastName: "Er" } }, { attributes: { username: "admin@team.test" } }] });
       const testersOf = path.match(/^\/v1\/betaGroups\/([^/]+)\/betaTesters$/);
       if (testersOf) return json(200, { data: (asc.testers[testersOf[1]] ?? []).map((e) => ({ attributes: { email: e } })) });
-      if (path === "/v1/betaTesters" && method === "GET") return json(200, { data: [] });
+      // Apple refuses this for internal groups (409); the code must link through POST /v1/betaTesters instead.
+      if (/^\/v1\/betaGroups\/[^/]+\/relationships\/betaTesters$/.test(path)) return json(409, { errors: [{ title: "Tester(s) cannot be assigned" }] });
+      if (path === "/v1/betaTesters" && method === "GET") return json(200, { data: [{ id: "t-existing", attributes: { email: "owner@team.test" } }] });
       if (path === "/v1/betaTesters" && method === "POST") {
         const g = body.data.relationships.betaGroups.data[0].id;
         (asc.testers[g] ??= []).push(body.data.attributes.email);
+        asc.testerBodies.push(body.data.attributes);
         return json(201, { data: { id: "t" } });
       }
       return json(404, { errors: [{ title: "not found" }] });
@@ -175,6 +178,8 @@ describe("App Store setup", () => {
     expect(asc.groups).toEqual([{ id: "g1", app: "app-1", name: "Internal", internal: true }]);
     expect(calls.find((c) => c.url.endsWith("/v1/betaGroups") && c.method === "POST")!.body.data.attributes.hasAccessToAllBuilds).toBe(true);
     expect(asc.testers.g1).toEqual(["owner@team.test", "admin@team.test"]);
+    // An existing tester (owner@) is linked through POST /v1/betaTesters too, with the user's name.
+    expect(asc.testerBodies[0]).toEqual({ email: "owner@team.test", firstName: "Own", lastName: "Er" });
     const put = calls.find((c) => c.url.startsWith("https://haya.test"))!;
     expect(put.method).toBe("PUT");
     expect(put.url).toBe("https://haya.test/ci/operator/release-apps/acme-app-ios");

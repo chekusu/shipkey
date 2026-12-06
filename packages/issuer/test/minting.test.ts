@@ -43,7 +43,9 @@ beforeAll(async () => {
 beforeEach(() => {
   db = sqliteD1();
   manifest = MANIFEST;
-  now = realNow();
+  // A fixed Wednesday noon (UTC): with the real clock, a test that moves time on could cross Monday 00:00 UTC, where the
+  // scheduled run also sends the weekly digest (src/digest.ts) and the test sees one mail more. The digest tests set their own time.
+  now = Date.UTC(2026, 11, 2, 12);
   Date.now = () => now;
   calls = [];
   cloudflareDown = false;
