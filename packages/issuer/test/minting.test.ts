@@ -826,7 +826,7 @@ describe("capabilities", () => {
 });
 
 describe("standing capabilities chosen on the approval page", () => {
-  const HAYA = { mode: "standing", description: "Hayabuild", default: true, jwt: { audiences: ["api.haya.build"] } };
+  const HAYA = { mode: "standing", description: "Hayabuild", default: true, effect: "runs iOS builds", tier: "green", jwt: { audiences: ["api.haya.build"] } };
   const ASC = { mode: "standing", description: "App Store Connect", gateway: { providers: ["asc"] } };
   const MAIL = { mode: "standing", description: "Send mail", cloudflare: [{ scope: "account", permissions: ["Workers Scripts Read"] }] };
   const DNS = { mode: "once", cloudflare: [{ scope: "zones", permissions: ["Workers Scripts Read"] }] };
@@ -848,6 +848,10 @@ describe("standing capabilities chosen on the approval page", () => {
       ["asc.api", true, "none"], ["haya", true, "none"], ["mail", false, "none"]
     ]);
     expect(found.data.choices[0].manifest.gateway.providers).toEqual(["asc"]);
+    // Each choice says what it does and its tier; one the manifest leaves unrated is red.
+    expect(found.data.choices.map((c: any) => [c.name, c.effect, c.tier])).toEqual([
+      ["asc.api", "", "red"], ["haya", "runs iOS builds", "green"], ["mail", "", "red"]
+    ]);
   });
 
   test("what is ticked is signed, held by the environment and folded into its grant", async () => {

@@ -25,7 +25,16 @@ export interface Notice {
   why?: string | null;      // why the agent asks, in its own words
   account?: string | null;  // the account the environment belongs to, as the agent names it
   again?: boolean;          // the agent explained a request that was mailed before
+  // A capability request (manifest.ts capabilityInfo): what approving does and the worst case lead the mail, its tier
+  // colours it. The manifest wrote them, not the agent.
+  capability?: string;
+  effect?: string;
+  worst?: string;
+  tier?: "green" | "yellow" | "red";
 }
+
+const TIER_ZH = { green: "绿 · 只读或可撤回", yellow: "黄 · 有上限的写入或花费", red: "红 · 花钱、对外、不可撤回或改权限" } as const;
+const TIER_EN = { green: "green · read-only or undone easily", yellow: "yellow · writes or spends within a limit", red: "red · spends, publishes, cannot be undone or changes access" } as const;
 
 
 // The approval page with the check code as its fragment, replacing any fragment the configured URL has.
@@ -56,31 +65,40 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const why = (notice.why ?? "").trim();
   const who = notice.account ? `${notice.env}（${notice.account}）` : notice.env;
   const whoEn = notice.account ? `${notice.env} (${notice.account})` : notice.env;
+  // A capability request leads with what approving does and the worst case, then the agent's reason.
+  const effect = (notice.effect ?? "").trim();
+  const worst = (notice.worst ?? "").trim();
+  const tier = notice.capability ? notice.tier ?? "red" : null;
+  const leadZh = notice.capability && effect ? `批了会怎样：${effect}。${worst ? `最坏情况：${worst}。` : ""}` : "";
+  const leadEn = notice.capability && effect ? `If you approve: ${effect}. ${worst ? `Worst case: ${worst}. ` : ""}` : "";
   const parts: MailParts = zh ? {
-    preheader: why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
+    preheader: effect && notice.capability ? `[${TIER_ZH[tier!].split(" ")[0]}] ${effect}` : why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: notice.again ? "授权申请 · 补充了理由" : "授权申请",
     title: `${notice.env} 申请授权`,
-    intro: (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
+    intro: leadZh + (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
       + (fresh ? `这是一个新环境：${reason}。打开申请，用 passkey 批准。` : `这个环境你之前批准过，又来申请了：${reason}。打开申请，用 passkey 批准。`),
-    rows: [["环境", notice.env], ["账户", notice.account ?? ""], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
+    rows: [...(tier ? [["等级", TIER_ZH[tier]], ["能力", notice.capability!]] as [string, string][] : []), ["环境", notice.env], ["账户", notice.account ?? ""], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
     codeLabel: "核对码",
     outro: "没在等这个申请？不用理它：你不批准就什么都不会发出去，申请过一段时间会自己失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
   } : {
-    preheader: why ? `${whoEn}: ${why}` : `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
+    preheader: effect && notice.capability ? `[${tier}] ${effect}` : why ? `${whoEn}: ${why}` : `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
     eyebrow: notice.again ? "grant request · reason added" : "grant request",
     title: `${notice.env} asks for a grant`,
-    intro: (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")
+    intro: leadEn + (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")
       + `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
-    rows: [["Environment", notice.env], ["Account", notice.account ?? ""], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
+    rows: [...(tier ? [["Tier", TIER_EN[tier]], ["Capability", notice.capability!]] as [string, string][] : []), ["Environment", notice.env], ["Account", notice.account ?? ""], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
     outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",
     footer: "shipkey grant issuer · this mail holds no key"
   };
-  const subject = zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
+  // A capability request's subject says what it does and how risky, so the inbox alone shows what waits.
+  const subject = tier && effect
+    ? (zh ? `[${TIER_ZH[tier].split(" ")[0]}] ${effect}（${notice.env}）` : `[${tier}] ${effect} (${notice.env})`)
+    : zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
   return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
 }
 

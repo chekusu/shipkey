@@ -27,7 +27,10 @@ const TEXT = {
     enroll_how: "Give it to the new environment: cloud-keys sends it with its first request as header x-cloud-enroll-code.",
     k_choices: "Also allow", choices_hint: "Tick what this environment may use. Your passkey signs exactly the ticked list; unticking takes one away. A change to one of them later stops only that one.",
     c_held: "holds it", c_changed: "changed since you allowed it", c_wanted: "the session asks for it",
-    k_why: "Why", k_account: "Account", no_why: "The agent gave no reason. Ask it in the session before approving."
+    k_why: "Why", k_account: "Account", no_why: "The agent gave no reason. Ask it in the session before approving.",
+    k_effect: "If you approve", k_worst: "Worst case", k_tier: "Tier", tech: "Technical details",
+    tier_green: "green · read-only or easily undone", tier_yellow: "yellow · writes or spends within a limit", tier_red: "red · spends, publishes, cannot be undone or changes access",
+    red_hint: "Red: open its technical details and read them before you can approve."
   },
   zh: {
     label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
@@ -50,7 +53,10 @@ const TEXT = {
     enroll_how: "交给新环境：cloud-keys 第一次申请时用 header x-cloud-enroll-code 带上它。",
     k_choices: "另外允许", choices_hint: "勾选这个环境可以用的权限。passkey 只签勾上的这一组；取消勾选就收回。以后其中一项改了，只停那一项。",
     c_held: "已有", c_changed: "批准后改过", c_wanted: "会话申请了",
-    k_why: "申请理由", k_account: "账户", no_why: "Agent 没写申请理由。批准前可以在会话里问它。"
+    k_why: "申请理由", k_account: "账户", no_why: "Agent 没写申请理由。批准前可以在会话里问它。",
+    k_effect: "批了会怎样", k_worst: "最坏情况", k_tier: "等级", tech: "技术细节",
+    tier_green: "绿 · 只读或容易撤回", tier_yellow: "黄 · 有上限的写入或花费", tier_red: "红 · 花钱、对外、不可撤回或改权限",
+    red_hint: "红色：先展开技术细节看完，才能批准。"
   }
 };
 
@@ -90,6 +96,7 @@ ${topBar("label")}
       <button id="yes" class="go" data-i18n="approve_passkey"></button>
       <button id="no" class="danger" data-i18n="reject"></button>
     </div>
+    <p class="hint bad" id="redhint" data-i18n="red_hint" hidden></p>
     <p class="hint" data-i18n="approve_hint"></p>
   </div>
 
@@ -172,6 +179,46 @@ function grantsOf(m, part) {
   return box;
 }
 
+// A tier badge: green, yellow or red (the manifest's word; unset is red).
+const TIER_CLASS = { green: "ok", yellow: "warn", red: "bad" };
+function tierBadge(tier) {
+  const name = TIER_CLASS[tier] ? tier : "red";
+  return el("span", "badge " + TIER_CLASS[name], t("tier_" + name));
+}
+
+// Technical details, folded: the capability's name and what it hands out. A red one must be opened before approving.
+function techOf(content, red) {
+  const box = document.createElement("details");
+  box.className = "tech" + (red ? " must-read" : "");
+  box.append(el("summary", "", t("tech")));
+  for (const part of content) if (part) box.append(part);
+  box.addEventListener("toggle", () => { if (box.open) box.dataset.read = "1"; gate(); });
+  return box;
+}
+
+// Approve stays off while a red request's details, or a ticked red choice's, have not been opened.
+function gate() {
+  if (!current) return;
+  const unread = [...document.querySelectorAll("details.must-read")].filter((box) => {
+    if (box.dataset.read) return false;
+    const tick = box.closest("label.choice")?.querySelector("input.cap");
+    return !tick || tick.checked;
+  });
+  $("yes").disabled = !current.manifestCurrent || unread.length > 0;
+  $("redhint").hidden = unread.length === 0;
+}
+
+// What approving does, first: the effect in plain words, the worst case, the tier. The manifest wrote these, not the agent.
+function leadOf(info) {
+  if (!info || !info.effect) return null;
+  const box = el("div", "lead");
+  const head = el("div", "effect");
+  head.append(tierBadge(info.tier), document.createTextNode(" " + info.effect));
+  box.append(head);
+  if (info.worst) box.append(el("div", "muted", t("k_worst") + ": " + info.worst));
+  return box;
+}
+
 // The standing capabilities the environment may hold: a box each, ticked as the issuer suggests.
 function choicesOf(list) {
   if (!list || !list.length) return null;
@@ -181,11 +228,13 @@ function choicesOf(list) {
     const row = el("label", "choice");
     const tick = document.createElement("input");
     tick.type = "checkbox"; tick.checked = c.checked; tick.value = c.name; tick.className = "cap";
-    row.append(tick, el("span", "mono", " " + c.name + " "));
+    tick.onchange = gate;
+    // What it does leads; the name and what it hands out are folded underneath.
+    row.append(tick, document.createTextNode(" "), tierBadge(c.tier), el("span", "", " " + (c.effect || c.description || c.name) + " "));
     const marks = [c.state === "held" ? t("c_held") : c.state === "changed" ? t("c_changed") : null, c.wanted ? t("c_wanted") : null].filter(Boolean);
     if (marks.length) row.append(el("span", "badge " + (c.state === "changed" ? "warn" : "ok"), marks.join(" \u00b7 ")));
-    if (c.description) row.append(el("div", "muted", c.description));
-    if (c.manifest) row.append(grantsOf(c.manifest, true));
+    if (c.worst) row.append(el("div", "muted", t("k_worst") + ": " + c.worst));
+    row.append(techOf([el("div", "mono", c.name), c.effect && c.description ? el("div", "muted", c.description) : null, c.manifest ? grantsOf(c.manifest, true) : null], c.tier !== "green" && c.tier !== "yellow"));
     box.append(row);
   }
   return box;
@@ -216,7 +265,12 @@ $("find").onsubmit = async (event) => {
     known.className = "badge " + (current.anonymous && !current.enrolled ? "warn" : "ok");
     // What the agent says first: why, and whose environment this is.
     const why = el("div", current.why ? "why" : "muted", current.why || t("no_why"));
+    // A capability request leads with what approving does; its technical details fold away (red: must be opened).
+    const cap = current.capability;
+    const lead = leadOf(cap);
+    const red = Boolean(cap) && cap.tier !== "green" && cap.tier !== "yellow";
     rows($("details"), [
+      [t("k_effect"), lead],
       [t("k_why"), why],
       [t("k_account"), current.account ? el("span", "mono", current.account) : null],
       [t("k_asked_for"), current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
@@ -225,11 +279,12 @@ $("find").onsubmit = async (event) => {
       [t("k_from"), current.requestedFrom],
       [t("k_asked"), when(current.createdAt)],
       [t("code_label"), el("span", "mono", $("code").value.toUpperCase())],
-      [t("k_grants"), grantsOf(current.manifest)],
+      [t("k_grants"), cap ? techOf([el("div", "mono", cap.name), cap.description ? el("div", "muted", cap.description) : null, grantsOf(current.manifest)], red) : grantsOf(current.manifest)],
       [t("k_choices"), choicesOf(current.choices)],
       [t("k_manifest"), current.manifestCurrent ? null : t("manifest_changed")]
     ]);
-    $("yes").disabled = $("no").disabled = !current.manifestCurrent;
+    $("no").disabled = !current.manifestCurrent;
+    gate();
     $("lookup").hidden = true;
     $("request").hidden = false;
   } catch (err) { notice($("result"), err.message, "bad"); }

@@ -177,6 +177,7 @@ its own next to the environment's grant, so the shared manifest stays small and 
 ```jsonc
 "capabilities": {
   "email-send": { "mode": "standing", "description": "Send mail from the product domains",
+                  "effect": "sends mail as the product domains", "worst": "a wrong mail reaches customers", "tier": "red",
                   "cloudflare": [{ "scope": "account", "permissions": ["Email Sending Write"] }] },
   "zone.write": { "mode": "once", "tokenHours": 2, "cloudflare": [{ "scope": "zones", "permissions": ["DNS Write"] }] }
 }
@@ -194,6 +195,15 @@ Approving a capability never touches the environment key, and changing or adding
 environment ask again for its grant or its other capabilities. Revoking the environment ends its capabilities too.
 `mode` and `description` are not part of the hash: a capability changed from `standing` to `once` keeps existing
 approvals until their window ends.
+
+#### What approving does, and how risky it is
+
+`effect` says in plain words what approving does, `worst` the worst that can happen with it, and `tier` how careful the
+approver must be: `green` (read-only or undone easily), `yellow` (writes or spends within a limit) or `red` (spends,
+publishes, cannot be undone or changes access). A capability without a tier is `red`. The approval page and the mail
+lead with them, before the agent's reason and the technical detail: the mail's subject is `[tier] effect (env)`, and on
+the page a red capability's detail is folded and must be opened before the approve button works. None of the three is
+part of the hash: rewording them, or rating a capability, asks nobody again.
 
 #### Chosen on the approval page
 
