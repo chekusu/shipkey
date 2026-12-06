@@ -928,6 +928,42 @@ describe("standing capabilities chosen on the approval page", () => {
   });
 });
 
+describe("why an agent asks", () => {
+  const sent = () => calls.filter((c) => c.url.endsWith("/email/sending/send")).map((c) => c.body);
+
+  test("the reason and the account go with the request, into the mail and onto the page", async () => {
+    const { envKey } = await approved("dev-env");
+    await db.prepare("UPDATE env_keys SET manifest_hash = 'old'").run();
+    calls.length = 0;
+    const asked = await call("POST", "/grants", { body: { env: "dev-env", why: "  new product\n Tuwa: DNS and mail  ", account: "yu@example.com<x>" }, headers: { "x-cloud-env-key": envKey } });
+    expect(asked.data).toMatchObject({ status: "pending", why: "new product Tuwa: DNS and mail", account: "yu@example.comx" });
+    expect(sent()[0].text).toContain("new product Tuwa: DNS and mail");
+    expect(sent()[0].text).toContain("yu@example.comx");
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data.why).toBe("new product Tuwa: DNS and mail");
+  });
+
+  test("a waiting request is explained with its claim; one mailed without a reason is mailed once more", async () => {
+    const { envKey } = await approved("dev-env");
+    await db.prepare("UPDATE env_keys SET manifest_hash = 'old'").run();
+    calls.length = 0;
+    const asked = await call("POST", "/grants", { body: { env: "dev-env" }, headers: { "x-cloud-env-key": envKey } });
+    expect(sent().length).toBe(1);
+    const why = (claim: string, text: unknown) => call("POST", `/grants/${asked.data.id}/why`, { body: { why: text }, headers: { "x-grant-claim": claim } });
+    expect((await why("wrong", "x")).status).toBe(403);
+    expect((await why(asked.data.claim, "  ")).status).toBe(400);
+    const done = await why(asked.data.claim, "ledger report for the 8am brief");
+    expect(done.data.why).toBe("ledger report for the 8am brief");
+    expect(sent().length).toBe(2);
+    expect(sent()[1].text).toContain("ledger report for the 8am brief");
+    // Explaining again changes the page, not the inbox.
+    await why(asked.data.claim, "ledger report, and the Tuwa check");
+    expect(sent().length).toBe(2);
+    await approve(asked);
+    expect((await why(asked.data.claim, "late")).status).toBe(409);
+  });
+});
+
 describe("enrolment codes", () => {
   const code = async (body: Record<string, unknown> = {}, signer = owner) => {
     const options = await call("POST", "/admin/enroll/options", { body });

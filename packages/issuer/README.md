@@ -51,7 +51,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 
 | | |
 |---|---|
-| `POST /grants` | `{"env", "note", "profile", "capabilities"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest, `capability` for a capability (below); `x-cloud-enroll-code` is a new environment's enrolment code (below). |
+| `POST /grants` | `{"env", "note", "why", "account", "profile", "capabilities"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest, `capability` for a capability (below); `x-cloud-enroll-code` is a new environment's enrolment code (below). |
 | `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
 | `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
@@ -218,6 +218,10 @@ environment holds only what it needs and the shared manifest can keep just what 
   manifest changes nobody's grant.
 - A capability's own request (`"capability"`) still works as before, for `once` capabilities and for asking one
   standing capability between approvals.
+
+### Why the agent asks
+
+A request may carry `why` (up to 500 characters: why this environment needs the grant now, in the agent's own words, such as "new product Tuwa: DNS and mail") and `account` (the account the environment belongs to; a label like the environment name, not proof). The approval mail leads with them, and the approval page and app show them first. An agent that asked without a reason explains a waiting request with `POST /grants/<id>/why {"why"}` and the request's claim (`x-grant-claim`); a request that was mailed without a reason is then mailed and pushed once more, with it.
 
 ### Enrolment codes
 

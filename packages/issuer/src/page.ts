@@ -26,7 +26,8 @@ const TEXT = {
     enroll_done: "Enrolment code \u2014 shown only now, good for one request until {until}.",
     enroll_how: "Give it to the new environment: cloud-keys sends it with its first request as header x-cloud-enroll-code.",
     k_choices: "Also allow", choices_hint: "Tick what this environment may use. Your passkey signs exactly the ticked list; unticking takes one away. A change to one of them later stops only that one.",
-    c_held: "holds it", c_changed: "changed since you allowed it", c_wanted: "the session asks for it"
+    c_held: "holds it", c_changed: "changed since you allowed it", c_wanted: "the session asks for it",
+    k_why: "Why", k_account: "Account", no_why: "The agent gave no reason. Ask it in the session before approving."
   },
   zh: {
     label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
@@ -48,7 +49,8 @@ const TEXT = {
     enroll_done: "登记码，只显示这一次，{until} 前可用一次。",
     enroll_how: "交给新环境：cloud-keys 第一次申请时用 header x-cloud-enroll-code 带上它。",
     k_choices: "另外允许", choices_hint: "勾选这个环境可以用的权限。passkey 只签勾上的这一组；取消勾选就收回。以后其中一项改了，只停那一项。",
-    c_held: "已有", c_changed: "批准后改过", c_wanted: "会话申请了"
+    c_held: "已有", c_changed: "批准后改过", c_wanted: "会话申请了",
+    k_why: "申请理由", k_account: "账户", no_why: "Agent 没写申请理由。批准前可以在会话里问它。"
   }
 };
 
@@ -212,7 +214,11 @@ $("find").onsubmit = async (event) => {
     const known = $("known");
     known.textContent = t(current.enrolled ? "enrolled_env" : current.anonymous ? "new_env" : "known_env");
     known.className = "badge " + (current.anonymous && !current.enrolled ? "warn" : "ok");
+    // What the agent says first: why, and whose environment this is.
+    const why = el("div", current.why ? "why" : "muted", current.why || t("no_why"));
     rows($("details"), [
+      [t("k_why"), why],
+      [t("k_account"), current.account ? el("span", "mono", current.account) : null],
       [t("k_asked_for"), current.requestedEnv && current.requestedEnv !== current.env ? current.requestedEnv : null],
       [t("k_profile"), current.profile ? el("span", "mono", current.profile) : null],
       [t("k_note"), current.note],
