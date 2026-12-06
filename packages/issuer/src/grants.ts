@@ -27,7 +27,7 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
+import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type CapabilityTier, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
@@ -45,7 +45,7 @@ export interface IssuerConfig {
   manifest: (profile?: string) => Manifest;   // "" or none: the manifest itself; throws ManifestError when broken, ProfileError for an unknown profile
   profiles?: () => string[];           // the manifest's profile names
   capabilities?: () => string[];       // the manifest's capability names
-  capability?: (name: string) => { name: string; mode: CapabilityMode; description: string; default?: boolean };   // throws like manifest()
+  capability?: (name: string) => { name: string; mode: CapabilityMode; description: string; default?: boolean; effect?: string; worst?: string; tier?: CapabilityTier };   // throws like manifest()
   approvers: Approver[];
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
@@ -224,7 +224,22 @@ export class Issuer {
   }
 
   private capabilityView(name: string) {
-    try { return this.config.capability?.(name) ?? { name, mode: "once", description: "" }; } catch { return { name, mode: null, description: "" }; }
+    const none = { effect: "", worst: "", tier: "red" as const };
+    try { return this.config.capability?.(name) ?? { name, mode: "once", description: "", ...none }; } catch { return { name, mode: null, description: "", ...none }; }
+  }
+
+  // What a capability request's notice leads with: what approving does, the worst case, and its tier.
+  private capabilityNotice(capName: string | null) {
+    if (capName === null) return {};
+    const info = this.capabilityView(capName);
+    return { capability: capName, effect: info.effect ?? "", worst: info.worst ?? "", tier: info.tier ?? "red" };
+  }
+
+  // A push's one line for a capability request: its tier and what approving does (null when it says nothing).
+  private capabilityHeadline(capName: string | null): string | null {
+    if (capName === null) return null;
+    const info = this.capabilityView(capName);
+    return info.effect ? `[${info.tier ?? "red"}] ${info.effect}` : null;
   }
 
   // The standing capabilities of the manifest: what an environment's grant can carry, chosen on the approval page.
@@ -565,13 +580,13 @@ export class Issuer {
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
-      id, code, env, note, requestedFrom: from, why, account,
+      id, code, env, note, requestedFrom: from, why, account, ...this.capabilityNotice(capName),
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
         : enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
     if (this.config.push && !notified.startsWith("not_sent")) {
-      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: why ?? note });
+      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: this.capabilityHeadline(capName) ?? why ?? note });
       if (pushed === "sent" && notified !== "sent") notified = "pushed";
     }
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
@@ -876,11 +891,12 @@ export class Issuer {
       try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
       let notified = await sendNotice(this.config.mailer ?? null, {
         id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, again: true,
+        ...this.capabilityNotice(capName),
         reason: capName !== null ? `it asks for the capability ${capName}${described ? ` (${described})` : ""}`
           : row.enrolled ? ENROLLED_REASON : row.env_key ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
       }, this.config.approveUrl ?? null, this.fetchImpl);
       if (this.config.push) {
-        const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: why });
+        const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: this.capabilityHeadline(capName) ?? why });
         if (pushed === "sent" && notified !== "sent") notified = "pushed";
       }
       console.log(JSON.stringify({ event: "grant_explained", grant: id, env: row.env, notified }));
@@ -921,6 +937,9 @@ export class Issuer {
       return {
         name,
         description: info.description,
+        effect: info.effect ?? "",
+        worst: info.worst ?? "",
+        tier: info.tier ?? "red",
         manifest,
         state,
         wanted: wanted.includes(name),

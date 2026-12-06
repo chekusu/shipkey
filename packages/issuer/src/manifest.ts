@@ -20,6 +20,9 @@
 //                                                           // once: this grant only, no renewal
 //       "description": "Send mail from the product domains", // shown on the approval page and in the mail
 //       "default": true,                                     // standing only: ticked on the approval page for a new environment
+//       "effect": "Sends mail as hello@ for the products",    // what approving does: the first line the approver reads
+//       "worst": "A wrong mail goes out under our name",      // the worst that can happen with it
+//       "tier": "red",                                       // green | yellow | red (unset = red): how it is approved
 //       ...a whole manifest... } }
 // }
 //
@@ -187,6 +190,12 @@ export const CAPABILITY_NAME = /^[a-z0-9][a-z0-9.-]{0,40}$/;
 // The profile a capability grant is recorded under (grants.profile): "cap:<name>". PROFILE_NAME never matches it.
 export const CAP_PREFIX = "cap:";
 export type CapabilityMode = "standing" | "once";
+// How much a capability can do, which decides how it is approved (page.ts, notify.ts). The manifest says it, never the
+// agent: green = read-only or undone without leaving the company; yellow = writes or spends within a limit and can be
+// undone; red = spends without a limit, publishes outside, cannot be undone, deploys or changes permissions. A
+// capability that names no tier is red, so a forgotten one is only stricter.
+export type CapabilityTier = "green" | "yellow" | "red";
+export const CAPABILITY_TIERS: CapabilityTier[] = ["green", "yellow", "red"];
 
 function manifestObject(input: unknown): Record<string, any> {
   let m = input;
@@ -217,6 +226,10 @@ function capabilityObject(input: unknown, name: string): Record<string, any> {
   if (cap.description !== undefined && typeof cap.description !== "string") fail(`capabilities.${name}.description must be text`);
   if (cap.default !== undefined && typeof cap.default !== "boolean") fail(`capabilities.${name}.default must be true or false`);
   if (cap.default === true && (cap.mode ?? "once") !== "standing") fail(`capabilities.${name}.default is only for standing capabilities`);
+  for (const field of ["effect", "worst"]) {
+    if (cap[field] !== undefined && typeof cap[field] !== "string") fail(`capabilities.${name}.${field} must be text`);
+  }
+  if (cap.tier !== undefined && !CAPABILITY_TIERS.includes(cap.tier)) fail(`capabilities.${name}.tier must be green, yellow or red`);
   return cap;
 }
 
@@ -232,9 +245,20 @@ export function capabilityNames(input: unknown): string[] {
 
 // How a capability is approved and what the approval page says about it.
 // `default`: ticked on the approval page for an environment that has not decided about it yet.
-export function capabilityInfo(input: unknown, name: string): { name: string; mode: CapabilityMode; description: string; default: boolean } {
+// `effect`: what approving it does, in plain words, the first line the approver reads ("reads Tuwa revenue, read-only");
+// `worst`: the worst that can happen with it; `tier`: green, yellow or red (red when unset). None of these is part of the
+// capability's hash: they change how it is shown, not what it gives.
+export interface CapabilityInfo {
+  name: string; mode: CapabilityMode; description: string; default: boolean;
+  effect: string; worst: string; tier: CapabilityTier;
+}
+export function capabilityInfo(input: unknown, name: string): CapabilityInfo {
   const cap = capabilityObject(input, name);
-  return { name, mode: cap.mode ?? "once", description: String(cap.description ?? "").slice(0, 200), default: cap.default === true };
+  const text = (value: unknown) => String(value ?? "").slice(0, 200);
+  return {
+    name, mode: cap.mode ?? "once", description: text(cap.description), default: cap.default === true,
+    effect: text(cap.effect), worst: text(cap.worst), tier: cap.tier ?? "red"
+  };
 }
 
 // A grant's manifest with the standing capabilities its environment holds folded in: every credential of each, in the
@@ -271,7 +295,7 @@ export function mergeManifests(base: Manifest, extras: Manifest[]): Manifest {
 export function profileManifest(input: unknown, profile = ""): Manifest {
   if (!profile) return normalizeManifest(input);
   if (profile.startsWith(CAP_PREFIX)) {
-    const { mode: _mode, description: _description, default: _default, ...rest } = capabilityObject(input, profile.slice(CAP_PREFIX.length));
+    const { mode: _mode, description: _description, default: _default, effect: _effect, worst: _worst, tier: _tier, ...rest } = capabilityObject(input, profile.slice(CAP_PREFIX.length));
     return normalizeManifest(rest);
   }
   const o = manifestObject(input);
