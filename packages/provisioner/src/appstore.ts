@@ -197,23 +197,30 @@ export async function runAppleSetup(options: {
 }
 
 // Internal testers must be users of the team. The configured ones, or else every Admin and the Account Holder.
+// Always POST /v1/betaTesters with the group relationship: for someone who is already a tester (of another app) it
+// links them to this group. POST /v1/betaGroups/<id>/relationships/betaTesters answers 409 "Tester(s) cannot be
+// assigned" for internal groups (first real run, Vernissy 2026-12-05).
 async function addTesters(asc: AppStoreConnect, groupId: string, configured: string[]): Promise<StepResult> {
-  let emails = configured;
-  if (!emails.length) {
+  let people: { email: string; firstName?: string; lastName?: string }[] = configured.map((email) => ({ email }));
+  if (!people.length) {
     const users = await asc.must("GET", "/v1/users?filter[roles]=ACCOUNT_HOLDER,ADMIN&limit=50");
-    emails = (users?.data ?? []).map((u: any) => String(u?.attributes?.username ?? "")).filter((e: string) => e.includes("@"));
+    people = (users?.data ?? []).map((u: any) => ({
+      email: String(u?.attributes?.username ?? ""),
+      firstName: u?.attributes?.firstName ? String(u.attributes.firstName) : undefined,
+      lastName: u?.attributes?.lastName ? String(u.attributes.lastName) : undefined
+    })).filter((p: { email: string }) => p.email.includes("@"));
   }
-  if (!emails.length) return "skipped";
+  if (!people.length) return "skipped";
   const inGroup = await asc.must("GET", `/v1/betaGroups/${q(groupId)}/betaTesters?limit=200`);
   const have = new Set((inGroup?.data ?? []).map((t: any) => String(t?.attributes?.email ?? "").toLowerCase()));
   let added = false;
-  for (const email of emails) {
+  for (const { email, firstName, lastName } of people) {
     if (have.has(email.toLowerCase())) continue;
-    const existing = await asc.must("GET", `/v1/betaTesters?filter[email]=${q(email)}&limit=1`);
-    const id = existing?.data?.[0]?.id;
-    if (id) await asc.must("POST", `/v1/betaGroups/${q(groupId)}/relationships/betaTesters`, { data: [{ type: "betaTesters", id }] });
-    else await asc.must("POST", "/v1/betaTesters", { data: {
-      type: "betaTesters", attributes: { email }, relationships: { betaGroups: { data: [{ type: "betaGroups", id: groupId }] } }
+    const attributes: Record<string, string> = { email };
+    if (firstName) attributes.firstName = firstName;
+    if (lastName) attributes.lastName = lastName;
+    await asc.must("POST", "/v1/betaTesters", { data: {
+      type: "betaTesters", attributes, relationships: { betaGroups: { data: [{ type: "betaGroups", id: groupId }] } }
     } });
     added = true;
   }
