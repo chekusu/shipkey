@@ -51,7 +51,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 
 | | |
 |---|---|
-| `POST /grants` | `{"env", "note", "profile"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest, `capability` for a capability (below); `x-cloud-enroll-code` is a new environment's enrolment code (below). |
+| `POST /grants` | `{"env", "note", "profile", "capabilities"}` → `201` with `id`, `status`, `code`, `claim`. Headers `x-cloud-grant-token` (or `Authorization: Bearer`) or `x-cloud-env-key` renew. `profile` asks for a profile of the manifest, `capability` for a capability (below); `x-cloud-enroll-code` is a new environment's enrolment code (below). |
 | `GET /grants/<id>` | Header `x-grant-claim`. While pending: the status. Once approved: issues, once, `token`, `gatewayToken`, `jwtToken` and their expiry. With `x-grant-partial: 1` a Cloudflare token that cannot be minted right now is reported as `"cloudflare": "failed"` and everything else is issued; without it the claim answers 502 and is tried again. |
 | `POST /grants/<id>/mint/<cloudflare\|tailscale>` | With the grant token: mints a credential the claim left out (`"failed"`, or `"on_demand"` under `MINT_ON_DEMAND`). Once per grant and kind; it expires with the grant. |
 | `GET /services/<service>/env` | With the grant token: the values the grant reads, `KEY='value'` lines (`?format=json` for JSON). |
@@ -194,6 +194,30 @@ Approving a capability never touches the environment key, and changing or adding
 environment ask again for its grant or its other capabilities. Revoking the environment ends its capabilities too.
 `mode` and `description` are not part of the hash: a capability changed from `standing` to `once` keeps existing
 approvals until their window ends.
+
+#### Chosen on the approval page
+
+The standing capabilities are also what the owner picks for an environment when approving its grant, so each
+environment holds only what it needs and the shared manifest can keep just what every session needs at start:
+
+- A grant request may name the standing capabilities its session would like: `POST /grants {"env", "capabilities":
+  ["asc.api"]}`. They grant nothing by themselves; unknown names are dropped.
+- `POST /approvals/find` answers, for an environment's request, `choices`: every standing capability with what it gives,
+  its state for this environment (`held`, `changed` since its approval, `none`), whether the session asked for it, and
+  whether it starts ticked (held, changed, asked for, or `"default": true` for an environment never approved before).
+- The approval sends the ticked list with both steps: `POST /grants/<id>/approve/options {"code", "capabilities": [...]}`
+  and `POST /grants/<id>/approve {"code", "capabilities": [...], "credential"}`. The passkey signs the list with each
+  capability's current hash (the challenge's manifest line becomes `<grant hash>\ncapabilities:<digest>`), so another
+  list, or a capability changed in between, does not verify. The environment then holds exactly that list (`env_caps`),
+  each for its own `renewDays`; unticking one takes it away for new grants (issued ones keep it until they expire).
+  An approval without `capabilities` (an older approval app) leaves what the environment holds as it is.
+- The environment's own grant carries every standing capability it holds, folded into its credentials (gateway
+  providers, JWT audiences, Cloudflare policies, seal keys, read keys joined; lifetimes stay the grant's). The claim says
+  which in `capabilities: {"held": [...], "changed": [...]}`. A capability changed since its approval is left out until
+  it is approved again (`changed`), and the grant and the other capabilities renew as before; adding a capability to the
+  manifest changes nobody's grant.
+- A capability's own request (`"capability"`) still works as before, for `once` capabilities and for asking one
+  standing capability between approvals.
 
 ### Enrolment codes
 

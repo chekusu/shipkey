@@ -24,7 +24,9 @@ const TEXT = {
     enroll_title: "A new environment", enroll_lead: "Make a one-time code for it. Its request then reaches you by mail and waits a day; it still needs your approval.",
     enroll_profile: "profile (optional)", enroll_make: "Make a code with passkey",
     enroll_done: "Enrolment code \u2014 shown only now, good for one request until {until}.",
-    enroll_how: "Give it to the new environment: cloud-keys sends it with its first request as header x-cloud-enroll-code."
+    enroll_how: "Give it to the new environment: cloud-keys sends it with its first request as header x-cloud-enroll-code.",
+    k_choices: "Also allow", choices_hint: "Tick what this environment may use. Your passkey signs exactly the ticked list; unticking takes one away. A change to one of them later stops only that one.",
+    c_held: "holds it", c_changed: "changed since you allowed it", c_wanted: "the session asks for it"
   },
   zh: {
     label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
@@ -44,7 +46,9 @@ const TEXT = {
     enroll_title: "新环境", enroll_lead: "给它生成一个一次性登记码。它的申请会发邮件通知你，并保留一天；仍然要你批准。",
     enroll_profile: "权限档（可不填）", enroll_make: "用 passkey 生成登记码",
     enroll_done: "登记码，只显示这一次，{until} 前可用一次。",
-    enroll_how: "交给新环境：cloud-keys 第一次申请时用 header x-cloud-enroll-code 带上它。"
+    enroll_how: "交给新环境：cloud-keys 第一次申请时用 header x-cloud-enroll-code 带上它。",
+    k_choices: "另外允许", choices_hint: "勾选这个环境可以用的权限。passkey 只签勾上的这一组；取消勾选就收回。以后其中一项改了，只停那一项。",
+    c_held: "已有", c_changed: "批准后改过", c_wanted: "会话申请了"
   }
 };
 
@@ -149,11 +153,12 @@ function chips(items) {
 }
 
 // What the grant gives: one group per kind of credential, the items as chips.
-function grantsOf(m) {
+function grantsOf(m, part) {
   if (!m) return el("span", "muted", t("no_manifest"));
   const box = el("div", "groups");
   const group = (label, items) => { const row = el("div"); row.append(el("div", "group-label", label), chips(items)); box.append(row); };
-  box.append(el("div", "", t("hours", { h: m.tokenHours, d: m.renewDays })));
+  // A capability folded into the grant lives as long as the grant: its own hours would only mislead.
+  if (!part) box.append(el("div", "", t("hours", { h: m.tokenHours, d: m.renewDays })));
   if (m.gateway) group(t("g_gateway"), m.gateway.providers);
   if (m.jwt) group(t("g_jwt"), m.jwt.audiences);
   for (const p of m.cloudflare || []) group(t("g_cloudflare", { scope: p.scope + (p.bucket ? " " + p.bucket : "") }), p.permissions);
@@ -164,6 +169,27 @@ function grantsOf(m) {
   for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group(t("g_reads", { svc }), keys);
   return box;
 }
+
+// The standing capabilities the environment may hold: a box each, ticked as the issuer suggests.
+function choicesOf(list) {
+  if (!list || !list.length) return null;
+  const box = el("div", "groups");
+  box.append(el("div", "hint", t("choices_hint")));
+  for (const c of list) {
+    const row = el("label", "choice");
+    const tick = document.createElement("input");
+    tick.type = "checkbox"; tick.checked = c.checked; tick.value = c.name; tick.className = "cap";
+    row.append(tick, el("span", "mono", " " + c.name + " "));
+    const marks = [c.state === "held" ? t("c_held") : c.state === "changed" ? t("c_changed") : null, c.wanted ? t("c_wanted") : null].filter(Boolean);
+    if (marks.length) row.append(el("span", "badge " + (c.state === "changed" ? "warn" : "ok"), marks.join(" \u00b7 ")));
+    if (c.description) row.append(el("div", "muted", c.description));
+    if (c.manifest) row.append(grantsOf(c.manifest, true));
+    box.append(row);
+  }
+  return box;
+}
+
+const ticked = () => (current && current.choices ? [...document.querySelectorAll("input.cap")].filter((b) => b.checked).map((b) => b.value) : undefined);
 
 function rows(dl, pairs) {
   dl.replaceChildren();
@@ -194,6 +220,7 @@ $("find").onsubmit = async (event) => {
       [t("k_asked"), when(current.createdAt)],
       [t("code_label"), el("span", "mono", $("code").value.toUpperCase())],
       [t("k_grants"), grantsOf(current.manifest)],
+      [t("k_choices"), choicesOf(current.choices)],
       [t("k_manifest"), current.manifestCurrent ? null : t("manifest_changed")]
     ]);
     $("yes").disabled = $("no").disabled = !current.manifestCurrent;
@@ -206,8 +233,10 @@ async function act(action) {
   const code = $("code").value;
   $("yes").disabled = $("no").disabled = true;
   try {
-    const options = await api("/grants/" + current.id + "/" + action + "/options", { code });
-    const done = await api("/grants/" + current.id + "/" + action, { code, credential: await sign(options) });
+    // The ticked list goes with both steps: the passkey signs it.
+    const capabilities = action === "approve" ? ticked() : undefined;
+    const options = await api("/grants/" + current.id + "/" + action + "/options", { code, capabilities });
+    const done = await api("/grants/" + current.id + "/" + action, { code, capabilities, credential: await sign(options) });
     $("request").hidden = true;
     const box = $("result"); box.replaceChildren();
     const ok = done.status === "approved" || done.status === "issued";

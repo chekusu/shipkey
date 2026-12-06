@@ -111,6 +111,9 @@ footer a { color: var(--muted); }
 .head-row { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
 .head-row .prompt { margin: 0; }
 .groups { display: grid; gap: .6rem; }
+.choice { display: block; border: 1px solid var(--border); border-radius: .4rem; padding: .5rem .6rem; }
+.choice .groups { margin-top: .4rem; }
+.choice input[type=checkbox] { width: auto; margin: 0 .35rem 0 0; vertical-align: middle; }
 .group-label { color: var(--muted); font-size: 12.5px; margin-bottom: .25rem; }
 .tiny { font-size: 11.5px; }
 [hidden] { display: none !important; }

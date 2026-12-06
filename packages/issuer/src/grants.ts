@@ -27,7 +27,7 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type Manifest, ManifestError, manifestHash, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
+import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
@@ -45,7 +45,7 @@ export interface IssuerConfig {
   manifest: (profile?: string) => Manifest;   // "" or none: the manifest itself; throws ManifestError when broken, ProfileError for an unknown profile
   profiles?: () => string[];           // the manifest's profile names
   capabilities?: () => string[];       // the manifest's capability names
-  capability?: (name: string) => { name: string; mode: CapabilityMode; description: string };   // throws like manifest()
+  capability?: (name: string) => { name: string; mode: CapabilityMode; description: string; default?: boolean };   // throws like manifest()
   approvers: Approver[];
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
@@ -99,6 +99,8 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 // How long an approved "once" capability waits to be collected.
 const CAPABILITY_CLAIM_MS = 30 * 60_000;
+// The most standing capabilities one request may name, or one approval may tick.
+const MAX_CHOICES = 40;
 export type Action = "approve" | "reject" | "revoke" | "list" | "enroll";
 export const ACTIONS: Action[] = ["approve", "reject", "revoke"];
 // The list of grants is behind a passkey too: it names every environment. Its challenge is bound to no grant.
@@ -138,6 +140,8 @@ interface GrantRow {
   ts_deleted_at: number | null;
   notified: string | null;
   profile: string;
+  wanted_caps?: string | null;
+  caps?: string | null;
   enrolled: number;
 }
 
@@ -210,6 +214,71 @@ export class Issuer {
     try { return this.config.capability?.(name) ?? { name, mode: "once", description: "" }; } catch { return { name, mode: null, description: "" }; }
   }
 
+  // The standing capabilities of the manifest: what an environment's grant can carry, chosen on the approval page.
+  private standingNames(): string[] {
+    return (this.config.capabilities?.() ?? []).filter((name) => {
+      try { return this.config.capability?.(name).mode === "standing"; } catch { return false; }
+    });
+  }
+
+  private async capHash(name: string): Promise<string | null> {
+    try { return await manifestHash(this.config.manifest(CAP_PREFIX + name), CAP_PREFIX + name); } catch { return null; }
+  }
+
+  // A list of standing capability names from a client: the known ones, each once, sorted. Unknown names are dropped
+  // (a client may know a capability the manifest has taken out).
+  private standingList(value: unknown): string[] {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) throw new HttpError(400, "capabilities_invalid", "capabilities must be a list of names");
+    const known = this.standingNames();
+    return [...new Set(value.map(String))].filter((name) => known.includes(name)).sort().slice(0, MAX_CHOICES);
+  }
+
+  // The standing capabilities an environment holds: approved, inside their window, unchanged since (held), or changed
+  // since their approval (changed, carried by no grant until approved again).
+  private async envCaps(env: string): Promise<{ held: Record<string, string>; changed: string[] }> {
+    const { results } = await this.db.prepare("SELECT cap, cap_hash FROM env_caps WHERE env = ? AND renew_until > ?")
+      .bind(env, this.now()).all<{ cap: string; cap_hash: string }>();
+    const held: Record<string, string> = {};
+    const changed: string[] = [];
+    for (const row of results) {
+      if ((await this.capHash(row.cap)) === row.cap_hash) held[row.cap] = row.cap_hash;
+      else changed.push(row.cap);
+    }
+    return { held, changed: changed.sort() };
+  }
+
+  // What a grant gives: its manifest, with the standing capabilities in `caps` ({name: hash}) folded in while each is
+  // still the one that was approved.
+  private async effective(base: Manifest, caps: Record<string, string>): Promise<Manifest> {
+    const extras: Manifest[] = [];
+    for (const [name, hash] of Object.entries(caps)) {
+      if ((await this.capHash(name)) === hash) extras.push(this.config.manifest(CAP_PREFIX + name));
+    }
+    return mergeManifests(base, extras);
+  }
+
+  // The choice an approval signs: which standing capabilities the environment holds from now on, each by its current
+  // hash. null when the approver sent none (an older approval app): the environment keeps what it holds.
+  private async choice(row: GrantRow, value: unknown): Promise<{ caps: Record<string, string>; digest: string } | null> {
+    if (value === undefined || value === null) return null;
+    if (row.profile.startsWith(CAP_PREFIX)) throw new HttpError(400, "capabilities_invalid", "A capability's request takes no capabilities");
+    if (!Array.isArray(value) || value.length > MAX_CHOICES) throw new HttpError(400, "capabilities_invalid", "capabilities must be a list of names");
+    const known = this.standingNames();
+    const caps: Record<string, string> = {};
+    for (const name of [...new Set(value.map(String))].sort()) {
+      const hash = known.includes(name) ? await this.capHash(name) : null;
+      if (!hash) throw new HttpError(409, "manifest_changed", `The grant manifest has no standing capability "${name.slice(0, 41)}" (any more)`);
+      caps[name] = hash;
+    }
+    return { caps, digest: await sha256b64(Object.entries(caps).map(([name, hash]) => `${name}=${hash}`).join("\n")) };
+  }
+
+  // What the passkey signs for an approval: the request, and the choice when there is one.
+  private signed(row: GrantRow, choice: { digest: string } | null) {
+    return choice ? { ...row, manifest_hash: `${row.manifest_hash}\ncapabilities:${choice.digest}` } : row;
+  }
+
   view(row: GrantRow) {
     const parts = row.parts ? JSON.parse(row.parts) : {};
     const now = this.now();
@@ -237,6 +306,10 @@ export class Issuer {
       cloudflare: parts.cloudflare ?? null,
       tailscale: parts.tailscale ?? null,
       seal: parts.seal ?? null,
+      // The standing capabilities folded into this grant, and the ones the environment held that changed since
+      // their approval (left out until approved again).
+      capabilities: parts.capabilities ?? null,
+      wantedCapabilities: row.wanted_caps ? JSON.parse(row.wanted_caps) : [],
       envKey: row.env_key,
       notified: row.notified,
       endedAt: iso(row.ended_at),
@@ -321,7 +394,7 @@ export class Issuer {
     throw new HttpError(409, "env_names_exhausted", "No free environment name");
   }
 
-  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
+  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
     const requestedEnv = normalizeEnvName(body?.env);
     const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
     const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
@@ -350,6 +423,8 @@ export class Issuer {
       capMode = this.config.capability?.(capName).mode ?? "once";
     }
     const env = keyEnv ?? (anonymous ? await this.freeEnvName(requestedEnv) : requestedEnv);
+    // The standing capabilities the session would like, ticked for it on the approval page. They grant nothing here.
+    const wanted = capName === null ? this.standingList(body?.capabilities) : [];
     const id = `cg-${randomHex(10)}`;
     // A new environment may come with an enrolment code its owner made on the approval page: its request then waits
     // with the known environments (it is mailed, and the strangers' queue cannot crowd it out). The code is used up
@@ -460,9 +535,10 @@ export class Issuer {
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv && capName === null ? "presented" : null, profile, enrolled ? 1 : 0).run();
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv && capName === null ? "presented" : null, profile, enrolled ? 1 : 0,
+      wanted.length ? JSON.stringify(wanted) : null).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
@@ -507,10 +583,18 @@ export class Issuer {
       await this.end(id, "approved", "superseded", "manifest-changed");
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request; ask again");
     }
+    // The environment's standing capabilities ride along in its own grant (never in a capability's grant).
+    const parts: Record<string, unknown> = {};
+    let folded: Record<string, string> = {};
+    if (!row.profile.startsWith(CAP_PREFIX)) {
+      const caps = await this.envCaps(row.env);
+      folded = caps.held;
+      manifest = await this.effective(manifest, folded);
+      if (Object.keys(folded).length || caps.changed.length) parts.capabilities = { held: Object.keys(folded).sort(), changed: caps.changed };
+    }
     const expiresAt = now + manifest.tokenHours * HOUR;
     const exp = Math.floor(expiresAt / 1000);
     const key = this.config.signingKey;
-    const parts: Record<string, unknown> = {};
     let gatewayToken: string | null = null;
     let jwt: string | null = null;
     let jwtTokens: Record<string, string> | null = null;
@@ -603,10 +687,10 @@ export class Issuer {
     let meta: { changes?: number };
     try {
       ({ meta } = await this.db.prepare(
-        `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?
+        `UPDATE grants SET status = 'issued', issued_at = ?, expires_at = ?, token_hash = ?, read_scope = ?, parts = ?, cf_token_id = ?, cf_account_id = ?, ts_key_id = ?, caps = ?
          WHERE id = ? AND status = 'approved' AND renew_until > ?`
       ).bind(now, expiresAt, await sha256b64(token), JSON.stringify(manifest.read.keys), JSON.stringify(parts),
-        cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, tailscale?.id ?? null, id, now).run());
+        cloudflare?.id ?? null, cloudflare ? cf!.accountId : null, tailscale?.id ?? null, Object.keys(folded).length ? JSON.stringify(folded) : null, id, now).run());
     } catch (err) {
       // The database failed after the provider minted: nothing records these credentials, so they are taken back
       // here (recorded as orphans when the database answers again, deleted directly when it does not). The sweep's
@@ -654,10 +738,11 @@ export class Issuer {
     if (state !== "failed" && state !== "on_demand") {
       throw new HttpError(409, "nothing_to_mint", state && typeof state === "object" ? "This grant already has that credential" : "This grant has no such credential to mint");
     }
-    const manifest = this.manifest(grant.profile);
-    if ((await manifestHash(manifest, grant.profile)) !== grant.manifest_hash) {
+    const base = this.manifest(grant.profile);
+    if ((await manifestHash(base, grant.profile)) !== grant.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this grant was issued; ask for a new grant");
     }
+    const manifest = await this.effective(base, grant.caps ? JSON.parse(grant.caps) : {});
     const expiresAt = grant.expires_at!;
     const now = this.now();
     if (kind === "cloudflare") {
@@ -759,7 +844,35 @@ export class Issuer {
     if (!row) throw new HttpError(404, "check_code_unknown", "No waiting request has this check code");
     let manifest: Manifest | null = null;
     try { manifest = this.manifest(row.profile); } catch { /* shown as missing */ }
-    return { ...this.view(row), manifest, manifestCurrent: manifest ? (await manifestHash(manifest, row.profile)) === row.manifest_hash : false };
+    return {
+      ...this.view(row),
+      manifest,
+      manifestCurrent: manifest ? (await manifestHash(manifest, row.profile)) === row.manifest_hash : false,
+      ...(row.profile.startsWith(CAP_PREFIX) ? {} : { choices: await this.choices(row) })
+    };
+  }
+
+  // The standing capabilities the approval page offers for an environment's request, each with what it gives and
+  // whether it starts ticked: held now, changed since its approval, asked for by the session, or ticked by default
+  // for an environment that has never been approved.
+  private async choices(row: GrantRow) {
+    const { held, changed } = await this.envCaps(row.env);
+    const wanted: string[] = row.wanted_caps ? JSON.parse(row.wanted_caps) : [];
+    const known = Boolean(await this.db.prepare("SELECT 1 AS k FROM env_keys WHERE env = ?").bind(row.env).first());
+    return this.standingNames().map((name) => {
+      const info = this.capabilityView(name);
+      let manifest: Manifest | null = null;
+      try { manifest = this.config.manifest(CAP_PREFIX + name); } catch { /* shown as missing */ }
+      const state = held[name] ? "held" : changed.includes(name) ? "changed" : "none";
+      return {
+        name,
+        description: info.description,
+        manifest,
+        state,
+        wanted: wanted.includes(name),
+        checked: state !== "none" || wanted.includes(name) || (!known && Boolean((info as { default?: boolean }).default))
+      };
+    });
   }
 
   private pendingOnly(row: GrantRow): void {
@@ -767,19 +880,21 @@ export class Issuer {
   }
 
   // Step 1 of an action: the WebAuthn options, with a one-time challenge bound to the action and the grant.
-  async actionOptions(id: string, action: Action, body: { code?: unknown }) {
+  async actionOptions(id: string, action: Action, body: { code?: unknown; capabilities?: unknown }) {
     const row = await this.row(id);
     if (action !== "revoke") this.pendingOnly(row);
+    let choice: { caps: Record<string, string>; digest: string } | null = null;
     if (action === "approve") {
       await this.requireCode(row, body?.code);
       if ((await manifestHash(this.manifest(row.profile), row.profile)) !== row.manifest_hash) {
         throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
       }
+      choice = await this.choice(row, body?.capabilities);
     }
     if (!this.config.approvers.length) throw new HttpError(503, "no_approvers", "No approvers are configured");
     const now = this.now();
     const nonce = randomB64(32);
-    const challenge = await actionChallenge(action, row, nonce);
+    const challenge = await actionChallenge(action, this.signed(row, choice), nonce);
     await this.db.batch([
       this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(now),
       this.db.prepare("INSERT INTO challenges (challenge, nonce, action, grant_id, expires_at) VALUES (?, ?, ?, ?, ?)")
@@ -791,23 +906,26 @@ export class Issuer {
   }
 
   // Step 2: the signed assertion. The challenge is used up whether or not the signature verifies.
-  async act(id: string, action: Action, body: { code?: unknown; credential?: AssertionCredential }) {
+  async act(id: string, action: Action, body: { code?: unknown; credential?: AssertionCredential; capabilities?: unknown }) {
     const row = await this.row(id);
     if (action !== "revoke") this.pendingOnly(row);
     if (action === "approve") await this.requireCode(row, body?.code);
+    // The ticked capabilities are part of what was signed: another list (or a capability changed meanwhile) does not
+    // verify.
+    const choice = action === "approve" ? await this.choice(row, body?.capabilities) : null;
     const credential = body?.credential ?? (body as AssertionCredential);
     const nonce = await this.takeChallenge(credential, action, id);
-    const approver = await this.verify(credential, await actionChallenge(action, row, nonce));
+    const approver = await this.verify(credential, await actionChallenge(action, this.signed(row, choice), nonce));
     const by = `passkey:${approver.name || approver.id.slice(0, 12)}`;
     if (action === "reject") {
       await this.end(id, "pending", "rejected", by);
       return this.view(await this.row(id));
     }
     if (action === "revoke") return this.revoke(row.env, by);
-    return this.approve(row, by);
+    return this.approve(row, by, choice);
   }
 
-  private async approve(row: GrantRow, by: string) {
+  private async approve(row: GrantRow, by: string, choice: { caps: Record<string, string> } | null = null) {
     const manifest = this.manifest(row.profile);
     if ((await manifestHash(manifest, row.profile)) !== row.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
@@ -835,14 +953,31 @@ export class Issuer {
         `UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, renewed_from = ?
          WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND profile = ? AND id != ? AND ? = 1
            AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)`
-      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.profile, row.id, envKey ? 0 : 1, row.id, now)
+      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.profile, row.id, envKey ? 0 : 1, row.id, now),
+      // The ticked standing capabilities: the environment holds exactly these from now on, each for its own window.
+      ...(choice ? this.chosen(row, choice.caps, by, now) : [])
     ]);
     if (updated.meta.changes !== 1) throw new HttpError(409, "grant_not_pending", "This grant is no longer waiting");
-    console.log(JSON.stringify({ event: "grant_approved", grant: row.id, env: row.env, by, newEnvKey: Boolean(envKey) }));
+    console.log(JSON.stringify({ event: "grant_approved", grant: row.id, env: row.env, by, newEnvKey: Boolean(envKey), ...(choice ? { capabilities: Object.keys(choice.caps) } : {}) }));
     if (row.anonymous && !row.enrolled) {
       await this.alert({ kind: "environment_approved", key: row.env, rows: [["Environment", row.env], ["Request", row.id], ["Approved by", by], ["From", row.requested_from], ["Note", row.note]] });
     }
     return { ...this.view(await this.row(row.id)), ...(envKey ? { envKeyValue: envKey } : {}) };
+  }
+
+  private chosen(row: GrantRow, caps: Record<string, string>, by: string, now: number) {
+    const approved = "EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)";
+    const names = Object.keys(caps);
+    return [
+      this.db.prepare(`DELETE FROM env_caps WHERE env = ? AND cap NOT IN (SELECT value FROM json_each(?)) AND ${approved}`)
+        .bind(row.env, JSON.stringify(names), row.id, now),
+      ...names.map((name) => this.db.prepare(
+        `INSERT INTO env_caps (env, cap, cap_hash, renew_until, approved_by, approved_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE ${approved}
+         ON CONFLICT (env, cap) DO UPDATE SET cap_hash = excluded.cap_hash, renew_until = excluded.renew_until,
+           approved_by = excluded.approved_by, approved_at = excluded.approved_at`
+      ).bind(row.env, name, caps[name], now + this.config.manifest(CAP_PREFIX + name).renewDays * DAY, by, now, row.id, now))
+    ];
   }
 
   // A capability touches neither the environment key nor the environment's own approval. "standing": remembered for
@@ -914,7 +1049,7 @@ export class Issuer {
     // Own properties only: "constructor" or "__proto__" as a service name finds nothing.
     const own = (keys: Record<string, string[]>) => (Object.hasOwn(keys, service) && Array.isArray(keys[service]) ? keys[service] : []);
     const issued = own(JSON.parse(grant.read_scope || "{}"));
-    const current = own(this.manifest(grant.profile).read.keys);
+    const current = own((await this.effective(this.manifest(grant.profile), grant.caps ? JSON.parse(grant.caps) : {})).read.keys);
     const names = issued.filter((name) => current.includes(name));
     if (!names.length) throw new HttpError(403, "service_not_allowed", "This grant reads nothing of that service");
     return names;

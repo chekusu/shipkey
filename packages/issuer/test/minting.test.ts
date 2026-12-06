@@ -824,6 +824,96 @@ describe("capabilities", () => {
   });
 });
 
+describe("standing capabilities chosen on the approval page", () => {
+  const HAYA = { mode: "standing", description: "Hayabuild", default: true, jwt: { audiences: ["api.haya.build"] } };
+  const ASC = { mode: "standing", description: "App Store Connect", gateway: { providers: ["asc"] } };
+  const MAIL = { mode: "standing", description: "Send mail", cloudflare: [{ scope: "account", permissions: ["Workers Scripts Read"] }] };
+  const DNS = { mode: "once", cloudflare: [{ scope: "zones", permissions: ["Workers Scripts Read"] }] };
+  const withParts = (over: Record<string, unknown> = {}) => ({ ...MANIFEST, capabilities: { "haya": HAYA, "asc.api": ASC, "mail": MAIL, "dns": DNS, ...over } });
+  const askWith = (name: string, capabilities: unknown, headers: Record<string, string> = {}) =>
+    call("POST", "/grants", { body: { env: name, capabilities }, headers });
+  const approveWith = async (asked: { data: any }, capabilities?: unknown, signed = capabilities) => {
+    const options = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code, capabilities: signed } });
+    if (options.status !== 200) return options;
+    return call("POST", `/grants/${asked.data.id}/approve`, { body: { code: asked.data.code, capabilities, credential: await owner.sign(options.data.publicKey.challenge) } });
+  };
+
+  test("the page offers the standing capabilities, ticked as the session asked and by default", async () => {
+    manifest = withParts();
+    const asked = await askWith("dev-env", ["asc.api", "nope", "dns"]);
+    expect(asked.data.wantedCapabilities).toEqual(["asc.api"]);
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data.choices.map((c: any) => [c.name, c.checked, c.state])).toEqual([
+      ["asc.api", true, "none"], ["haya", true, "none"], ["mail", false, "none"]
+    ]);
+    expect(found.data.choices[0].manifest.gateway.providers).toEqual(["asc"]);
+  });
+
+  test("what is ticked is signed, held by the environment and folded into its grant", async () => {
+    manifest = withParts();
+    const asked = await askWith("dev-env", ["asc.api"]);
+    // A list other than the one signed does not verify.
+    expect((await approveWith(asked, ["asc.api", "mail"], ["asc.api"])).status).toBe(401);
+    const again = await askWith("dev-env", ["asc.api"]);
+    const done = await approveWith(again, ["asc.api", "haya"]);
+    expect(done.status).toBe(200);
+    const got = await collect(again);
+    expect(got.data.capabilities).toEqual({ held: ["asc.api", "haya"], changed: [] });
+    expect(got.data.gatewayProviders).toEqual(["asc", "openai"]);
+    expect(Object.keys(got.data.jwtTokens)).toEqual(["api.haya.build"]);
+    // A new container of the environment gets the same by itself.
+    const next = await ask("dev-env", { "x-cloud-env-key": done.data.envKeyValue });
+    expect(next.data.status).toBe("approved");
+    expect((await collect(next)).data.gatewayProviders).toEqual(["asc", "openai"]);
+  });
+
+  test("a changed capability drops out alone; the grant renews, and the next approval offers it again", async () => {
+    manifest = withParts();
+    const asked = await askWith("dev-env", []);
+    const done = await approveWith(asked, ["asc.api", "haya"]);
+    manifest = withParts({ "asc.api": { ...ASC, gateway: { providers: ["asc", "openrouter"] } } });
+    const next = await ask("dev-env", { "x-cloud-env-key": done.data.envKeyValue });
+    expect(next.data.status).toBe("approved");
+    const got = await collect(next);
+    expect(got.data.capabilities).toEqual({ held: ["haya"], changed: ["asc.api"] });
+    expect(got.data.gatewayProviders).toEqual(["openai"]);
+    // Adding a capability to the manifest stops nobody either.
+    manifest = withParts({ "asc.api": { ...ASC, gateway: { providers: ["asc", "openrouter"] } }, "new.one": { mode: "standing", jwt: { audiences: ["x.example"] } } });
+    expect((await ask("dev-env", { "x-cloud-env-key": done.data.envKeyValue })).data.status).toBe("approved");
+  });
+
+  test("unticking takes a capability away; an approval that sends no list keeps what is held", async () => {
+    manifest = withParts();
+    const first = await approveWith(await askWith("dev-env", []), ["asc.api", "mail"]);
+    const envKey = first.data.envKeyValue;
+    const caps = async () => (await db.prepare("SELECT cap FROM env_caps WHERE env = 'dev-env' AND renew_until > ? ORDER BY cap").bind(now).all<{ cap: string }>()).results.map((r) => r.cap);
+    expect(await caps()).toEqual(["asc.api", "mail"]);
+    // The environment asks to be approved again (its grant manifest changed): an approval without a list (an older
+    // approval app) keeps what it holds; one with a list holds exactly that.
+    const again = async () => {
+      await db.prepare("UPDATE env_keys SET manifest_hash = 'old'").run();
+      const pending = await ask("dev-env", { "x-cloud-env-key": envKey });
+      expect(pending.data.status).toBe("pending");
+      return pending;
+    };
+    expect((await approve(await again())).status).toBe(200);
+    expect(await caps()).toEqual(["asc.api", "mail"]);
+    expect((await approveWith(await again(), ["mail"])).status).toBe(200);
+    expect(await caps()).toEqual(["mail"]);
+    expect((await approveWith(await again(), [])).status).toBe(200);
+    expect(await caps()).toEqual([]);
+  });
+
+  test("a capability's own request takes no list, and an unknown or once capability cannot be ticked", async () => {
+    manifest = withParts();
+    const asked = await askWith("dev-env", []);
+    expect((await approveWith(asked, ["dns"])).data.error).toBe("manifest_changed");
+    const { envKey } = await approved("other-env");
+    const cap = await call("POST", "/grants", { body: { env: "other-env", capability: "mail" }, headers: { "x-cloud-env-key": envKey } });
+    expect((await approveWith(cap, ["mail"])).data.error).toBe("capabilities_invalid");
+  });
+});
+
 describe("enrolment codes", () => {
   const code = async (body: Record<string, unknown> = {}, signer = owner) => {
     const options = await call("POST", "/admin/enroll/options", { body });

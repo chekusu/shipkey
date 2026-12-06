@@ -19,12 +19,15 @@
 //       "mode": "standing",                                 // standing: approved once per environment, renews with it;
 //                                                           // once: this grant only, no renewal
 //       "description": "Send mail from the product domains", // shown on the approval page and in the mail
+//       "default": true,                                     // standing only: ticked on the approval page for a new environment
 //       ...a whole manifest... } }
 // }
 //
 // A capability is a grant of its own next to the environment's grant: asking for one needs the environment's key or a
 // live grant token of it, the approval is per environment and per capability, and its hash is its own. Adding or
 // changing one capability never makes an environment ask again for its grant or its other capabilities.
+// The standing capabilities are also chosen on the approval page of an environment's grant (grants.ts choices()): the
+// owner ticks which the environment holds, and its grant carries those folded into its own credentials (mergeManifests).
 
 import { sha256b64 } from "./crypto";
 
@@ -212,6 +215,8 @@ function capabilityObject(input: unknown, name: string): Record<string, any> {
   if (cap.profiles !== undefined || cap.capabilities !== undefined) fail(`capabilities.${name} cannot have profiles or capabilities of its own`);
   if (cap.mode !== undefined && cap.mode !== "standing" && cap.mode !== "once") fail(`capabilities.${name}.mode must be standing or once`);
   if (cap.description !== undefined && typeof cap.description !== "string") fail(`capabilities.${name}.description must be text`);
+  if (cap.default !== undefined && typeof cap.default !== "boolean") fail(`capabilities.${name}.default must be true or false`);
+  if (cap.default === true && (cap.mode ?? "once") !== "standing") fail(`capabilities.${name}.default is only for standing capabilities`);
   return cap;
 }
 
@@ -226,9 +231,39 @@ export function capabilityNames(input: unknown): string[] {
 }
 
 // How a capability is approved and what the approval page says about it.
-export function capabilityInfo(input: unknown, name: string): { name: string; mode: CapabilityMode; description: string } {
+// `default`: ticked on the approval page for an environment that has not decided about it yet.
+export function capabilityInfo(input: unknown, name: string): { name: string; mode: CapabilityMode; description: string; default: boolean } {
   const cap = capabilityObject(input, name);
-  return { name, mode: cap.mode ?? "once", description: String(cap.description ?? "").slice(0, 200) };
+  return { name, mode: cap.mode ?? "once", description: String(cap.description ?? "").slice(0, 200), default: cap.default === true };
+}
+
+// A grant's manifest with the standing capabilities its environment holds folded in: every credential of each, in the
+// grant's own tokens. Lifetimes stay the grant's (tokenHours, renewDays); lists are joined, Cloudflare policies added.
+// A seal key both name gets the grant's own version (the capability cannot change what the grant's key is).
+export function mergeManifests(base: Manifest, extras: Manifest[]): Manifest {
+  if (!extras.length) return base;
+  const join = (lists: (string[] | undefined)[]) => [...new Set(lists.flatMap((list) => list ?? []))].sort();
+  const all = [base, ...extras];
+  const keys: Record<string, string[]> = {};
+  for (const m of all) for (const [service, list] of Object.entries(m.read.keys)) keys[service] = join([keys[service], list]);
+  // One spec per seal name, the first manifest's that names it (the grant's own first).
+  const seals = new Map<string, SealKeySpec>();
+  for (const m of all) for (const spec of sealSpecs(m)) if (!seals.has(spec.name)) seals.set(spec.name, spec);
+  const plain = (spec: SealKeySpec) => spec.version === 1 && spec.scope === "shared" && !spec.previous.length;
+  const sealKeys = [...seals.values()].filter((spec) => !plain(spec));
+  return normalizeManifest({
+    tokenHours: base.tokenHours,
+    renewDays: base.renewDays,
+    read: { keys },
+    cloudflare: all.flatMap((m) => m.cloudflare),
+    ...(all.some((m) => m.tailscale) ? { tailscale: { tags: join(all.map((m) => m.tailscale?.tags)) } } : {}),
+    ...(all.some((m) => m.jwt) ? { jwt: { audiences: join(all.map((m) => m.jwt?.audiences)) } } : {}),
+    ...(all.some((m) => m.gateway) ? { gateway: { providers: join(all.map((m) => m.gateway?.providers)) } } : {}),
+    ...(seals.size ? { seal: {
+      names: [...seals.values()].filter(plain).map((spec) => spec.name),
+      ...(sealKeys.length ? { keys: sealKeys } : {})
+    } } : {})
+  });
 }
 
 // The manifest of a profile: "" is the manifest itself; "cap:<name>" a capability (without its mode and description); a name, the whole manifest under profiles.<name> (nothing is
@@ -236,7 +271,7 @@ export function capabilityInfo(input: unknown, name: string): { name: string; mo
 export function profileManifest(input: unknown, profile = ""): Manifest {
   if (!profile) return normalizeManifest(input);
   if (profile.startsWith(CAP_PREFIX)) {
-    const { mode: _mode, description: _description, ...rest } = capabilityObject(input, profile.slice(CAP_PREFIX.length));
+    const { mode: _mode, description: _description, default: _default, ...rest } = capabilityObject(input, profile.slice(CAP_PREFIX.length));
     return normalizeManifest(rest);
   }
   const o = manifestObject(input);
