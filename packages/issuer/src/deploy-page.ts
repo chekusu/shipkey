@@ -19,7 +19,7 @@ const TEXT = {
     done_approved: "Approved. The waiting run collects its token within seconds; if the run has given up, run it again within the hour.",
     done_rejected: "Rejected. This commit will not get a deploy token.",
     state: "This deploy approval is {status}.", s_used: "used", missing: "No deploy approval in this link.",
-    sheet_title: "Deploy approval", deploy_of: "Deploy {ref} at {sha}", by: "{actor}", approve_short: "Approve", k_workers: "Workers",
+    deploy_of: "Deploy {ref} at {sha}", by: "{actor}", approve_short: "Approve", k_workers: "Workers",
     see_changes: "Changes since {sha}", done_title_ok: "Approved", done_title_no: "Rejected", k_scope: "Cloudflare"
   },
   zh: {
@@ -34,7 +34,7 @@ const TEXT = {
     done_approved: "已批准。等待中的运行几秒内会领到 token；如果它已经放弃了，一小时内重新运行一次即可。",
     done_rejected: "已拒绝。这次提交不会拿到部署 token。",
     state: "这个部署审批的状态是：{status}。", s_used: "已使用", missing: "链接里没有部署审批编号。",
-    sheet_title: "部署审批", deploy_of: "部署 {ref} 的 {sha}", by: "{actor}", approve_short: "批准", k_workers: "Worker",
+    deploy_of: "部署 {ref} 的 {sha}", by: "{actor}", approve_short: "批准", k_workers: "Worker",
     see_changes: "{sha} 以来的改动", done_title_ok: "已批准", done_title_no: "已拒绝", k_scope: "Cloudflare"
   }
 };
@@ -58,7 +58,6 @@ ${topBar("label")}
 
 <section>
   <div id="request" class="sheet" hidden>
-    <div class="sheet-head"><span id="mark"></span><span class="eyebrow"><b>SHIPKEY</b> · <span data-i18n="sheet_title"></span></span><span id="state" class="badge"></span></div>
     <div id="body">
       <div class="who" id="who"></div>
       <div id="what"></div>
@@ -147,8 +146,6 @@ function tokenMay(d) {
 
 let current = null;
 let permissions = null;   // what the token may do, as tiles; kept from the first answer
-const mark = signMark(24, false);
-$("mark").append(mark.el);
 $("yes-ic").append(icon("faceid"));
 $("more-ic").append(icon("chevron"));
 
@@ -156,14 +153,12 @@ function render() {
   const d = current;
   if (d.permissions && d.permissions.length) permissions = d.permissions;
   const repo = GH.test(d.repository) ? "https://github.com/" + d.repository : null;
-  const state = $("state");
-  state.textContent = status(d.status);
-  state.className = "badge " + ({ pending: "warn", approved: "ok", used: "ok", rejected: "bad" }[d.status] || "");
   // Who asks: a deploy rule, not an agent. Its name, and the repository it deploys.
   const who = $("who"); who.replaceChildren();
   const text = el("div", "who-text");
   text.append(el("div", "who-name", d.rule), el("div", "who-sub mono", d.repository));
-  who.append(avatar("package", true), text);
+  const state = el("span", "badge who-state " + ({ pending: "warn", approved: "ok", used: "ok", rejected: "bad" }[d.status] || ""), status(d.status));
+  who.append(avatar("package", true), text, state);
   // What: this commit of this branch, with the commit and what changed since the last approved deploy.
   const what = el("div", "bubble");
   what.append(el("span", "mono", t("deploy_of", { ref: String(d.ref || "").replace("refs/heads/", ""), sha: String(d.sha).slice(0, 7) })));
@@ -208,17 +203,14 @@ async function act(action) {
   let sheet = null;
   try {
     const options = await api("/ci/approvals/" + current.id + "/" + action + "/options");
-    mark.set("waiting");
     sheet = signing($("done"), $("body"));
     current = await api("/ci/approvals/" + current.id + "/" + action, { credential: await sign(options) });
     const ok = action === "approve";
-    mark.set(ok ? "done" : "still");
     render();
     $("body").hidden = true;
     $("result").replaceChildren();
     sheet.done(ok, t(ok ? "done_title_ok" : "done_title_no"), t(ok ? "done_approved" : "done_rejected"));
   } catch (err) {
-    mark.set("failed");
     if (sheet) sheet.failed();
     $("yes").disabled = !current.ruleCurrent; $("no").disabled = false;
     notice(err.message, "bad");

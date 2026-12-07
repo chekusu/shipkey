@@ -7,7 +7,7 @@
 import { BRAND_MARKS, LINE_ICONS, MARK_CIRCLE, MARK_KEY, MARK_LOOP } from "./icons";
 
 export const APPROVAL_CSS = `
-.sheet { background: var(--surface); border: 1px solid var(--line); border-radius: 24px; padding: 1.1rem 1.25rem 1.25rem; margin: 0 0 1rem; }
+.sheet { background: var(--surface); border: 1px solid var(--line); border-radius: 24px; padding: 1.25rem 1.25rem 1.25rem; margin: 0 0 1rem; }
 .sheet-head { display: flex; align-items: center; gap: .55rem; margin: 0 0 1.1rem; min-height: 26px; }
 .sheet-head .eyebrow { font: 600 13px var(--sans); color: var(--muted); letter-spacing: .02em; flex: 1; }
 .sheet-head .eyebrow b { letter-spacing: .06em; }
@@ -19,7 +19,8 @@ export const APPROVAL_CSS = `
 .avatar .ic { width: 36px; height: 36px; }
 .avatar.plain { color: var(--muted); }
 .avatar.plain .ic { width: 28px; height: 28px; }
-.who-text { min-width: 0; }
+.who-text { min-width: 0; flex: 1; }
+.who-state { align-self: flex-start; }
 .who-name { font: 600 22px/1.25 var(--mono); color: var(--text); overflow-wrap: anywhere; }
 .who-sub { color: var(--muted); font-size: 15px; margin-top: 2px; }
 .who-sub.warn { color: var(--warning); }

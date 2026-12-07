@@ -32,7 +32,7 @@ const TEXT = {
     k_effect: "If you approve", k_id: "Request", k_worst: "Worst case", k_tier: "Risk", tech: "Technical details",
     tier_green: "read-only or easily undone", tier_yellow: "writes or spends within a limit", tier_red: "spends, publishes, cannot be undone or changes access",
     red_hint: "This one cannot be undone: open its technical details and read them before you can approve.",
-    sheet_title: "Grant request", session_of: "{agent} session", hours_short: "{h} hours", k_renews: "Renews", renews: "for {d} days",
+    session_of: "{agent} session", hours_short: "{h} hours", k_renews: "Renews", renews: "for {d} days",
     k_asked_as: "Asked as", approve_short: "Approve", done_title_ok: "Approved", done_title_no: "Rejected", done_no: "{env} gets nothing.",
     choices_title: "Also allow"
   },
@@ -61,7 +61,7 @@ const TEXT = {
     k_effect: "批了会怎样", k_id: "申请编号", k_worst: "最坏情况", k_tier: "风险", tech: "技术细节",
     tier_green: "只读或容易撤回", tier_yellow: "有上限的写入或花费", tier_red: "花钱、对外、不可撤回或改权限",
     red_hint: "这一项不可撤回：先展开技术细节看完，才能批准。",
-    sheet_title: "授权申请", session_of: "{agent} 云端会话", hours_short: "{h} 小时", k_renews: "续期", renews: "{d} 天内自动续期",
+    session_of: "{agent} 云端会话", hours_short: "{h} 小时", k_renews: "续期", renews: "{d} 天内自动续期",
     k_asked_as: "申请的名称", approve_short: "批准", done_title_ok: "已批准", done_title_no: "已拒绝", done_no: "{env} 什么也拿不到。",
     choices_title: "另外允许"
   }
@@ -100,7 +100,6 @@ ${topBar("label")}
   </div>
 
   <div id="request" class="sheet" hidden>
-    <div class="sheet-head"><span id="mark"></span><span class="eyebrow"><b>SHIPKEY</b> · <span data-i18n="sheet_title"></span></span></div>
     <div id="body">
       <div class="who" id="who"></div>
       <div id="why"></div>
@@ -274,8 +273,6 @@ const ticked = () => (current && current.choices ? [...document.querySelectorAll
 
 let current = null;
 let busy = false;
-const mark = signMark(24, false);
-$("mark").append(mark.el);
 $("yes-ic").append(icon("faceid"));
 $("more-ic").append(icon("chevron"));
 
@@ -344,11 +341,9 @@ async function act(action) {
     // The ticked list goes with both steps: the passkey signs it.
     const capabilities = action === "approve" ? ticked() : undefined;
     const options = await api("/grants/" + current.id + "/" + action + "/options", { code, capabilities });
-    mark.set("waiting");
     sheet = signing($("done"), $("body"));
     const done = await api("/grants/" + current.id + "/" + action, { code, capabilities, credential: await sign(options) });
     const ok = done.status === "approved" || done.status === "issued";
-    mark.set(ok ? "done" : "still");
     const box = sheet.done(ok, t(ok ? "done_title_ok" : "done_title_no"), t(ok ? "done_ok" : "done_no", { env: current.env }));
     if (done.envKeyValue) {
       const secret = el("div", "secret");
@@ -364,7 +359,6 @@ async function act(action) {
       box.append(secret);
     }
   } catch (err) {
-    mark.set("failed");
     if (sheet) sheet.failed();
     busy = false;
     $("no").disabled = false; gate();
