@@ -98,12 +98,12 @@ describe("mcp transport", () => {
     expect(tools.map((t: any) => t.name).sort()).toEqual(["add_reason", "check_deploy", "get_deployment", "get_status", "list_capabilities", "request_capability", "request_grant", "wait_for_approval"]);
     for (const t of tools) {
       expect(t.inputSchema.type).toBe("object");
-      expect(t.annotations).toMatchObject({ destructiveHint: false, openWorldHint: false });
+      expect(t.annotations).toMatchObject({ destructiveHint: t.name === "add_reason", openWorldHint: false });
       expect(typeof t.annotations.readOnlyHint).toBe("boolean");
     }
     // add_reason only changes the text beside a waiting request: it says so, and calling it twice changes nothing more.
     const addReason = tools.find((t: any) => t.name === "add_reason");
-    expect(addReason.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    expect(addReason.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: true });
     expect(addReason.description).toContain("approves, grants, revokes and deletes nothing");
     expect((await rpc("nope/nope")).data.error.code).toBe(-32601);
   });
