@@ -20,7 +20,6 @@ export const APPROVAL_CSS = `
 .avatar.plain { color: var(--muted); }
 .avatar.plain .ic { width: 28px; height: 28px; }
 .who-text { min-width: 0; flex: 1; }
-.who-state { align-self: flex-start; }
 .who-name { font: 600 22px/1.25 var(--mono); color: var(--text); overflow-wrap: anywhere; }
 .who-sub { color: var(--muted); font-size: 15px; margin-top: 2px; }
 .who-sub.warn { color: var(--warning); }

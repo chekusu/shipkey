@@ -4,7 +4,7 @@
 // own passkey assertion.
 
 import { APPROVAL_CSS, APPROVAL_SCRIPT, APPROVAL_TEXT } from "./approval-ui";
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop, SHEET_HEAD } from "./brand";
 
 const TEXT = {
   en: {
@@ -118,7 +118,7 @@ ${pageHead("Grants")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 
 <div class="tabs" role="tablist">
   <button id="tab-approve" role="tab" aria-selected="true" data-i18n="tab_approve"></button>
@@ -135,6 +135,7 @@ ${topBar("label")}
   </div>
 
   <div id="request" class="sheet" hidden>
+    ${SHEET_HEAD}
     <div id="body">
       <div class="who" id="who"></div>
       <div id="why"></div>
