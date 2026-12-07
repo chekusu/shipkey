@@ -123,7 +123,7 @@ The `shipkey` CLI gets keys out of plain-text `.env` files and into your vault:
 curl -fsSL https://shipkey.dev/install.sh | bash   # or: npm i -g shipkey
 
 shipkey scan                  # find every key this project uses (40+ providers recognised)
-shipkey push --references     # move them into 1Password or Bitwarden; leave op:// references on disk
+shipkey push --references     # move them into 1Password and leave op:// references on disk (Bitwarden: plain `push`, files stay as they are)
 shipkey status                # what is missing, what is only on this disk, what is out of date
 shipkey sync cloudflare       # send keys where they must live, such as your gateway's Worker secrets
 ```

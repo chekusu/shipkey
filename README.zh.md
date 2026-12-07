@@ -118,7 +118,7 @@ cd ../gateway && npx wrangler secret put OPENAI_API_KEY && npx wrangler deploy
 curl -fsSL https://shipkey.dev/install.sh | bash   # 或者：npm i -g shipkey
 
 shipkey scan                  # 找出项目用到的每一把 key（识别 40 多家服务商）
-shipkey push --references     # 搬进 1Password 或 Bitwarden，磁盘上只留 op:// 引用
+shipkey push --references     # 搬进 1Password，磁盘上只留 op:// 引用（Bitwarden 用 `push`，本地文件不变）
 shipkey status                # 缺什么、哪些只在本机、哪些过期了
 shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Worker 的 secrets
 ```

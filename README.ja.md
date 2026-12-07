@@ -118,7 +118,7 @@ cd ../gateway && npx wrangler secret put OPENAI_API_KEY && npx wrangler deploy
 curl -fsSL https://shipkey.dev/install.sh | bash   # または：npm i -g shipkey
 
 shipkey scan                  # プロジェクトで使うキーをすべて検出（40 以上のプロバイダ）
-shipkey push --references     # 1Password か Bitwarden に移し、ディスクには op:// 参照だけ
+shipkey push --references     # 1Password に移し、ディスクには op:// 参照だけ（Bitwarden は `push`、ファイルはそのまま）
 shipkey status                # 足りないもの、このディスクだけにあるもの、古いもの
 shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイの Worker secrets など）
 ```
