@@ -281,7 +281,7 @@ describe("deploy approvals", () => {
     const view = await call(`/ci/approvals/${first.data.approval}`, null, {}, gated());
     expect(view.data).toMatchObject({ status: "pending", rule: "gateway-deploy", ruleCurrent: true, repository: "acme/infra", sha: SHA, previousSha: null, actor: "some-agent", runId: "987", minutes: 30 });
     expect(view.data.cloudflare[0]).toMatchObject({ scope: "worker", workers: [WORKER] });
-    expect(view.data.permissions).toEqual([{ kind: "cloudflare", detail: "worker", count: 1, items: [{ icon: "cf.workers", label: "Workers", write: false }] }]);
+    expect(view.data.permissions).toEqual([{ kind: "cloudflare", detail: "worker", count: 1, items: [{ icon: "cf.workers", label: "Workers", write: true }] }]);
 
     const approved = await decide(first.data.approval, "approve");
     expect(approved.status).toBe(200);
