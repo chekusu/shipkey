@@ -21,6 +21,10 @@ import {
   checkDomain, domainCanonical, type DomainOutcome, type DomainSpec, DomainSpecError, domainSpec, parseDomainAsk, priceDrift, type Registrar,
   registerDomain, registrationStatus
 } from "./domain";
+import {
+  brandEntry, type BrandStoreWriter, emailCanonical, type EmailCloudflare, type EmailSpec, EmailSpecError, type EmailSteps, ensureSending, parseEmailSpec,
+  signBrands
+} from "./brands";
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -65,6 +69,12 @@ export interface ProvisionerConfig {
   // The domain part (src/domain.ts): a token that may check and register domains, and the most one plan may cost (USD).
   registrar?: Registrar | null;
   domainMaxTotal?: number | null;
+  // The brand-email part (src/brands.ts): a token that may onboard sending domains and add their DNS records, the KV
+  // namespace the mail sender reads approved brands from, and domains a brand may never send from.
+  emailCloudflare?: EmailCloudflare | null;
+  brandStore?: BrandStoreWriter | null;
+  brandStoreKey?: string;
+  emailBlockedDomains?: string[];
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -84,6 +94,8 @@ const BACKEND_HANDOVER_MS = 7 * 86_400_000;
 const BACKEND_STATES = ["provisioned", "failed", "refused"];
 const DOMAIN_POLL_MS = 3 * 86_400_000;
 const DOMAIN_REFRESH_MS = 20_000;
+const EMAIL_RETRY_MS = 30 * 60_000;
+const EMAIL_GIVE_UP_MS = 14 * 86_400_000;
 
 export function requestCode(): string {
   let chars = "";
@@ -110,18 +122,21 @@ export interface Plan {
   apple: AppleSpec | null;
   backend?: BackendSpec | null;
   domain?: DomainSpec | null;
+  email?: EmailSpec | null;
 }
 
 // What the hash covers, in order. A plan without an apple or a backend block hashes exactly as before they existed, so
 // requests made then stay approvable. With a backend block the apple slot is always there (null without one), so the
 // two can never stand in for each other. The TYO runner rebuilds this list from what GET /backend/approved hands it.
 // With a domain block both slots are always there (null when absent) and the domain's canonical form comes last, so
-// the backend stays at the same index and plans without a domain hash as before.
+// the backend stays at the same index and plans without a domain hash as before. An email block works the same way:
+// the apple, backend and domain slots are always there with it (null when absent) and its canonical form comes last.
 export const planParts = (plan: Plan): unknown[] => [
   plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience,
-  ...(plan.apple || plan.backend || plan.domain ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
-  ...(plan.backend || plan.domain ? [plan.backend ? backendCanonical(plan.backend) : null] : []),
-  ...(plan.domain ? [domainCanonical(plan.domain)] : [])
+  ...(plan.apple || plan.backend || plan.domain || plan.email ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
+  ...(plan.backend || plan.domain || plan.email ? [plan.backend ? backendCanonical(plan.backend) : null] : []),
+  ...(plan.domain || plan.email ? [plan.domain ? domainCanonical(plan.domain) : null] : []),
+  ...(plan.email ? [emailCanonical(plan.email)] : [])
 ];
 export const planHash = (plan: Plan) => sha256b64(JSON.stringify(planParts(plan)));
 
@@ -135,7 +150,12 @@ interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
   audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
   decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null; backend?: string | null;
-  domain?: string | null;
+  domain?: string | null; email?: string | null;
+}
+
+interface EmailRow {
+  request_id: string; product: string; domain: string; state: string; steps: string; attempts: number; created_at: number; updated_at: number;
+  next_at: number; until_at: number; mailed: string | null;
 }
 
 interface DomainRow {
@@ -168,7 +188,7 @@ export class Provisioner {
     return {
       product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days,
       audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null, backend: row.backend ? JSON.parse(row.backend) : null,
-      domain: row.domain ? JSON.parse(row.domain) : null
+      domain: row.domain ? JSON.parse(row.domain) : null, email: row.email ? JSON.parse(row.email) : null
     };
   }
 
@@ -178,7 +198,20 @@ export class Provisioner {
       id: row.id, status: row.status, product: plan.product, worker: plan.worker, secretName: plan.secretName,
       providers: plan.providers, days: plan.days, audience: plan.audience, note: row.note, requestedBy: row.requested_by,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), decidedAt: iso(row.decided_at), decidedBy: row.decided_by,
-      token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null, domain: plan.domain ?? null
+      token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null, domain: plan.domain ?? null,
+      email: plan.email ?? null
+    };
+  }
+
+  private async emailOf(id: string) {
+    return this.db.prepare("SELECT * FROM email_setups WHERE request_id = ?").bind(id).first<EmailRow>();
+  }
+
+  private emailView(run: EmailRow | null) {
+    if (!run) return null;
+    return {
+      domain: run.domain, state: run.state, steps: JSON.parse(run.steps) as EmailSteps, attempts: run.attempts, updatedAt: iso(run.updated_at),
+      nextAt: run.state === "waiting" ? iso(run.next_at) : null, until: iso(run.until_at)
     };
   }
 
@@ -230,7 +263,7 @@ export class Provisioner {
     return asker;
   }
 
-  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown; domain?: unknown }) {
+  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown; domain?: unknown; email?: unknown }) {
     const asker = await this.asker(request);
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
@@ -257,7 +290,13 @@ export class Provisioner {
       if (err instanceof DomainSpecError) throw new HttpError(400, "bad_domain", err.message);
       throw err;
     }
-    if (!providers.length && !apple && !backend && !ask) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple, backend or domain block)");
+    let email: EmailSpec | null;
+    try { email = parseEmailSpec(body?.email, product, { blockedDomains: this.config.emailBlockedDomains }); } catch (err) {
+      if (err instanceof EmailSpecError) throw new HttpError(400, "bad_email", err.message);
+      throw err;
+    }
+    if (email && !this.config.brandStore) throw new HttpError(503, "email_not_configured", "This provisioner has no brand store (BRAND_STORE)");
+    if (!providers.length && !apple && !backend && !ask && !email) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple, backend, domain or email block)");
     const unknown = providers.filter((p) => !this.config.providers.includes(p));
     if (unknown.length) throw new HttpError(400, "provider_not_offered", `Not offered: ${unknown.join(", ")}`);
     const days = Number(body?.days ?? this.config.maxDays);
@@ -275,18 +314,18 @@ export class Provisioner {
       }
     }
     const now = this.now();
-    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend, domain };
+    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend, domain, email };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
       audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
       decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null,
-      backend: backend ? backendCanonical(backend) : null, domain: domain ? domainCanonical(domain) : null
+      backend: backend ? backendCanonical(backend) : null, domain: domain ? domainCanonical(domain) : null, email: email ? emailCanonical(email) : null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend, domain)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend, row.domain).run();
-    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}${domain ? ` domain ${domain.name} ${domain.total} ${domain.currency}` : ""}`);
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend, domain, email)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend, row.domain, row.email).run();
+    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}${domain ? ` domain ${domain.name} ${domain.total} ${domain.currency}` : ""}${email ? ` email ${email.domain}` : ""}`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
     return { request: this.view(row), code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), notified };
@@ -300,20 +339,25 @@ export class Provisioner {
     return {
       id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple),
       backend: this.backendView(await this.backendOf(row.id)),
-      domain: this.domainView(await this.refreshDomain(await this.domainOf(row.id), DOMAIN_REFRESH_MS))
+      domain: this.domainView(await this.refreshDomain(await this.domainOf(row.id), DOMAIN_REFRESH_MS)),
+      email: this.emailView(await this.emailOf(row.id))
     };
   }
 
   // The asker runs the App Store steps again now, e.g. right after it created the app record. Same auth as asking.
+  // Also runs a brand-email setup that waits (e.g. right after the domain's registration finished).
   async retry(request: Request, id: string) {
     await this.asker(request);
     if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
     const setup = await this.setupOf(id);
+    const emailRun = await this.emailOf(id);
     const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first<RequestRow>();
-    if (!setup || !row) throw new HttpError(404, "not_found", "This request has no App Store setup");
+    if ((!setup && !emailRun) || !row) throw new HttpError(404, "not_found", "This request has no App Store or email setup");
     const apple = this.plan(row).apple;
-    if (setup.state !== "waiting") return { id, apple: this.setupView(setup, apple) };
-    return { id, apple: this.setupView(await this.runSetup(setup), apple) };
+    const email = emailRun ? this.emailView(emailRun.state === "waiting" ? await this.runEmail(emailRun) : emailRun) : null;
+    if (!setup) return { id, apple: null, email };
+    if (setup.state !== "waiting") return { id, apple: this.setupView(setup, apple), email };
+    return { id, apple: this.setupView(await this.runSetup(setup), apple), email };
   }
 
   private async byCode(code: unknown): Promise<RequestRow> {
@@ -327,7 +371,7 @@ export class Provisioner {
     const row = await this.byCode(body?.code);
     return {
       request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple), backendRun: this.backendView(await this.backendOf(row.id)),
-        domainRun: this.domainView(await this.domainOf(row.id)) }
+        domainRun: this.domainView(await this.domainOf(row.id)), emailRun: this.emailView(await this.emailOf(row.id)) }
     };
   }
 
@@ -468,6 +512,7 @@ export class Provisioner {
     if (plan.apple && !this.config.asc) throw new HttpError(503, "asc_not_configured", "The provisioner has no App Store Connect key");
     if (plan.backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
     if (plan.domain && !this.config.registrar) throw new HttpError(503, "domain_not_configured", "This provisioner cannot register domains");
+    if (plan.email && !this.config.brandStore) throw new HttpError(503, "email_not_configured", "This provisioner has no brand store (BRAND_STORE)");
     const now = this.now();
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
@@ -477,12 +522,15 @@ export class Provisioner {
     const backendRun = plan.backend ? await this.handOver(row, plan.backend, approval) : null;
     // The domain next, for the same reason; it charges the card, so it is sent once and only polled after that.
     const domainRun = plan.domain ? await this.startDomain(row, plan.domain) : null;
+    // The brand email after the domain: when the same plan registers the domain, its zone may not exist yet, and the
+    // setup waits for it.
+    const emailRun = plan.email ? await this.startEmail(row, plan.email) : null;
     if (!plan.providers.length) {
-      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : ""].filter(Boolean).join("; "));
+      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : "", plan.email ? `email ${plan.email.domain}` : ""].filter(Boolean).join("; "));
       const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
       return {
         ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-        backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun)
+        backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun)
       };
     }
     const gid = `pg-${randomHex(10)}`;
@@ -506,7 +554,7 @@ export class Provisioner {
       await this.publishRevoked();
       await this.audit("write_failed", row.id, plan.product, approver, message);
       console.error(`provision ${row.id}: ${message}`);
-      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun) };
+      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun) };
     }
     const replaced = await this.db.prepare(
       "UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE worker = ? AND secret_name = ? AND gid != ? AND revoked_at IS NULL RETURNING gid"
@@ -521,7 +569,7 @@ export class Provisioner {
     const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
     return {
       ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-      backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun)
+      backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun)
     };
   }
 
@@ -653,6 +701,77 @@ export class Provisioner {
     return this.settleDomain(run, outcome);
   }
 
+  // The brand-email steps of an approved plan: recorded, then run once now; the cron runs what is still waiting.
+  private async startEmail(row: RequestRow, email: EmailSpec): Promise<EmailRow> {
+    const now = this.now();
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO email_setups (request_id, product, domain, state, steps, created_at, updated_at, next_at, until_at)
+       VALUES (?, ?, ?, 'waiting', '{}', ?, ?, ?, ?)`
+    ).bind(row.id, row.product, email.domain, now, now, now, now + EMAIL_GIVE_UP_MS).run();
+    return this.runEmail((await this.emailOf(row.id))!);
+  }
+
+  private async runEmail(run: EmailRow): Promise<EmailRow> {
+    const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(run.request_id).first<RequestRow>();
+    const email = row ? this.plan(row).email : null;
+    if (!row || !email) return run;
+    const before = JSON.parse(run.steps) as EmailSteps;
+    const steps: EmailSteps = {};
+    // The brand first: the mail sender falls back to its own address while the domain cannot send yet, but already shows
+    // the product's name and icon.
+    const published = await this.publishBrands();
+    steps.brand = published === true ? (before.brand === "added" || before.brand === "present" ? "present" : "added") : `error: ${published}`;
+    try {
+      Object.assign(steps, await ensureSending(this.f, this.config.emailCloudflare ?? null, email.domain));
+    } catch (err) {
+      steps.sending = `error: ${(err as Error).message.slice(0, 200)}`;
+    }
+    const done = ["added", "present"];
+    const now = this.now();
+    const ok = done.includes(steps.brand!) && done.includes(steps.sending ?? "") && done.includes(steps.dns ?? "");
+    const state = ok ? "done" : now >= run.until_at ? "failed" : "waiting";
+    const next: EmailRow = { ...run, state, steps: JSON.stringify(steps), attempts: run.attempts + 1, updated_at: now, next_at: now + EMAIL_RETRY_MS };
+    await this.db.prepare("UPDATE email_setups SET state = ?, steps = ?, attempts = ?, updated_at = ?, next_at = ? WHERE request_id = ?")
+      .bind(next.state, next.steps, next.attempts, next.updated_at, next.next_at, run.request_id).run();
+    if (next.state !== run.state || next.steps !== run.steps) {
+      await this.audit(`email_${next.state}`, run.request_id, run.product, null, next.steps);
+      console.log(JSON.stringify({ event: "email_setup", request: run.request_id, product: run.product, domain: run.domain, state: next.state, steps }));
+    }
+    // One mail per outcome; a first run that waits only reports (the domain may be registering in the same plan).
+    const outcome = `${next.state}:${Object.entries(steps).filter(([, v]) => !done.includes(String(v))).map(([k]) => k).join(",")}`;
+    if (outcome !== run.mailed && (next.state !== "waiting" || run.attempts >= 1)) {
+      const sent = await this.notifyEmail(row, email, next, steps);
+      if (sent) await this.db.prepare("UPDATE email_setups SET mailed = ? WHERE request_id = ?").bind(outcome, run.request_id).run();
+      next.mailed = sent ? outcome : run.mailed;
+    }
+    return next;
+  }
+
+  // Signs every approved brand into the store the mail sender reads. true, or why it could not.
+  async publishBrands(): Promise<true | string> {
+    const store = this.config.brandStore;
+    const key = this.config.signingKey;
+    if (!store) return "no brand store (BRAND_STORE)";
+    if (!key) return "no signing key";
+    const { results } = await this.db.prepare(
+      "SELECT r.email FROM email_setups e JOIN requests r ON r.id = e.request_id WHERE r.status = 'approved' AND r.email IS NOT NULL ORDER BY e.created_at"
+    ).all<{ email: string }>();
+    // A product asked again (say, a new icon): the latest approval wins.
+    const byId = new Map<string, ReturnType<typeof brandEntry>>();
+    for (const r of results) {
+      const spec = JSON.parse(r.email) as EmailSpec;
+      byId.delete(spec.id);
+      byId.set(spec.id, brandEntry(spec));
+    }
+    try {
+      await store.put(this.config.brandStoreKey || "brands", await signBrands(key, [...byId.values()], this.now()));
+      return true;
+    } catch (err) {
+      console.error(`brands: the store could not be written: ${(err as Error).message}`);
+      return `the brand store could not be written: ${(err as Error).message.slice(0, 120)}`;
+    }
+  }
+
   private async startSetup(row: RequestRow, apple: AppleSpec): Promise<SetupRow> {
     const now = this.now();
     await this.db.prepare(
@@ -725,6 +844,52 @@ export class Provisioner {
     ).all<DomainRow>();
     for (const run of domains) {
       try { await this.refreshDomain(run, 0); } catch (err) { console.error(`domain ${run.request_id}: ${(err as Error).message}`); }
+    }
+    const { results: emails } = await this.db.prepare("SELECT * FROM email_setups WHERE state = 'waiting' AND next_at <= ? ORDER BY next_at LIMIT 10").bind(now).all<EmailRow>();
+    for (const run of emails) {
+      try { await this.runEmail(run); } catch (err) { console.error(`email setup ${run.request_id}: ${(err as Error).message}`); }
+    }
+    // A lost write is made good: the store always holds every approved brand.
+    if (this.config.brandStore && !emails.length) {
+      const any = await this.db.prepare("SELECT 1 AS x FROM email_setups LIMIT 1").first<{ x: number }>();
+      if (any) await this.publishBrands();
+    }
+  }
+
+  // The outcome of the brand-email steps: done, given up, or still waiting after a retry.
+  private async notifyEmail(row: RequestRow, email: EmailSpec, run: EmailRow, steps: EmailSteps): Promise<boolean> {
+    const m = this.config.mailer;
+    if (!m || !m.to.length) return false;
+    const zh = m.locale === "zh";
+    const title = run.state === "done"
+      ? (zh ? `${email.name} 的邮件准备好了` : `${email.name} sends its own mail now`)
+      : run.state === "failed"
+        ? (zh ? `${email.name} 的邮件没有准备完` : `The mail of ${email.name} is not fully set up`)
+        : (zh ? `${email.name} 的邮件还在等` : `The mail of ${email.name} is still waiting`);
+    const intro = run.state === "done"
+      ? (zh ? `账户邮件从 no-reply@${email.domain} 发出，用 ${email.name} 的名字和图标。` : `Account mail goes out from no-reply@${email.domain}, with the name and icon of ${email.name}.`)
+      : run.state === "failed"
+        ? (zh ? "14 天里一直没完成，已停止重试。在那之前邮件仍从统一地址发，但已经用产品的名字。" : "It did not finish in 14 days and stopped retrying. Mail still goes out from the shared address, with the product's name.")
+        : (zh ? "有的步骤还在等，每 30 分钟重试一次。在那之前邮件从统一地址发，但已经用产品的名字。" : "Some steps are waiting; they are tried again every 30 minutes. Meanwhile mail goes out from the shared address, with the product's name.");
+    const parts: MailParts = {
+      preheader: title, eyebrow: zh ? "品牌邮件" : "brand email", title, intro,
+      rows: [[zh ? "产品" : "Product", row.product], ...emailRows(email, zh),
+        ...(Object.keys(EMAIL_STEP_LABEL) as (keyof typeof EMAIL_STEP_LABEL)[]).map((k) => [EMAIL_STEP_LABEL[k][zh ? 1 : 0], stepText(steps[k] ?? "waiting", zh)] as [string, string]),
+        [zh ? "申请编号" : "Request", row.id]],
+      outro: zh ? "每一步都先检查再添加，不会改动或删除已有的 DNS 记录。" : "Every step checks first and only adds what is missing; no DNS record is changed or removed.",
+      footer: zh ? "shipkey provisioner · 邮件里没有任何密钥" : "shipkey provisioner · this mail holds no key"
+    } as MailParts;
+    try {
+      const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000)
+      });
+      return res.ok;
+    } catch {
+      return false;
     }
   }
 
@@ -826,10 +991,12 @@ export class Provisioner {
           ? `${row.requested_by} 申请在 App Store Connect 准备好产品 ${row.product} 的 iOS App，并登记自动发布 TestFlight。${plan.domain ? `同时注册域名 ${plan.domain.name}（扣款）。` : ""}`
           : plan.domain
             ? `${row.requested_by} 申请为产品 ${row.product} 在 Cloudflare 注册域名 ${plan.domain.name}。批准后立即从账户默认的付款方式扣款，不能退款。`
-            : `${row.requested_by} 申请为产品 ${row.product} 准备 TYO 后端。`,
+            : plan.backend
+              ? `${row.requested_by} 申请为产品 ${row.product} 准备 TYO 后端。`
+              : `${row.requested_by} 申请让产品 ${row.product} 用自己的品牌和域名发账户邮件。`,
       rows: [
         ["产品", plan.product], ...(plan.providers.length ? [["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")], ["有效期", `${plan.days} 天`]] as [string, string][] : []),
-        ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ["备注", row.note], ["申请编号", row.id]
+        ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ...emailRows(plan.email ?? null, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -846,10 +1013,12 @@ export class Provisioner {
           ? `${row.requested_by} asks to set up the iOS app of ${row.product} in App Store Connect and register its TestFlight releases.${plan.domain ? ` It also registers ${plan.domain.name} (paid).` : ""}`
           : plan.domain
             ? `${row.requested_by} asks to register ${plan.domain.name} with Cloudflare for the product ${row.product}. Approving charges the account's default payment method at once; it cannot be refunded.`
-            : `${row.requested_by} asks to set up the TYO backend of ${row.product}.`,
+            : plan.backend
+              ? `${row.requested_by} asks to set up the TYO backend of ${row.product}.`
+              : `${row.requested_by} asks to let ${row.product} send its account mail as its own brand from its own domain.`,
       rows: [
         ["Product", plan.product], ...(plan.providers.length ? [["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")], ["Valid for", `${plan.days} days`]] as [string, string][] : []),
-        ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ["Note", row.note], ["Request", row.id]
+        ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ...emailRows(plan.email ?? null, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,
@@ -887,6 +1056,20 @@ function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
   if (apple.hayabuild) rows.push([zh ? "Hayabuild" : "Hayabuild", `${apple.hayabuild.id} ← ${apple.hayabuild.repo} (${apple.hayabuild.scheme})${zh ? "，每次合并发 TestFlight" : ", TestFlight on every merge"}`]);
   return rows;
 }
+
+// Rows of the request mail and the setup mail that describe the brand-email part.
+function emailRows(e: EmailSpec | null, zh: boolean): [string, string][] {
+  if (!e) return [];
+  const rows: [string, string][] = [
+    [zh ? "品牌邮件" : "Brand email", `${e.name} <no-reply@${e.domain}>`],
+    [zh ? "开通发信" : "Sending domain", zh ? `${e.domain}（Cloudflare Email Sending，补上缺的 DNS 记录）` : `${e.domain} (Cloudflare Email Sending, missing DNS records added)`]
+  ];
+  if (e.iconUrl) rows.push([zh ? "邮件图标" : "Mail icon", e.iconUrl]);
+  if (e.clientIds.length || e.domains.some((d) => d !== e.domain)) rows.push([zh ? "识别" : "Recognised by", [...e.domains, ...e.clientIds].join(", ")]);
+  return rows;
+}
+
+const EMAIL_STEP_LABEL = { brand: ["Brand registered", "品牌登记"], sending: ["Sending domain", "开通发信"], dns: ["DNS records", "DNS 记录"] } as const;
 
 // Rows of the request mail that describe the domain part: the name, the years and the price the passkey approves.
 function domainRows(d: DomainSpec | null, zh: boolean): [string, string][] {
