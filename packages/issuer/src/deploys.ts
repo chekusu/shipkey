@@ -87,7 +87,7 @@ const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Dat
 export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> | null, assets?: string) {
   const zh = locale === "zh";
   // The deploy token's permissions, as the app shows them; the repository first.
-  const items: PermissionItem[] = [{ icon: "github", label: row.repository.split("/").pop() || "GitHub" }, ...cloudflareItems(rule?.cloudflare ?? [])];
+  const items: PermissionItem[] = [{ icon: "github", label: "GitHub", sub: "Actions" }, ...cloudflareItems(rule?.cloudflare ?? [])];
   const who = { avatar: "package", name: row.repository, detail: `${row.ref.replace("refs/heads/", "")} · ${row.sha.slice(0, 7)}` };
   const commit = `https://github.com/${row.repository}/commit/${row.sha}`;
   const parts: MailParts = zh ? {
