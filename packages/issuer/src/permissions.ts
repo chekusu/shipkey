@@ -31,7 +31,7 @@ export function providerItem(id: string): PermissionItem {
 // "Workers Scripts Write", "D1 Write", "Zone DNS Edit": the product is the icon, the verb is the pen.
 export function cloudflareItem(permission: string): PermissionItem {
   const lower = permission.toLowerCase();
-  const write = lower.endsWith("write") || lower.endsWith("edit");
+  const write = /(write|edit|editor)$/.test(lower);
   const products: [string, string, string][] = [
     ["workers r2", "bucket", "R2"], ["r2", "bucket", "R2"], ["kv", "table", "KV"], ["d1", "database", "D1"],
     ["pages", "cf.pages", "Pages"], ["dns", "globe", "DNS"], ["workers", "cf.workers", "Workers"]
