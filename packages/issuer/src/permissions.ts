@@ -36,7 +36,14 @@ export function cloudflareItem(permission: string): PermissionItem {
     ["workers r2", "bucket", "R2"], ["r2", "bucket", "R2"], ["kv", "table", "KV"], ["d1", "database", "D1"],
     ["pages", "cf.pages", "Pages"], ["dns", "globe", "DNS"], ["workers", "cf.workers", "Workers"]
   ];
-  for (const [match, icon, label] of products) if (lower.includes(match)) return { icon, label, write };
+  for (const [match, icon, label] of products) {
+    if (!lower.includes(match)) continue;
+    // Workers has several parts (Scripts, Routes, Tail): name the part, or two tiles would read the same.
+    // "Individual Workers Editor" edits the scripts it is scoped to.
+    const part = label !== "Workers" ? "" : /^individual workers/.test(lower) ? "Script"
+      : permission.replace(/^Workers\s*/i, "").replace(/\s*(Read|Write|Edit|Editor)$/i, "");
+    return part ? { icon, label, sub: part, write } : { icon, label, write };
+  }
   return { icon: "cf.cloudflare", label: permission.replace(/ (Read|Write|Edit)$/, ""), write };
 }
 

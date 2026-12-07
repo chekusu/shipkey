@@ -340,7 +340,7 @@ export function escapeHtml(text: string): string {
   return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-// Mails look like shipkey.dev and the app: a near-black page, the lockup, a pill above a two-tone title, what is asked
+// Mails look like shipkey.dev and the app: a near-black page, the mark and the name, a pill above a two-tone title, what is asked
 // for as permission tiles (a pen on what may write), one green button. Tables and inline styles only (what mail
 // clients render); images are PNGs on shipkey.dev, each with an alt text, so a mail that blocks images still reads.
 export const MAIL_ASSETS = "https://shipkey.dev/brand/mail";
@@ -390,12 +390,15 @@ export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets: strin
   const e = escapeHtml;
   const font = `font-family:${MAIL_SANS[locale]};`;
   const mono = `font-family:${MAIL_MONO};`;
+  // Text, escaped, with a word joiner after each dot inside a name (cloud.sandbank.dev, a@b.com), so Gmail and Apple
+  // Mail don't turn names into blue links; web addresses stay as they are.
+  const t = (text: string) => /^https?:\/\//.test(text) ? e(text) : e(text).replace(/([.@])(?=\w)/g, "$1&#8288;");
   const img = (file: string, w: number, h: number, alt: string, style = "") =>
     `<img src="${e(`${assets}/${file}`)}" width="${w}" height="${h}" alt="${e(alt)}" style="display:block;border:0;outline:none;width:${w}px;height:${h}px;${style}">`;
 
   const who = p.who ? `<tr><td style="padding:0 0 18px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
 <td style="vertical-align:middle;padding-right:10px;">${img(`avatar-${p.who.avatar}.png`, 34, 34, "")}</td>
-<td style="vertical-align:middle;"><div style="${mono}color:${c.text};font-size:13px;line-height:1.3;">${e(p.who.name)}</div>${p.who.detail ? `<div style="${font}color:${c.muted};font-size:12px;line-height:1.4;">${e(p.who.detail)}</div>` : ""}</td>
+<td style="vertical-align:middle;"><div style="${mono}color:${c.text};font-size:13px;line-height:1.3;">${t(p.who.name)}</div>${p.who.detail ? `<div style="${font}color:${c.muted};font-size:12px;line-height:1.4;">${t(p.who.detail)}</div>` : ""}</td>
 </tr></table></td></tr>` : "";
 
   const tier = p.tier ? `<tr><td style="padding:0 0 14px;"><span style="${font}display:inline-block;font-size:12px;font-weight:700;color:#000000;background:${TIER_COLOR[p.tier.level]};border-radius:999px;padding:4px 12px;">${e(p.tier.label)}</span></td></tr>` : "";
@@ -403,19 +406,19 @@ export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets: strin
   const facts = p.facts?.length ? `<tr><td style="padding:0 0 18px;">${p.facts.map((f) => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 10px;"><tr>
 <td style="background:${c.bg};border:1px solid ${c.line};border-left:3px solid ${f.tone === "why" ? c.green : f.tone === "warn" ? c.danger : c.line};border-radius:12px;padding:12px 14px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="padding-bottom:4px;"><tr>${f.icon ? `<td style="vertical-align:middle;padding-right:6px;">${img(`ic-${f.icon}.png`, 16, 16, "")}</td>` : ""}<td style="${font}vertical-align:middle;color:${c.muted};font-size:12px;line-height:1.4;">${e(f.label)}</td></tr></table>
-<div style="${font}color:${c.text};font-size:15px;line-height:1.6;white-space:pre-wrap;">${e(f.text)}</div>
+<div style="${font}color:${c.text};font-size:15px;line-height:1.6;white-space:pre-wrap;">${t(f.text)}</div>
 </td></tr></table>`).join("")}</td></tr>` : "";
   const items = p.items?.length ? `<tr><td style="padding:4px 0 10px;">
 ${p.itemsLabel ? `<div style="${font}color:${c.muted};font-size:12px;padding-bottom:10px;">${e(p.itemsLabel)}</div>` : ""}
-<div style="font-size:0;line-height:0;">${p.items.map((it) => `<div style="display:inline-block;vertical-align:top;width:${it.sub ? 124 : 64}px;margin:0 6px 12px 0;text-align:center;">
-<div style="width:48px;padding-left:${it.sub ? 42 : 12}px;">${img(`${it.icon}${it.write ? "-w" : ""}.png`, 48, 48, it.write ? `${it.label} (write)` : it.label)}</div>
-<div style="${font}color:${c.text};font-size:11px;line-height:1.3;padding-top:2px;">${e(it.label)}</div>
-${it.sub ? `<div style="${mono}color:${c.muted};font-size:10px;line-height:1.3;word-break:break-all;">${e(it.sub)}</div>` : ""}
-</div>`).join("")}</div></td></tr>` : "";
+<div style="font-size:0;line-height:0;">${p.items.map((it) => { const wide = (it.sub?.length ?? 0) > 10; return `<div style="display:inline-block;vertical-align:top;width:${wide ? 124 : 72}px;margin:0 4px 12px 0;text-align:center;">
+<div style="width:48px;padding-left:${wide ? 42 : 16}px;">${img(`${it.icon}${it.write ? "-w" : ""}.png`, 48, 48, it.write ? `${it.label} (write)` : it.label)}</div>
+<div style="${font}color:${c.text};font-size:11px;line-height:1.3;padding-top:2px;">${t(it.label)}</div>
+${it.sub ? `<div style="${mono}color:${c.muted};font-size:10px;line-height:1.3;word-break:break-all;">${t(it.sub)}</div>` : ""}
+</div>`; }).join("")}</div></td></tr>` : "";
 
   const rows = p.rows.filter(([, v]) => v).map(([k, v, icon]) => `<tr>
 <td width="1%" style="${font}padding:7px 18px 7px 0;color:${c.muted};font-size:13px;vertical-align:top;white-space:nowrap;border-top:1px solid ${c.line};">${icon ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td style="vertical-align:middle;padding-right:7px;">${img(`ic-${icon}.png`, 16, 16, "")}</td><td style="${font}vertical-align:middle;color:${c.muted};font-size:13px;white-space:nowrap;">${e(k)}</td></tr></table>` : e(k)}</td>
-<td style="${/[\u3000-\u9fff]/.test(v) ? `${font}font-size:13.5px;` : `${mono}font-size:12.5px;`}padding:7px 0;color:${c.text};vertical-align:top;word-break:break-all;border-top:1px solid ${c.line};">${e(v)}</td></tr>`).join("");
+<td style="${/[\u3000-\u9fff]/.test(v) ? `${font}font-size:13.5px;` : `${mono}font-size:12.5px;`}padding:7px 0;color:${c.text};vertical-align:top;word-break:break-all;border-top:1px solid ${c.line};">${t(v)}</td></tr>`).join("");
 
   const code = p.code ? `<tr><td style="padding:22px 0 0;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:8px;"><tr><td style="vertical-align:middle;padding-right:7px;">${img("ic-code.png", 16, 16, "")}</td><td style="${font}vertical-align:middle;color:${c.muted};font-size:12px;">${e(p.codeLabel ?? "Check code")}</td></tr></table>
@@ -433,22 +436,25 @@ ${it.sub ? `<div style="${mono}color:${c.muted};font-size:10px;line-height:1.3;w
 <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${e(p.preheader)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${c.bg};"><tr><td align="center" style="padding:32px 14px 40px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;">
-<tr><td style="padding:0 4px 22px;"><a href="https://shipkey.dev" style="text-decoration:none;">${img("shipkey-lockup-white.png", 78, 30, "shipkey", `color:${c.text};${font}font-size:18px;font-weight:700;`)}</a></td></tr>
+<tr><td style="padding:0 4px 22px;"><a href="https://shipkey.dev" style="text-decoration:none;"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td style="vertical-align:middle;padding-right:9px;">${img("shipkey-tile.png", 30, 30, "")}</td>
+<td style="${font}vertical-align:middle;color:${c.text};font-size:19px;font-weight:700;letter-spacing:-0.3px;">shipkey</td>
+</tr></table></a></td></tr>
 <tr><td style="background:${c.card};border:1px solid ${c.line};border-radius:20px;padding:30px 28px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 <tr><td style="padding:0 0 16px;"><span style="${font}display:inline-block;font-size:12px;color:${c.muted};border:1px solid ${c.line};border-radius:999px;padding:4px 12px;"><span style="color:${c.green};">&#9679;</span>&nbsp; ${e(p.eyebrow)}</span></td></tr>
-<tr><td style="${font}color:${c.text};font-size:26px;font-weight:800;line-height:1.25;letter-spacing:-0.5px;padding-bottom:${p.accent ? 0 : 14}px;">${e(p.title)}</td></tr>
+<tr><td style="${font}color:${c.text};font-size:26px;font-weight:800;line-height:1.25;letter-spacing:-0.5px;padding-bottom:${p.accent ? 0 : 14}px;">${t(p.title)}</td></tr>
 ${p.accent ? `<tr><td style="${font}color:${c.green};font-size:26px;font-weight:800;line-height:1.25;letter-spacing:-0.5px;padding-bottom:16px;">${e(p.accent)}</td></tr>` : ""}
 ${tier}${who}
-<tr><td style="${font}color:${c.muted};font-size:15px;line-height:1.65;padding-bottom:18px;">${e(p.intro)}</td></tr>
+<tr><td style="${font}color:${c.muted};font-size:15px;line-height:1.65;padding-bottom:18px;">${t(p.intro)}</td></tr>
 ${facts}${items}
 <tr><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rows}</table></td></tr>
 ${code}${button}
-${p.outro ? `<tr><td style="${font}color:${c.muted};font-size:13px;line-height:1.65;padding-top:22px;">${e(p.outro)}</td></tr>` : ""}
+${p.outro ? `<tr><td style="${font}color:${c.muted};font-size:13px;line-height:1.65;padding-top:22px;">${t(p.outro)}</td></tr>` : ""}
 </table></td></tr>
 <tr><td align="center" style="padding:22px 4px 0;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
-<td style="vertical-align:middle;padding-right:8px;">${img("shipkey-icon-muted.png", 16, 16, "")}</td>
+<td style="vertical-align:middle;padding-right:8px;">${img("shipkey-tile.png", 16, 16, "")}</td>
 <td style="${font}vertical-align:middle;color:${c.muted};font-size:12px;line-height:1.6;">${e(p.footer)} &middot; <a href="https://shipkey.dev" style="color:${c.muted};text-decoration:underline;">shipkey.dev</a></td>
 </tr></table></td></tr>
 </table></td></tr></table></body></html>`;
@@ -464,7 +470,7 @@ export function mailText(p: MailParts): string {
     ...(p.who ? [p.who.detail ? `${p.who.name} · ${p.who.detail}` : p.who.name, ""] : []),
     p.intro,
     ...(p.facts ?? []).flatMap((f) => ["", `${f.label}${/[\u3000-\u9fff]/.test(f.label) ? "：" : ": "}${f.text}`]),
-    ...(p.items?.length ? ["", `${p.itemsLabel ? `${p.itemsLabel}: ` : ""}${p.items.map((i) => `${i.sub ?? i.label}${i.write ? " (write)" : ""}`).join(", ")}`] : []),
+    ...(p.items?.length ? ["", `${p.itemsLabel ? `${p.itemsLabel}: ` : ""}${p.items.map((i) => `${!i.sub ? i.label : i.sub.startsWith(i.label) || i.sub.length > 10 ? i.sub : `${i.label} ${i.sub}`}${i.write ? " (write)" : ""}`).join(", ")}`] : []),
     "",
     ...p.rows.filter(([, v]) => v).map(([k, v]) => `${k.padEnd(width)}  ${v}`),
     ...(p.code ? ["", `${p.codeLabel ?? "Check code"}: ${p.code}`] : []),
