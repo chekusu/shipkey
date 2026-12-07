@@ -2,9 +2,9 @@
 // public key, ready to add to APPROVERS. It changes nothing on the server: the passkey counts only once the deployment's
 // configuration lists it, so adding an approver is always a reviewed configuration change.
 
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "approver passkey", title: "Create an approver passkey", lead_1: "Makes a passkey for", lead_2: "on this device. It approves nothing until its public key is added to the issuer's APPROVERS configuration.",
     create: "Create passkey", result: "Add this to APPROVERS (a public key, safe to share):", no_public_key: "This browser does not expose the public key; try another one."
@@ -12,6 +12,10 @@ const TEXT = {
   zh: {
     label: "审批 passkey", title: "创建审批用的 passkey", lead_1: "在这台设备上为", lead_2: "创建一个 passkey。把它的公钥加进 issuer 的 APPROVERS 配置之前，它什么都批不了。",
     create: "创建 passkey", result: "把下面这段加进 APPROVERS（这是公钥，可以给别人看）：", no_public_key: "这个浏览器拿不到公钥，换一个浏览器试试。"
+  },
+  ja: {
+    label: "承認用 passkey", title: "承認用の passkey を作成", lead_1: "このデバイスで", lead_2: "の passkey を作成します。公開鍵を issuer の APPROVERS 設定に追加するまでは、何も承認できません。",
+    create: "passkey を作成", result: "これを APPROVERS に追加してください（公開鍵なので共有しても問題ありません）：", no_public_key: "このブラウザでは公開鍵を取得できません。別のブラウザでお試しください。"
   }
 };
 
@@ -24,7 +28,7 @@ ${pageHead("Approver passkey")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 <p class="prompt">passkey create</p>
 <h1 data-i18n="title"></h1>
 <p class="lead"><span data-i18n="lead_1"></span> <code id="rp"></code> <span data-i18n="lead_2"></span></p>
@@ -36,7 +40,7 @@ ${PAGE_FOOTER}
 </main>
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT)}
+${i18nScript(TEXT, "register")}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 $("rp").textContent = CONFIG.rpId;
@@ -65,8 +69,7 @@ $("form").onsubmit = async (event) => {
     box.append(p, pre, copy);
     out.append(box);
   } catch (err) {
-    const n = document.createElement("div"); n.className = "notice bad"; n.textContent = (err && err.message) || String(err);
-    out.append(n);
+    toast(errMessage(err), "bad");
   }
 };
 </script>

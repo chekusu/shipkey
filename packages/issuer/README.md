@@ -75,6 +75,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /app/unpair` | Signed by a paired device: forget it. |
 | `GET /.well-known/shipkey.json` | At the domain's root: what this deployment is (name, relying party, origin, where the API is), for an app that pairs with it. |
 | `GET /healthz` | Says the issuer is up. |
+| `POST /mcp` | A remote MCP server (Streamable HTTP, stateless): the agent's requests as tools. It never hands out a credential ("MCP" below). |
 
 ## Configuration
 
@@ -365,6 +366,49 @@ should hold two (the current and the next), or it cannot be moved without a gap.
 cannot present it to another service. `jwtToken` (also `npmToken`) is the JWT that names every audience, kept for
 clients that read it; once they send `jwtTokens[<audience>]` instead, set `JWT_COMBINED=false`. A JWT cannot be
 recalled before it expires; a service that wants revocation to reach it checks its `grant` claim against `/revoked`.
+
+## MCP
+
+`POST {base}/mcp` is a remote [MCP](https://modelcontextprotocol.io) server, so any MCP host (Codex, ChatGPT, Claude,
+Cursor, ...) can ask this issuer for an approval with tools instead of a script. It is stateless Streamable HTTP: one
+JSON-RPC message per POST, answered with JSON; `GET` answers 405 (no event stream), and a request from a browser page
+of another origin is refused.
+
+| Tool | |
+|---|---|
+| `get_deployment` | The deployment's name, where the person approves, whether new environments need an enrolment code, its profiles. |
+| `request_grant` | `{why, env?, profile?, capabilities?, enroll_code?}`: a request for the environment's grant. A check code, the approval link, and a `ticket`. Asks nothing while the environment's approval holds. |
+| `wait_for_approval` | `{ticket, seconds?}`: pending, approved, rejected or lapsed; waits up to 50 s while pending. |
+| `add_reason` | `{ticket, why}`: the reason of a waiting request (the agent's `why`, as `POST /grants/<id>/why`). |
+| `list_capabilities` | The manifest's capabilities: mode, tier, what approving does, and whether the environment holds each. |
+| `request_capability` | `{capability, why}`: a standing capability for the environment. Asks nothing when it is held. |
+| `get_status` | The environment's approval window, its standing capabilities, its live grants and what waits. |
+| `check_deploy` | `{link}`: a deploy approval's state, from its link or `ca-…` id. Read only. |
+
+What it leaves out is the point:
+
+- **No credential goes through it.** It returns no grant token, gateway token, JWT, environment key or provider key, and
+  it never collects a grant. The claim of a request it makes is sealed in the `ticket` (AES-GCM, with a key derived
+  from `GRANT_SIGNING_KEY`), which only these tools open, and only to read the request's state, add its reason, or end
+  an approved request that nobody will collect (so it does not count as a live grant). The credentials reach the
+  environment as they always do: the owner gets the **environment key** when they approve a new environment and adds
+  it to the environment's secrets; there the plugin's script (`shipkey-agent ensure`) gets the grant without asking
+  again while the approval lasts.
+- **It approves nothing.** Every request waits for the owner's passkey with its check code, exactly like one from the
+  script, and goes through the same queues and limits (a stranger's request lapses after 30 minutes; with
+  `ANONYMOUS_REQUESTS=false` it needs an enrolment code).
+- **It knows an environment by what the script sends**: `x-cloud-env-key`, or a live grant token in
+  `x-cloud-grant-token` (or `Authorization: Bearer`), and a new environment's `x-cloud-enroll-code` (or the tool's
+  `enroll_code`). A host sends them as headers of the server: the plugin's MCP settings read them from
+  `SHIPKEY_ENV_KEY`, and in Claude Code on the web the network secret for the issuer's host adds the key by itself.
+  Without them the caller is a stranger: it can ask for a grant and read `get_deployment`, nothing else.
+  `list_capabilities`, `request_capability` and `get_status` answer only an environment that proves itself.
+- A capability of mode `once` belongs to the one request that collects it, so the tools refuse it: ask for it with
+  `shipkey-agent need <name>` where the commands run.
+
+Requests from hosted clients (ChatGPT, say) come from their provider's addresses, so the per-IP limits (`RATE_LIMITER`,
+the strangers' queue) are shared by everyone who uses the issuer through that provider. That is fine for one person's
+deployment; a shared one should ask for enrolment codes.
 
 ## A native app
 

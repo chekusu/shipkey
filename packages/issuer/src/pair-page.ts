@@ -5,9 +5,9 @@
 //     domain's passkeys natively) it pairs that device key with a passkey here.
 // The page holds no session and the fragment never reaches the server.
 
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "pair a device", title: "Pair the approval app", lead: "A paired phone is told when a request waits and lists what is waiting. It cannot approve by itself: every approval still needs your passkey.",
     how: "Open this page's address on the phone that has the Shipkey app, or scan a pairing code the app shows.",
@@ -21,6 +21,13 @@ const TEXT = {
     eyebrow: "设备", k_name: "名称", k_key: "密钥指纹", pair: "用 passkey 配对",
     hint: "确认指纹和 App 里显示的一致。passkey 只签这台设备的密钥，不签别的。",
     done: "已配对。回到 App 即可。", bad: "这个配对链接不完整，请从 App 里重新开始。"
+  },
+  ja: {
+    label: "デバイスのペアリング", title: "承認アプリをペアリング", lead: "ペアリングしたスマートフォンには、リクエストが待機しているときに通知が届き、待機中の一覧も見られます。スマートフォンだけでは承認できません。承認には毎回 passkey が必要です。",
+    how: "Shipkey アプリが入っているスマートフォンでこのページのアドレスを開くか、アプリに表示されるペアリングコードを読み取ってください。",
+    eyebrow: "デバイス", k_name: "名前", k_key: "キーのフィンガープリント", pair: "passkey でペアリング",
+    hint: "フィンガープリントがアプリの表示と一致することを確認してください。passkey はこのデバイスのキーだけに署名します。",
+    done: "ペアリングしました。アプリに戻ってください。", bad: "このペアリングリンクは不完全です。アプリからやり直してください。"
   }
 };
 
@@ -33,7 +40,7 @@ ${pageHead("Pair a device")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 
 <section>
   <p class="prompt">pair --device</p>
@@ -58,16 +65,17 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT)}
+${i18nScript(TEXT, "pair")}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const notice = (text, kind) => { const n = document.createElement("div"); n.className = "notice " + (kind || ""); n.textContent = text; $("result").replaceChildren(n); };
+// Errors come as a note at the top of the screen.
+const notice = (text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } const n = document.createElement("div"); n.className = "notice " + (kind || ""); n.textContent = text; $("result").replaceChildren(n); };
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  if (!res.ok) throw apiError(res.status, data);
   return data;
 }
 
@@ -109,7 +117,7 @@ else {
       notice(t("done"), "ok");
     } catch (err) {
       $("yes").disabled = false;
-      notice(err.message, "bad");
+      notice(errMessage(err), "bad");
     }
   };
 }

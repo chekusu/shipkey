@@ -25,6 +25,7 @@
 //   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
+//   POST {base}/mcp                             a remote MCP server: ask, explain, wait, check; never a credential (mcp.ts)
 
 import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
@@ -32,6 +33,7 @@ import { Devices } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
+import { handleMcp } from "./mcp";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { capabilityInfo, capabilityNames, profileManifest, profileNames } from "./manifest";
@@ -39,6 +41,7 @@ import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { pairPage } from "./pair-page";
+import { cloudflareGroups, permissionGroups } from "./permission-groups";
 import { registerPage } from "./register";
 import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
@@ -418,6 +421,27 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   const issuer = await issuerFor(env);
 
+  if (path === "/mcp") {
+    if (method === "POST" && await limited(env, request, "mcp")) return json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Rate limited" } });
+    let apps: string[] = [];
+    try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
+    let deployApprovals = false;
+    try { deployApprovals = parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
+    return handleMcp(request, {
+      issuer,
+      deploys: () => deploysFor(env),
+      manifest: env.GRANT_MANIFEST,
+      name: env.RP_NAME || "shipkey issuer",
+      origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
+      base,
+      approveUrl: env.APPROVE_URL || null,
+      ticketSecret: env.GRANT_SIGNING_KEY || null,
+      anonymousRequests: env.ANONYMOUS_REQUESTS !== "false",
+      deployApprovals,
+      apps
+    }, body);
+  }
+
   if (path === "/revoked" && method === "GET") {
     const own = await issuer.revokedIds();
     let upstreams: string[];
@@ -454,7 +478,13 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/approvals/find" && method === "POST") {
     // The check code is the only thing standing between a stranger and a request's details: guessing is throttled.
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
-    return json(200, await issuer.findByCode((await body(request)).code));
+    const found = await issuer.findByCode((await body(request)).code);
+    // The page draws what is asked as icon tiles, grouped as the app does.
+    return json(200, {
+      ...found,
+      permissions: permissionGroups(found.manifest),
+      ...(found.choices ? { choices: found.choices.map((c) => ({ ...c, permissions: permissionGroups(c.manifest) })) } : {})
+    });
   }
   if ((path === "/ci/token" || path === "/ci/sign") && method === "POST") {
     if (await limited(env, request, "ci")) return json(429, { error: "rate_limited" });
@@ -469,10 +499,12 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
     const deploys = deploysFor(env);
     const id = decode(approval[1]);
-    if (!approval[2]) return json(200, await deploys.view(id));
+    // What the page shows carries what the token may do as icon tiles.
+    const shown = (view: Awaited<ReturnType<typeof deploys.view>>) => ({ ...view, permissions: cloudflareGroups(view.cloudflare) });
+    if (!approval[2]) return json(200, shown(await deploys.view(id)));
     const action = approval[2] as DeployAction;
     if (!DEPLOY_ACTIONS.includes(action)) return json(404, { error: "not_found" });
-    return json(200, approval[3] ? await deploys.actionOptions(id, action) : await deploys.act(id, action, await body(request)));
+    return json(200, approval[3] ? await deploys.actionOptions(id, action) : shown(await deploys.act(id, action, await body(request))));
   }
   if (path === "/admin/list/options" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });

@@ -30,6 +30,10 @@ export interface AppleSpec {
 
 const BUNDLE_ID = /^[A-Za-z0-9][A-Za-z0-9.-]{1,154}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+// A repository on GitHub (owner/name), or on a git server Hayabuild already reaches by its own token, such as
+// Chekusu's Forgejo: its URL (https://git.chekusu.com/owner/name) or Hayabuild's id for it (forgejo:owner/name).
+// Hayabuild decides which servers and owners it builds; nobody connects a server or pastes a token for this.
+const SOURCE_REPO = /^(?:[a-z][a-z0-9-]{0,30}:|https:\/\/[a-z0-9.-]+(?::\d+)?\/)[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}?(?:\.git)?$/;
 const TEAM = /^[A-Z0-9]{10}$/;
 const RELEASE_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const PATHLIKE = /^[^\u0000-\u001f\u007f]{1,200}$/;
@@ -62,7 +66,7 @@ export function parseAppleSpec(raw: unknown, product: string, defaults: { teamId
     const prepare = h.prepare === undefined || h.prepare === null ? null : text(h.prepare, 500) || null;
     const releasePaths = Array.isArray(h.releasePaths) ? h.releasePaths.map(String) : [];
     if (!RELEASE_ID.test(id)) throw new AppleSpecError("apple.hayabuild.id: lowercase letters, digits and dashes");
-    if (!REPO.test(repo)) throw new AppleSpecError("apple.hayabuild.repo: owner/name");
+    if (!REPO.test(repo) && !SOURCE_REPO.test(repo)) throw new AppleSpecError("apple.hayabuild.repo: owner/name on GitHub, or the repository's URL on Chekusu's Forgejo (https://git.chekusu.com/owner/name)");
     if (!PATHLIKE.test(project) || !/\.(xcodeproj|xcworkspace)$/.test(project)) throw new AppleSpecError("apple.hayabuild.project: the .xcodeproj or .xcworkspace");
     if (!scheme) throw new AppleSpecError("apple.hayabuild.scheme: the scheme to archive");
     if (!TEAM.test(teamId)) throw new AppleSpecError("apple.hayabuild.teamId: the 10-character Apple team ID");
