@@ -101,24 +101,24 @@ export function digestMessage(d: DigestData, approveUrl: string | null, locale: 
   const soon = d.held.filter((h) => h.renewUntil - d.to < WEEK);
   const heldText = (h: DigestData["held"][number]) =>
     `${h.env} · ${h.cap}${zh ? `（${TIER_ZH[h.tier]}${h.effect ? `，${h.effect}` : ""}）` : ` (${h.tier}${h.effect ? `, ${h.effect}` : ""})`}${zh ? `，到 ${day(h.renewUntil)}` : `, until ${day(h.renewUntil)}`}`;
-  const rows: [string, string][] = zh ? [
-    ["本周批准", `${d.approved} 次（授权 ${d.byTier.grant}，绿 ${d.byTier.green}，黄 ${d.byTier.yellow}，红 ${d.byTier.red}）`],
-    ["等人处理的申请", `${d.asked} 个：拒绝 ${d.rejected}，没人理过期 ${d.lapsed}，现在还在等 ${d.pending}`],
-    ["自动续期", `${d.renewed} 次（环境密钥、授权令牌或已持有的能力，没打扰你）`],
-    ["谁批的", d.byApprover.map(([who, n]) => `${who} ${n}`).join("，") || "无"],
-    ["申请最多的环境", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked}（批 ${e.approved}）`).join("，") || "无"],
-    ["持有的常驻能力", d.held.map(heldText).join("；") || "无"],
-    ["一周内到期", soon.map(heldText).join("；") || "无"],
-    ["用量", "未知：网关和 Scout 的调用量还没接进摘要"]
+  const rows: [string, string, string][] = zh ? [
+    ["本周批准", `${d.approved} 次（授权 ${d.byTier.grant}，绿 ${d.byTier.green}，黄 ${d.byTier.yellow}，红 ${d.byTier.red}）`, "approved"],
+    ["等人处理的申请", `${d.asked} 个：拒绝 ${d.rejected}，没人理过期 ${d.lapsed}，现在还在等 ${d.pending}`, "waiting"],
+    ["自动续期", `${d.renewed} 次（环境密钥、授权令牌或已持有的能力，没打扰你）`, "renew"],
+    ["谁批的", d.byApprover.map(([who, n]) => `${who} ${n}`).join("，") || "无", "people"],
+    ["申请最多的环境", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked}（批 ${e.approved}）`).join("，") || "无", "activity"],
+    ["持有的常驻能力", d.held.map(heldText).join("；") || "无", "held"],
+    ["一周内到期", soon.map(heldText).join("；") || "无", "ending"],
+    ["用量", "未知：网关和 Scout 的调用量还没接进摘要", "limit"]
   ] : [
-    ["Approved this week", `${d.approved} (grants ${d.byTier.grant}, green ${d.byTier.green}, yellow ${d.byTier.yellow}, red ${d.byTier.red})`],
-    ["Requests that waited", `${d.asked}: rejected ${d.rejected}, lapsed unanswered ${d.lapsed}, still waiting ${d.pending}`],
-    ["Renewed by themselves", `${d.renewed} (environment key, grant token or a held capability)`],
-    ["Approved by", d.byApprover.map(([who, n]) => `${who} ${n}`).join(", ") || "none"],
-    ["Busiest environments", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked} (approved ${e.approved})`).join(", ") || "none"],
-    ["Standing capabilities held", d.held.map(heldText).join("; ") || "none"],
-    ["Ending within a week", soon.map(heldText).join("; ") || "none"],
-    ["Usage", "unknown: gateway and Scout usage is not in the digest yet"]
+    ["Approved this week", `${d.approved} (grants ${d.byTier.grant}, green ${d.byTier.green}, yellow ${d.byTier.yellow}, red ${d.byTier.red})`, "approved"],
+    ["Requests that waited", `${d.asked}: rejected ${d.rejected}, lapsed unanswered ${d.lapsed}, still waiting ${d.pending}`, "waiting"],
+    ["Renewed by themselves", `${d.renewed} (environment key, grant token or a held capability)`, "renew"],
+    ["Approved by", d.byApprover.map(([who, n]) => `${who} ${n}`).join(", ") || "none", "people"],
+    ["Busiest environments", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked} (approved ${e.approved})`).join(", ") || "none", "activity"],
+    ["Standing capabilities held", d.held.map(heldText).join("; ") || "none", "held"],
+    ["Ending within a week", soon.map(heldText).join("; ") || "none", "ending"],
+    ["Usage", "unknown: gateway and Scout usage is not in the digest yet", "limit"]
   ];
   const parts: MailParts = zh ? {
     preheader: `本周批准 ${d.approved} 次，红色 ${d.byTier.red} 次，还在等 ${d.pending} 个。`,

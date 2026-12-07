@@ -222,10 +222,11 @@ export interface MailParts {
   accent?: string;          // a second title line in green, as on the site ("waits for you.")
   who?: { avatar: string; name: string; detail?: string };   // who asks, as a chat message: avatar-<avatar>.png
   intro: string;
+  facts?: { label: string; text: string; tone?: "why" | "warn"; icon?: string }[];   // one block each, label above text
   items?: { icon: string; label: string; sub?: string; write?: boolean }[];   // what is asked for, as tiles
   itemsLabel?: string;
   tier?: { level: "green" | "yellow" | "red"; label: string };   // the colour says the tier; the label says what it means
-  rows: [string, string][]; // label, value (plain text)
+  rows: ([string, string] | [string, string, string])[]; // label, value (plain text), and an icon (ic-<icon>.png)
   button?: { href: string; label: string };
   code?: string;            // shown in large mono, to compare with what the asking session shows
   codeLabel?: string;
@@ -248,6 +249,11 @@ export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets = MAIL
 
   const tier = p.tier ? `<tr><td style="padding:0 0 14px;"><span style="${font}display:inline-block;font-size:12px;font-weight:700;color:#000000;background:${TIER_COLOR[p.tier.level]};border-radius:999px;padding:4px 12px;">${e(p.tier.label)}</span></td></tr>` : "";
 
+  const facts = p.facts?.length ? `<tr><td style="padding:0 0 18px;">${p.facts.map((f) => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 10px;"><tr>
+<td style="background:${c.bg};border:1px solid ${c.line};border-left:3px solid ${f.tone === "why" ? c.green : f.tone === "warn" ? c.danger : c.line};border-radius:12px;padding:12px 14px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="padding-bottom:4px;"><tr>${f.icon ? `<td style="vertical-align:middle;padding-right:6px;">${img(`ic-${f.icon}.png`, 16, 16, "")}</td>` : ""}<td style="${font}vertical-align:middle;color:${c.muted};font-size:12px;line-height:1.4;">${e(f.label)}</td></tr></table>
+<div style="${font}color:${c.text};font-size:15px;line-height:1.6;white-space:pre-wrap;">${e(f.text)}</div>
+</td></tr></table>`).join("")}</td></tr>` : "";
   const items = p.items?.length ? `<tr><td style="padding:4px 0 10px;">
 ${p.itemsLabel ? `<div style="${font}color:${c.muted};font-size:12px;padding-bottom:10px;">${e(p.itemsLabel)}</div>` : ""}
 <div style="font-size:0;line-height:0;">${p.items.map((it) => `<div style="display:inline-block;vertical-align:top;width:${it.sub ? 124 : 64}px;margin:0 6px 12px 0;text-align:center;">
@@ -256,12 +262,12 @@ ${p.itemsLabel ? `<div style="${font}color:${c.muted};font-size:12px;padding-bot
 ${it.sub ? `<div style="${mono}color:${c.muted};font-size:10px;line-height:1.3;word-break:break-all;">${e(it.sub)}</div>` : ""}
 </div>`).join("")}</div></td></tr>` : "";
 
-  const rows = p.rows.filter(([, v]) => v).map(([k, v]) => `<tr>
-<td width="1%" style="${font}padding:7px 18px 7px 0;color:${c.muted};font-size:13px;vertical-align:top;white-space:nowrap;border-top:1px solid ${c.line};">${e(k)}</td>
+  const rows = p.rows.filter(([, v]) => v).map(([k, v, icon]) => `<tr>
+<td width="1%" style="${font}padding:7px 18px 7px 0;color:${c.muted};font-size:13px;vertical-align:top;white-space:nowrap;border-top:1px solid ${c.line};">${icon ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td style="vertical-align:middle;padding-right:7px;">${img(`ic-${icon}.png`, 16, 16, "")}</td><td style="${font}vertical-align:middle;color:${c.muted};font-size:13px;white-space:nowrap;">${e(k)}</td></tr></table>` : e(k)}</td>
 <td style="${/[\u3000-\u9fff]/.test(v) ? `${font}font-size:13.5px;` : `${mono}font-size:12.5px;`}padding:7px 0;color:${c.text};vertical-align:top;word-break:break-all;border-top:1px solid ${c.line};">${e(v)}</td></tr>`).join("");
 
   const code = p.code ? `<tr><td style="padding:22px 0 0;">
-<div style="${font}color:${c.muted};font-size:12px;margin-bottom:8px;">${e(p.codeLabel ?? "Check code")}</div>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:8px;"><tr><td style="vertical-align:middle;padding-right:7px;">${img("ic-code.png", 16, 16, "")}</td><td style="${font}vertical-align:middle;color:${c.muted};font-size:12px;">${e(p.codeLabel ?? "Check code")}</td></tr></table>
 <div style="${mono}display:inline-block;color:${c.green};font-size:24px;font-weight:700;letter-spacing:4px;background:${c.bg};border:1px solid ${c.line};border-radius:12px;padding:10px 16px;">${e(p.code)}</div>
 </td></tr>` : "";
 
@@ -284,7 +290,7 @@ ${it.sub ? `<div style="${mono}color:${c.muted};font-size:10px;line-height:1.3;w
 ${p.accent ? `<tr><td style="${font}color:${c.green};font-size:26px;font-weight:800;line-height:1.25;letter-spacing:-0.5px;padding-bottom:16px;">${e(p.accent)}</td></tr>` : ""}
 ${tier}${who}
 <tr><td style="${font}color:${c.muted};font-size:15px;line-height:1.65;padding-bottom:18px;">${e(p.intro)}</td></tr>
-${items}
+${facts}${items}
 <tr><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rows}</table></td></tr>
 ${code}${button}
 ${p.outro ? `<tr><td style="${font}color:${c.muted};font-size:13px;line-height:1.65;padding-top:22px;">${e(p.outro)}</td></tr>` : ""}
@@ -306,6 +312,7 @@ export function mailText(p: MailParts): string {
     ...(p.tier ? [p.tier.label, ""] : []),
     ...(p.who ? [p.who.detail ? `${p.who.name} · ${p.who.detail}` : p.who.name, ""] : []),
     p.intro,
+    ...(p.facts ?? []).flatMap((f) => ["", `${f.label}${/[\u3000-\u9fff]/.test(f.label) ? "：" : ": "}${f.text}`]),
     ...(p.items?.length ? ["", `${p.itemsLabel ? `${p.itemsLabel}: ` : ""}${p.items.map((i) => `${i.sub ?? i.label}${i.write ? " (write)" : ""}`).join(", ")}`] : []),
     "",
     ...p.rows.filter(([, v]) => v).map(([k, v]) => `${k.padEnd(width)}  ${v}`),

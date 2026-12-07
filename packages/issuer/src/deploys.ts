@@ -99,7 +99,7 @@ export function deployNotice(row: ApprovalRow, link: string | null, locale: "en"
     items,
     itemsLabel: "批准后这次运行拿到",
     intro: "一次 GitHub Actions 运行想拿这条规则的部署 token。先看这次提交改了什么，没问题再用 passkey 批准；你不批准就不会发 token。",
-    rows: [["规则", row.rule], ["仓库", row.repository], ["分支", row.ref], ["提交", row.sha], ["提交链接", commit], ["workflow", row.workflow], ["触发人", row.actor], ["运行", row.run_id]],
+    rows: [["规则", row.rule, "capability"], ["仓库", row.repository, "repo"], ["分支", row.ref, "ref"], ["提交", row.sha, "commit"], ["提交链接", commit, "link"], ["workflow", row.workflow, "workflow"], ["触发人", row.actor, "actor"], ["运行", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     outro: "不是你在等的部署？打开链接拒绝它：这次提交之后就再也拿不到 token。什么都不做的话，申请 24 小时后失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
@@ -112,7 +112,7 @@ export function deployNotice(row: ApprovalRow, link: string | null, locale: "en"
     items,
     itemsLabel: "What this run gets once you approve",
     intro: "A GitHub Actions run asks for this rule's deploy token. Look at what the commit changes, then approve it with your passkey; no token is handed out until you do.",
-    rows: [["Rule", row.rule], ["Repository", row.repository], ["Ref", row.ref], ["Commit", row.sha], ["Commit link", commit], ["Workflow", row.workflow], ["Actor", row.actor], ["Run", row.run_id]],
+    rows: [["Rule", row.rule, "capability"], ["Repository", row.repository, "repo"], ["Ref", row.ref, "ref"], ["Commit", row.sha, "commit"], ["Commit link", commit, "link"], ["Workflow", row.workflow, "workflow"], ["Actor", row.actor, "actor"], ["Run", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     outro: "Not a deploy you expect? Open the link and reject it: this commit then never gets a token. Left alone, the ask lapses in 24 hours.",
     footer: "shipkey grant issuer · this mail holds no key"
