@@ -5,7 +5,7 @@
 //     domain's passkeys natively) it pairs that device key with a passkey here.
 // The page holds no session and the fragment never reaches the server.
 
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
 const TEXT = {
   en: {
@@ -40,7 +40,7 @@ ${pageHead("Pair a device")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 
 <section>
   <p class="prompt">pair --device</p>

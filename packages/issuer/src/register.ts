@@ -2,7 +2,7 @@
 // public key, ready to add to APPROVERS. It changes nothing on the server: the passkey counts only once the deployment's
 // configuration lists it, so adding an approver is always a reviewed configuration change.
 
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
 const TEXT = {
   en: {
@@ -28,7 +28,7 @@ ${pageHead("Approver passkey")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 <p class="prompt">passkey create</p>
 <h1 data-i18n="title"></h1>
 <p class="lead"><span data-i18n="lead_1"></span> <code id="rp"></code> <span data-i18n="lead_2"></span></p>

@@ -1,7 +1,7 @@
 // The approval page: open the link from the notice (the check code is the URL fragment, never sent to the server
 // except in the lookup), read the plan, approve or reject with a passkey. "Tokens" lists product tokens, with revoke.
 
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "../../issuer/src/brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "../../issuer/src/brand";
 
 const TEXT = {
   en: {
@@ -69,7 +69,7 @@ ${pageHead("Product tokens")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 
 <div class="tabs" role="tablist">
   <button id="tab-approve" role="tab" aria-selected="true" data-i18n="tab_approve"></button>

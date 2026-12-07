@@ -44,12 +44,12 @@ html { background: var(--bg); }
 body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.55 var(--sans);
   -webkit-font-smoothing: antialiased; background-image: radial-gradient(ellipse 70% 45% at 50% -8%, rgba(0,255,65,.08), transparent); }
 main { max-width: 36rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
-header.top { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .7rem .75rem .7rem 1rem;
-  border: 1px solid var(--border); border-radius: var(--card); background: rgba(0,0,0,.6); margin-bottom: 1.75rem;
-  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .brand { display: flex; align-items: center; color: #fff; }
 .brand .lockup { height: 26px; width: auto; display: block; }
-.top-right { display: flex; align-items: center; gap: .4rem; }
+.brand-line { margin: .5rem 0 1.5rem; }
+body:has(.sheet:not([hidden])) .brand-line { display: none; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 28px; margin: 0 0 1.1rem; }
+.sheet-head .badge { margin: 0; }
 .langs { display: inline-flex; gap: 2px; }
 .langs button { font: 500 12px var(--mono); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: .3rem .5rem; min-width: 2rem; }
 .langs button:hover { color: var(--text); }
@@ -128,7 +128,7 @@ th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; t
 td { padding: .6rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 td .mono { font-size: 12.5px; }
 tr:last-child td { border-bottom: 0; }
-footer { margin-top: 2.5rem; color: var(--muted); font-size: 12px; text-align: center; }
+footer { margin-top: 2.5rem; color: var(--muted); font-size: 12px; text-align: center; display: grid; justify-items: center; gap: .6rem; }
 footer a { color: var(--muted); }
 .head-row { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
 .head-row .prompt { margin: 0; }
@@ -156,18 +156,20 @@ ${FAVICON}
 <style>${PAGE_CSS}</style>`;
 }
 
-// The bar at the top: the shipkey lockup, what this page is, and the language switch (EN 中 日, as on shipkey.dev).
-export function topBar(labelKey: string): string {
-  return `<header class="top"><span class="brand">${LOCKUP_SVG}</span>`
-    + `<span class="top-right"><span class="pill page-label" data-i18n="${escapeHtml(labelKey)}"></span>`
-    + `<span class="langs" role="group" aria-label="Language"><button type="button" data-lang="en">EN</button><button type="button" data-lang="zh">中</button><button type="button" data-lang="ja">日</button></span></span></header>`
+// No bar at the top: an approval sheet carries the wordmark in its own head (sheetHead), and a page with no sheet open
+// shows the wordmark alone above its title. The language switch (EN 中 日, as on shipkey.dev) sits in the footer.
+export function pageTop(): string {
+  return `<div class="brand brand-line">${LOCKUP_SVG}</div>`
     + `<div id="toasts" class="toasts" role="status" aria-live="polite"></div>`;
 }
 
-export const PAGE_FOOTER = `<footer data-i18n="footer"></footer>`;
+// The head of an approval sheet: the wordmark on the left, the request's state (filled in by the page) on the right.
+export const SHEET_HEAD = `<div class="sheet-head"><span class="brand">${LOCKUP_SVG}</span><span id="head-state"></span></div>`;
+
+export const PAGE_FOOTER = `<footer><span class="langs" role="group" aria-label="Language"><button type="button" data-lang="en">EN</button><button type="button" data-lang="zh">中</button><button type="button" data-lang="ja">日</button></span><span data-i18n="footer"></span></footer>`;
 
 // Page text in English, Chinese and Japanese, the languages of shipkey.dev. Pages pick the browser's language, the
-// switch in the top bar overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for
+// switch in the footer overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for
 // inputs); scripts use t("key", {vars}). A page's Japanese may be missing: English stands in.
 export type Dict = Record<string, string>;
 export type Lang = "en" | "zh" | "ja";

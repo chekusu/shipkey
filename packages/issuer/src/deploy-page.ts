@@ -4,7 +4,7 @@
 // token was handed out for; approve or reject with a passkey. The page holds no session.
 
 import { APPROVAL_CSS, APPROVAL_SCRIPT, APPROVAL_TEXT } from "./approval-ui";
-import { i18nScript, PAGE_FOOTER, pageHead, topBar } from "./brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop, SHEET_HEAD } from "./brand";
 
 const TEXT = {
   en: {
@@ -70,10 +70,11 @@ ${pageHead("Deploy approval")}
 </head>
 <body>
 <main>
-${topBar("label")}
+${pageTop()}
 
 <section>
   <div id="request" class="sheet" hidden>
+    ${SHEET_HEAD}
     <div id="body">
       <div class="who" id="who"></div>
       <div id="what"></div>
@@ -174,8 +175,8 @@ function render() {
   const who = $("who"); who.replaceChildren();
   const text = el("div", "who-text");
   text.append(el("div", "who-name", d.rule), el("div", "who-sub mono", d.repository));
-  const state = el("span", "badge who-state " + ({ pending: "warn", approved: "ok", used: "ok", rejected: "bad" }[d.status] || ""), status(d.status));
-  who.append(avatar("package", true), text, state);
+  $("head-state").replaceChildren(el("span", "badge " + ({ pending: "warn", approved: "ok", used: "ok", rejected: "bad" }[d.status] || ""), status(d.status)));
+  who.append(avatar("package", true), text);
   // What: this commit of this branch, with the commit and what changed since the last approved deploy.
   const what = el("div", "bubble");
   what.append(el("span", "mono", t("deploy_of", { ref: String(d.ref || "").replace("refs/heads/", ""), sha: String(d.sha).slice(0, 7) })));
