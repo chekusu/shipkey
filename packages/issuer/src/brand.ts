@@ -45,13 +45,13 @@ body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); 
   -webkit-font-smoothing: antialiased; background-image: radial-gradient(ellipse 70% 45% at 50% -8%, rgba(0,255,65,.08), transparent); }
 main { max-width: 36rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
 .brand { display: flex; align-items: center; color: #fff; }
-.brand .lockup { height: 26px; width: auto; display: block; }
+.brand .lockup { height: 36px; width: auto; display: block; }
 .brand-line { margin: .5rem 0 1.5rem; }
 body:has(.sheet:not([hidden])) .brand-line { display: none; }
-.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 28px; margin: 0 0 1.1rem; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 36px; margin: 0 0 1.25rem; }
 .sheet-head .badge { margin: 0; }
 .langs { display: inline-flex; gap: 2px; }
-.langs button { font: 500 12px var(--mono); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: .3rem .5rem; min-width: 2rem; }
+.langs button { font: 500 13px var(--mono); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: .3rem .5rem; min-width: 2rem; }
 .langs button:hover { color: var(--text); }
 .langs button[aria-pressed="true"] { color: var(--green); background: rgba(0,255,65,.12); }
 .toasts { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 50; width: min(32rem, calc(100% - 24px));
@@ -128,7 +128,7 @@ th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; t
 td { padding: .6rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 td .mono { font-size: 12.5px; }
 tr:last-child td { border-bottom: 0; }
-footer { margin-top: 2.5rem; color: var(--muted); font-size: 12px; text-align: center; display: grid; justify-items: center; gap: .6rem; }
+footer { margin-top: 2.5rem; color: var(--muted); font-size: 13px; text-align: center; display: grid; justify-items: center; gap: .6rem; }
 footer a { color: var(--muted); }
 .head-row { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
 .head-row .prompt { margin: 0; }
