@@ -33,6 +33,7 @@ import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listC
 import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
+import { type PermissionItem, permissionItems } from "./permissions";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 
 export class HttpError extends Error {
@@ -236,6 +237,11 @@ export class Issuer {
     if (capName === null) return {};
     const info = this.capabilityView(capName);
     return { capability: capName, effect: info.effect ?? "", worst: info.worst ?? "", tier: info.tier ?? "red" };
+  }
+
+  // What approving gives, as the mail's permission tiles; none when the manifest cannot be read (the mail still goes).
+  private noticeItems(profile: string): PermissionItem[] {
+    try { return permissionItems(this.config.manifest(profile)); } catch { return []; }
   }
 
   // A push's one line for a capability request: its tier and what approving does (null when it says nothing).
@@ -603,7 +609,7 @@ export class Issuer {
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
-      id, code, env, note, requestedFrom: from, why, account, ...this.capabilityNotice(capName),
+      id, code, env, note, requestedFrom: from, why, account, ...this.capabilityNotice(capName), items: this.noticeItems(profile),
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
         : enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
@@ -918,6 +924,7 @@ export class Issuer {
       try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
       let notified = await sendNotice(this.config.mailer ?? null, {
         id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, again: true,
+        items: this.noticeItems(row.profile),
         ...this.capabilityNotice(capName),
         reason: capName !== null ? `it asks for the capability ${capName}${described ? ` (${described})` : ""}`
           : row.enrolled ? ENROLLED_REASON : row.env_key ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"

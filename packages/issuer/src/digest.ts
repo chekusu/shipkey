@@ -122,16 +122,18 @@ export function digestMessage(d: DigestData, approveUrl: string | null, locale: 
   ];
   const parts: MailParts = zh ? {
     preheader: `本周批准 ${d.approved} 次，红色 ${d.byTier.red} 次，还在等 ${d.pending} 个。`,
-    eyebrow: "每周授权回看",
-    title: `授权周报 ${range}`,
+    eyebrow: `每周授权回看 · ${range}`,
+    title: "这一周，",
+    accent: `你批准了 ${d.approved} 次。`,
     intro: "过去 7 天谁申请了什么、你批了什么、哪些能力还在生效。哪项不该再有，打开批准页撤掉。",
     rows,
     ...(approveUrl ? { button: { href: approveUrl, label: "打开批准页" } } : {}),
     footer: "shipkey 授权签发 · 每周一 09:00（东京）· 邮件里没有任何密钥"
   } : {
     preheader: `${d.approved} approvals this week, ${d.byTier.red} red, ${d.pending} still waiting.`,
-    eyebrow: "weekly grant review",
-    title: `Grants, ${range}`,
+    eyebrow: `weekly grant review · ${range}`,
+    title: "This week,",
+    accent: `you approved ${d.approved}.`,
     intro: "Who asked for what in the last 7 days, what you approved, and which capabilities are still held. Revoke on the approval page what should not stay.",
     rows,
     ...(approveUrl ? { button: { href: approveUrl, label: "Open the approval page" } } : {}),

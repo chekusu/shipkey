@@ -4,6 +4,7 @@
 // mailed: anyone can ask under any name, and only the asking session shows its code.
 
 import { type MailParts, mailHtml, mailText } from "./brand";
+import { type PermissionItem, agentAvatar } from "./permissions";
 
 export interface Mailer {
   api: string;
@@ -31,6 +32,7 @@ export interface Notice {
   effect?: string;
   worst?: string;
   tier?: "green" | "yellow" | "red";
+  items?: PermissionItem[]; // what approving gives, as the app's permission icons
 }
 
 const TIER_ZH = { green: "绿 · 只读或可撤回", yellow: "黄 · 有上限的写入或花费", red: "红 · 花钱、对外、不可撤回或改权限" } as const;
@@ -59,7 +61,8 @@ const REASONS_ZH: Record<string, string> = {
 export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en") {
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
-  const reason = zh ? REASONS_ZH[notice.reason] ?? notice.reason : notice.reason;
+  const capReason = /^it asks for the capability (.+)$/.exec(notice.reason);
+  const reason = zh ? REASONS_ZH[notice.reason] ?? (capReason ? `它申请能力 ${capReason[1]}` : notice.reason) : notice.reason;
   // A new environment that came with an enrolment code was never approved before.
   const fresh = notice.reason === ENROLLED_REASON;
   const why = (notice.why ?? "").trim();
@@ -71,13 +74,22 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const tier = notice.capability ? notice.tier ?? "red" : null;
   const leadZh = notice.capability && effect ? `批了会怎样：${effect}。${worst ? `最坏情况：${worst}。` : ""}` : "";
   const leadEn = notice.capability && effect ? `If you approve: ${effect}. ${worst ? `Worst case: ${worst}. ` : ""}` : "";
+  const avatar = agentAvatar(notice.env);
+  const agent = { claude: "Claude", codex: "Codex", gemini: "Gemini", terminal: "" }[avatar] || "Agent";
+  const asker = { avatar, name: notice.env, detail: notice.account ?? (notice.note || undefined) };
+  const items = notice.items?.length ? notice.items : undefined;
   const parts: MailParts = zh ? {
     preheader: effect && notice.capability ? `[${TIER_ZH[tier!].split(" ")[0]}] ${effect}` : why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: notice.again ? "授权申请 · 补充了理由" : "授权申请",
-    title: `${notice.env} 申请授权`,
+    title: `${agent} 来申请，`,
+    accent: "等你批准。",
+    who: asker,
+    ...(tier ? { tier: { level: tier, label: TIER_ZH[tier] } } : {}),
+    items,
+    itemsLabel: notice.capability ? `能力 ${notice.capability} 会给它` : "批准后它能用",
     intro: leadZh + (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
       + (fresh ? `这是一个新环境：${reason}。打开申请，用 passkey 批准。` : `这个环境你之前批准过，又来申请了：${reason}。打开申请，用 passkey 批准。`),
-    rows: [...(tier ? [["等级", TIER_ZH[tier]], ["能力", notice.capability!]] as [string, string][] : []), ["环境", notice.env], ["账户", notice.account ?? ""], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
+    rows: [...(tier ? [["能力", notice.capability!]] as [string, string][] : []), ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
     codeLabel: "核对码",
@@ -86,10 +98,15 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   } : {
     preheader: effect && notice.capability ? `[${tier}] ${effect}` : why ? `${whoEn}: ${why}` : `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
     eyebrow: notice.again ? "grant request · reason added" : "grant request",
-    title: `${notice.env} asks for a grant`,
+    title: `${agent} asks for a grant.`,
+    accent: "You approve.",
+    who: asker,
+    ...(tier ? { tier: { level: tier, label: TIER_EN[tier] } } : {}),
+    items,
+    itemsLabel: notice.capability ? `What the capability ${notice.capability} gives` : "What approving gives",
     intro: leadEn + (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")
       + `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
-    rows: [...(tier ? [["Tier", TIER_EN[tier]], ["Capability", notice.capability!]] as [string, string][] : []), ["Environment", notice.env], ["Account", notice.account ?? ""], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
+    rows: [...(tier ? [["Capability", notice.capability!]] as [string, string][] : []), ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
     outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",
@@ -153,6 +170,13 @@ const ALERT_TEXT: Record<"en" | "zh", Record<AlertKind, { title: string; intro: 
   }
 };
 
+// The one thing an alert is about, as a tile.
+const ALERT_ICONS: Partial<Record<AlertKind, PermissionItem[]>> = {
+  ci_refused: [{ icon: "github", label: "GitHub Actions" }],
+  ci_token: [{ icon: "github", label: "GitHub Actions" }, { icon: "cf.cloudflare", label: "Cloudflare" }],
+  cleanup_pending: [{ icon: "cf.cloudflare", label: "Cloudflare" }]
+};
+
 export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
   const text = ALERT_TEXT[locale][alert.kind];
   const zh = locale === "zh";
@@ -160,6 +184,7 @@ export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
     preheader: text.intro,
     eyebrow: zh ? "提醒" : "alert",
     title: text.title,
+    ...(ALERT_ICONS[alert.kind] ? { items: ALERT_ICONS[alert.kind] } : {}),
     intro: text.intro,
     rows: alert.rows,
     footer: zh ? "shipkey 授权签发 · 邮件里没有任何密钥" : "shipkey grant issuer · this mail holds no key"
