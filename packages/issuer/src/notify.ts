@@ -37,6 +37,8 @@ export interface Notice {
 }
 
 const TIER_ZH = { green: "绿 · 只读或可撤回", yellow: "黄 · 有上限的写入或花费", red: "红 · 花钱、对外、不可撤回或改权限" } as const;
+// The tier as a coloured dot in subjects and previews, where a mail's colours don't show.
+const TIER_DOT = { green: "🟢", yellow: "🟡", red: "🔴" } as const;
 const TIER_EN = { green: "green · read-only or undone easily", yellow: "yellow · writes or spends within a limit", red: "red · spends, publishes, cannot be undone or changes access" } as const;
 
 
@@ -78,7 +80,7 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const asker = { avatar, name: notice.env, detail: notice.account ?? (notice.note || undefined) };
   const items = notice.items?.length ? notice.items : undefined;
   const parts: MailParts = zh ? {
-    preheader: effect && notice.capability ? `[${TIER_ZH[tier!].split(" ")[0]}] ${effect}` : why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
+    preheader: effect && notice.capability ? `${TIER_DOT[tier!]} ${effect}` : why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: notice.again ? "授权申请 · 补充了理由" : "授权申请",
     title: `${agent} 来申请，`,
     accent: "等你批准。",
@@ -123,7 +125,7 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   };
   // A capability request's subject says what it does and how risky, so the inbox alone shows what waits.
   const subject = tier && effect
-    ? (zh ? `[${TIER_ZH[tier].split(" ")[0]}] ${effect}（${notice.env}）` : `[${tier}] ${effect} (${notice.env})`)
+    ? (zh ? `${TIER_DOT[tier]} ${effect}（${notice.env}）` : `${TIER_DOT[tier]} ${effect} (${notice.env})`)
     : zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
   return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }

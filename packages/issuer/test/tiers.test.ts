@@ -33,11 +33,11 @@ describe("a capability notice leads with what approving does", () => {
 
   test("the subject and the first lines say the effect, the worst case and the tier, before the agent's reason", () => {
     const zh = noticeMessage({ ...NOTICE, ...CAP }, "https://keys.example/approve", "zh");
-    expect(zh.subject).toBe("[红] creates and submits App Store events（chekusu Inc）");
+    expect(zh.subject).toBe("🔴 creates and submits App Store events（chekusu Inc）");
     expect(zh.text.indexOf("批了会怎样：creates and submits App Store events")).toBeGreaterThan(-1);
     expect(zh.text.indexOf("最坏情况：a wrong event goes to review")).toBeLessThan(zh.text.indexOf("申请理由"));
     const en = noticeMessage({ ...NOTICE, ...CAP, tier: "green" }, null, "en");
-    expect(en.subject).toBe("[green] creates and submits App Store events (chekusu Inc)");
+    expect(en.subject).toBe("🟢 creates and submits App Store events (chekusu Inc)");
     expect(en.text).toContain("If you approve: creates and submits App Store events");
   });
 
