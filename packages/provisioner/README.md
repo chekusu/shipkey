@@ -116,8 +116,8 @@ Agreement (all in the dashboard). A registration cannot be refunded.
 
 ## Brand email (optional)
 
-A product should send its account mail (sign-in codes, new-device notices) as itself: its name, its icon, its own
-domain. A request may carry an `email` block for that; the brand id is the request's `product`.
+A product's account mail (sign-in codes, new-device notices) should look like the product: its name, its brand colour
+and its logo. A request may carry an `email` block for that; the brand id is the request's `product`.
 
 ```
 POST /provision/requests
@@ -125,24 +125,28 @@ POST /provision/requests
                                   "iconUrl": "https://acme.app/email-icon.png", "clientIds": ["<OAuth client id>"],
                                   "domains": ["acme.app"]}}
 GET  /provision/requests/<id>   -> {..., "email": {"domain": "acme.app", "state": "waiting" | "done" | "failed",
-                                                   "steps": {"brand": "added", "sending": "added", "dns": "present"}}}
+                                                   "steps": {"brand": "added"}}}
 ```
 
-`domain` is where mail is sent from (`no-reply@<domain>`); `domains` (default `[domain]`) and `clientIds` say which
-sign-ins mean this product; `iconUrl` is a 128 px PNG the product hosts. After the approval:
+`name`, `accent` (the brand colour) and `iconUrl` (the logo, a 128 px PNG the product hosts) are required. `domains`
+(default `[domain]`) and `clientIds` say which sign-ins mean this product. By default the mail goes out from the mail
+sender's shared address; add `"sending": true` to send from `no-reply@<domain>` instead. After the approval:
 
 1. **brand**: every approved brand (the latest approval per product) is signed with this provisioner's key and written
    into `BRAND_STORE` under `BRAND_STORE_KEY` (default `brands`), in the pools' envelope:
    `{"doc": base64url(JSON {v: 1, at, brands}), "sig": Ed25519("shipkey-brands:v1." + doc)}`. The mail sender reads it
    and checks the signature with this provisioner's public key (`/jwks.json`). It is written again on every cron run.
-2. **sending**: onboards the domain for Cloudflare Email Sending (`POST /zones/<zone>/email/sending/subdomains`).
-3. **dns**: adds the records Cloudflare lists for it (`…/subdomains/<tag>/dns`) that the zone lacks. No record is changed
-   or removed; an existing SPF or DMARC record at the same name is kept, since a second one breaks both.
+   An entry has `mailDomain` only with `"sending": true`.
+2. **sending** (only with `"sending": true`): onboards the domain for Cloudflare Email Sending
+   (`POST /zones/<zone>/email/sending/subdomains`).
+3. **dns** (only with `"sending": true`): adds the records Cloudflare lists for it (`…/subdomains/<tag>/dns`) that the
+   zone lacks. No record is changed or removed; an existing SPF or DMARC record at the same name is kept, since a second
+   one breaks both.
 
 Steps 2 and 3 use `CLOUDFLARE_EMAIL_TOKEN` (Email Sending Edit, DNS Edit and Zone Read on the product zones). Without
 it, or while the domain is not a zone in the account yet (say, registered by the same plan), they wait and are tried
 again every 30 minutes for 14 days; `POST /requests/<id>/retry` runs them now. The owner gets a mail when it is done or
-gives up. `EMAIL_BLOCKED_DOMAINS` lists domains (and their subdomains) no brand may send from. A request with an email
+gives up. `EMAIL_BLOCKED_DOMAINS` lists domains (and their subdomains) no brand may use. A request with an email
 block is refused without `BRAND_STORE`. The plan hash covers the block's canonical form, after the apple, backend and
 domain slots; plans without one hash as before.
 
