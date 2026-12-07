@@ -26,7 +26,7 @@ const TEXT = {
     explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
     b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO",
     k_email: "Brand email", k_email_icon: "Mail icon", k_email_ids: "Recognised by", k_email_run: "Email setup",
-    explain_email: "It also onboards the domain above for Cloudflare Email Sending (adding only the DNS records it lacks) and registers the brand with the mail sender, so the product's account mail carries its own name and icon and comes from its own domain.",
+    explain_email: "It also registers the brand with the mail sender, so the product's account mail (sign-in codes, new-device notices) carries its own name, colour and logo.", explain_email_sending: "It also onboards the domain for Cloudflare Email Sending (adding only the DNS records it lacks), so that mail comes from the product's own domain.", k_email_accent: "Brand colour", shared_address: "shared address",
     pool_eyebrow: "key pool change", k_pool_change: "Change", k_pool_provider: "Provider", k_pool_origin: "Environment", k_pool_member: "Member",
     origin_prod: "production", origin_test: "test", op_add: "add a member", op_set: "change a member", op_remove: "remove a member", cleared: "(cleared)",
     explain_pool: "Approving signs the gateway's key pools with this change and writes them where the gateway reads them; it applies within about a minute. The member names a gateway secret: no key is shown or sent here. Production and test keys never share a pool."
@@ -53,7 +53,7 @@ const TEXT = {
     explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
     b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行",
     k_email: "品牌邮件", k_email_icon: "邮件图标", k_email_ids: "识别", k_email_run: "邮件准备",
-    explain_email: "同时给上面这个域名开通 Cloudflare 发信（只补缺的 DNS 记录），并把品牌登记给发信服务：产品的账户邮件用它自己的名字和图标，从它自己的域名发出。",
+    explain_email: "同时把品牌登记给发信服务：产品的账户邮件（验证码、新设备提醒）用它自己的名字、颜色和图标。", explain_email_sending: "并给这个域名开通 Cloudflare 发信（只补缺的 DNS 记录），邮件从产品自己的域名发出。", k_email_accent: "品牌色", shared_address: "统一地址",
     pool_eyebrow: "key 池变更", k_pool_change: "变更", k_pool_provider: "服务商", k_pool_origin: "环境", k_pool_member: "成员",
     origin_prod: "生产", origin_test: "测试", op_add: "加入成员", op_set: "修改成员", op_remove: "移除成员", cleared: "（清除）",
     explain_pool: "批准后，网关的 key 池会按这次变更重新签名，写到网关读取的位置，约一分钟内生效。成员只写网关 secret 的名字，这里不显示也不传任何 key。生产和测试的 key 不会放进同一个池。"
@@ -204,7 +204,8 @@ function show(r) {
       [t("k_price"), d ? d.total + " " + d.currency + (d.years > 1 ? " (" + d.registrationCost + " + " + d.renewalCost + " × " + (d.years - 1) + ")" : "") : null],
       [t("k_autorenew"), d ? (d.autoRenew ? t("renew_on") + " · " + d.renewalCost + " " + d.currency : t("renew_off")) : null],
       [t("k_domain_run"), r.domainRun ? t("d_" + r.domainRun.state) + (r.domainRun.message ? " · " + r.domainRun.message : "") : null],
-      [t("k_email"), e ? el("span", "mono", e.name + " <no-reply@" + e.domain + ">") : null],
+      [t("k_email"), e ? el("span", "mono", e.sending ? e.name + " <no-reply@" + e.domain + ">" : e.name + " (" + t("shared_address") + ")") : null],
+      [t("k_email_accent"), e && e.accent ? el("span", "mono", e.accent) : null],
       [t("k_email_icon"), e && e.iconUrl ? el("span", "mono", e.iconUrl) : null],
       [t("k_email_ids"), e ? chips(e.domains.concat(e.clientIds)) : null],
       [t("k_email_run"), emailSteps ? chips(emailSteps) : null],
@@ -216,7 +217,7 @@ function show(r) {
   }
   const pending = r.status === "pending";
   $("buttons").hidden = $("explain").hidden = !pending;
-  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : "", d ? t("explain_domain") : "", e ? t("explain_email") : ""].filter(Boolean).join(" ");
+  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : "", d ? t("explain_domain") : "", e ? t("explain_email") : "", e && e.sending ? t("explain_email_sending") : ""].filter(Boolean).join(" ");
   $("yes").disabled = $("no").disabled = false;
   $("lookup").hidden = true;
   $("request").hidden = false;

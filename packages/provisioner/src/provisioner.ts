@@ -721,14 +721,16 @@ export class Provisioner {
     // the product's name and icon.
     const published = await this.publishBrands();
     steps.brand = published === true ? (before.brand === "added" || before.brand === "present" ? "present" : "added") : `error: ${published}`;
-    try {
-      Object.assign(steps, await ensureSending(this.f, this.config.emailCloudflare ?? null, email.domain));
-    } catch (err) {
-      steps.sending = `error: ${(err as Error).message.slice(0, 200)}`;
+    if (email.sending) {
+      try {
+        Object.assign(steps, await ensureSending(this.f, this.config.emailCloudflare ?? null, email.domain));
+      } catch (err) {
+        steps.sending = `error: ${(err as Error).message.slice(0, 200)}`;
+      }
     }
     const done = ["added", "present"];
     const now = this.now();
-    const ok = done.includes(steps.brand!) && done.includes(steps.sending ?? "") && done.includes(steps.dns ?? "");
+    const ok = done.includes(steps.brand!) && (!email.sending || (done.includes(steps.sending ?? "") && done.includes(steps.dns ?? "")));
     const state = ok ? "done" : now >= run.until_at ? "failed" : "waiting";
     const next: EmailRow = { ...run, state, steps: JSON.stringify(steps), attempts: run.attempts + 1, updated_at: now, next_at: now + EMAIL_RETRY_MS };
     await this.db.prepare("UPDATE email_setups SET state = ?, steps = ?, attempts = ?, updated_at = ?, next_at = ? WHERE request_id = ?")
@@ -867,16 +869,20 @@ export class Provisioner {
         ? (zh ? `${email.name} 的邮件没有准备完` : `The mail of ${email.name} is not fully set up`)
         : (zh ? `${email.name} 的邮件还在等` : `The mail of ${email.name} is still waiting`);
     const intro = run.state === "done"
-      ? (zh ? `账户邮件从 no-reply@${email.domain} 发出，用 ${email.name} 的名字和图标。` : `Account mail goes out from no-reply@${email.domain}, with the name and icon of ${email.name}.`)
+      ? (email.sending
+        ? (zh ? `账户邮件从 no-reply@${email.domain} 发出，用 ${email.name} 的名字、颜色和图标。` : `Account mail goes out from no-reply@${email.domain}, with the name, colour and logo of ${email.name}.`)
+        : (zh ? `账户邮件从统一地址发出，用 ${email.name} 的名字、颜色和图标。` : `Account mail goes out from the shared address, with the name, colour and logo of ${email.name}.`))
       : run.state === "failed"
         ? (zh ? "14 天里一直没完成，已停止重试。在那之前邮件仍从统一地址发，但已经用产品的名字。" : "It did not finish in 14 days and stopped retrying. Mail still goes out from the shared address, with the product's name.")
         : (zh ? "有的步骤还在等，每 30 分钟重试一次。在那之前邮件从统一地址发，但已经用产品的名字。" : "Some steps are waiting; they are tried again every 30 minutes. Meanwhile mail goes out from the shared address, with the product's name.");
     const parts: MailParts = {
       preheader: title, eyebrow: zh ? "品牌邮件" : "brand email", title, intro,
       rows: [[zh ? "产品" : "Product", row.product], ...emailRows(email, zh),
-        ...(Object.keys(EMAIL_STEP_LABEL) as (keyof typeof EMAIL_STEP_LABEL)[]).map((k) => [EMAIL_STEP_LABEL[k][zh ? 1 : 0], stepText(steps[k] ?? "waiting", zh)] as [string, string]),
+        ...(Object.keys(EMAIL_STEP_LABEL) as (keyof typeof EMAIL_STEP_LABEL)[]).filter((k) => email.sending || k === "brand").map((k) => [EMAIL_STEP_LABEL[k][zh ? 1 : 0], stepText(steps[k] ?? "waiting", zh)] as [string, string]),
         [zh ? "申请编号" : "Request", row.id]],
-      outro: zh ? "每一步都先检查再添加，不会改动或删除已有的 DNS 记录。" : "Every step checks first and only adds what is missing; no DNS record is changed or removed.",
+      outro: email.sending
+        ? (zh ? "每一步都先检查再添加，不会改动或删除已有的 DNS 记录。" : "Every step checks first and only adds what is missing; no DNS record is changed or removed.")
+        : (zh ? "没有改动任何 DNS 记录。" : "No DNS record was touched."),
       footer: zh ? "shipkey provisioner · 邮件里没有任何密钥" : "shipkey provisioner · this mail holds no key"
     } as MailParts;
     try {
@@ -1061,10 +1067,11 @@ function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
 function emailRows(e: EmailSpec | null, zh: boolean): [string, string][] {
   if (!e) return [];
   const rows: [string, string][] = [
-    [zh ? "品牌邮件" : "Brand email", `${e.name} <no-reply@${e.domain}>`],
-    [zh ? "开通发信" : "Sending domain", zh ? `${e.domain}（Cloudflare Email Sending，补上缺的 DNS 记录）` : `${e.domain} (Cloudflare Email Sending, missing DNS records added)`]
+    [zh ? "品牌邮件" : "Brand email", e.sending ? `${e.name} <no-reply@${e.domain}>` : (zh ? `${e.name}（从统一地址发）` : `${e.name} (from the shared address)`)],
+    [zh ? "品牌色" : "Brand colour", e.accent],
+    [zh ? "邮件图标" : "Mail logo", e.iconUrl]
   ];
-  if (e.iconUrl) rows.push([zh ? "邮件图标" : "Mail icon", e.iconUrl]);
+  if (e.sending) rows.push([zh ? "开通发信" : "Sending domain", zh ? `${e.domain}（Cloudflare Email Sending，补上缺的 DNS 记录）` : `${e.domain} (Cloudflare Email Sending, missing DNS records added)`]);
   if (e.clientIds.length || e.domains.some((d) => d !== e.domain)) rows.push([zh ? "识别" : "Recognised by", [...e.domains, ...e.clientIds].join(", ")]);
   return rows;
 }

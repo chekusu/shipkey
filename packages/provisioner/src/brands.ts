@@ -1,7 +1,8 @@
-// The brand-email part of a plan: the product sends its account mail (sign-in codes, new-device notices) as its own
-// brand from its own domain. After the owner's approval the provisioner
-//   1. onboards the domain for Cloudflare Email Sending (POST /zones/<zone>/email/sending/subdomains) and adds the DNS
-//      records Cloudflare asks for (SPF, DKIM, the cf-bounce MX, DMARC), with CLOUDFLARE_EMAIL_TOKEN;
+// The brand-email part of a plan: the product's account mail (sign-in codes, new-device notices) carries its own name,
+// colour and logo. By default it goes out from the mail sender's shared address. After the owner's approval the provisioner
+//   1. only with "sending": true, onboards the domain for Cloudflare Email Sending (POST /zones/<zone>/email/sending/subdomains)
+//      and adds the DNS records Cloudflare asks for (SPF, DKIM, the cf-bounce MX, DMARC), with CLOUDFLARE_EMAIL_TOKEN, so mail
+//      comes from no-reply@<domain>;
 //   2. signs the list of every approved brand with this provisioner's key and writes it into BRAND_STORE (a KV namespace
 //      the mail sender reads; it checks the signature with this provisioner's public key, as the gateway does for pools).
 // Each step looks first and only adds what is missing; what waits is tried again by the cron.
@@ -12,11 +13,12 @@ export class EmailSpecError extends Error {}
 
 export interface EmailSpec {
   id: string;            // the brand id: the request's product
-  domain: string;        // the sending domain: mail goes out from no-reply@<domain>
+  domain: string;        // the product's domain
+  sending: boolean;      // also send from no-reply@<domain> (onboards it for Cloudflare Email Sending); default: the shared address
   name: string;          // the name in the sender and the mail
-  accent: string | null; // #rrggbb
+  accent: string;        // #rrggbb, the brand colour of each mail
   url: string | null;    // the product's site
-  iconUrl: string | null;// a 128 px PNG on the product's site, shown at the top of each mail
+  iconUrl: string;       // the logo: a 128 px PNG on the product's site, shown at the top of each mail
   clientIds: string[];   // OAuth client ids the product signs in with, to recognise it
   domains: string[];     // callback hosts that mean this product (the domain and its subdomains)
 }
@@ -61,8 +63,11 @@ export function parseEmailSpec(raw: unknown, product: string, opts: { blockedDom
   if (!HOST.test(domain)) throw new EmailSpecError("email.domain: the domain mail is sent from, e.g. acme.app");
   const name = String(r.name ?? "").replace(/[\u0000-\u001f\u007f<>]/g, "").trim();
   if (!name || name.length > 40) throw new EmailSpecError("email.name: the product's name, at most 40 characters");
-  const accent = r.accent === undefined || r.accent === null || r.accent === "" ? null : String(r.accent);
-  if (accent !== null && !COLOR.test(accent)) throw new EmailSpecError("email.accent: a colour like #2563EB");
+  const accent = String(r.accent ?? "");
+  if (!COLOR.test(accent)) throw new EmailSpecError("email.accent: the brand colour, like #2563EB");
+  if (r.sending !== undefined && typeof r.sending !== "boolean") throw new EmailSpecError("email.sending: true or false");
+  const iconUrl = httpsUrl(r.iconUrl, "iconUrl");
+  if (!iconUrl) throw new EmailSpecError("email.iconUrl: the logo, an https URL of a 128 px PNG on the product's site");
   const domains = [...new Set((Array.isArray(r.domains) ? r.domains : [domain]).map((d) => String(d).trim().toLowerCase()))].sort();
   if (!domains.length || domains.length > 5 || domains.some((d) => !HOST.test(d))) throw new EmailSpecError("email.domains: up to 5 domains");
   const clientIds = [...new Set((Array.isArray(r.clientIds) ? r.clientIds : []).map(String))].sort();
@@ -70,17 +75,17 @@ export function parseEmailSpec(raw: unknown, product: string, opts: { blockedDom
   const blocked = (opts.blockedDomains ?? []).map((d) => d.toLowerCase());
   const isBlocked = (d: string) => blocked.some((b) => d === b || d.endsWith(`.${b}`));
   if ([domain, ...domains].some(isBlocked)) throw new EmailSpecError("email: that domain is not offered for product mail");
-  return { id: product, domain, name, accent, url: httpsUrl(r.url, "url"), iconUrl: httpsUrl(r.iconUrl, "iconUrl"), clientIds, domains };
+  return { id: product, domain, sending: r.sending === true, name, accent, url: httpsUrl(r.url, "url"), iconUrl, clientIds, domains };
 }
 
 // The form the plan hash covers.
 export const emailCanonical = (s: EmailSpec) =>
-  JSON.stringify({ id: s.id, domain: s.domain, name: s.name, accent: s.accent, url: s.url, iconUrl: s.iconUrl, clientIds: s.clientIds, domains: s.domains });
+  JSON.stringify({ id: s.id, domain: s.domain, ...(s.sending ? { sending: true } : {}), name: s.name, accent: s.accent, url: s.url, iconUrl: s.iconUrl, clientIds: s.clientIds, domains: s.domains });
 
 // What the mail sender reads: one entry per brand.
 export const brandEntry = (s: EmailSpec) => ({
-  id: s.id, name: s.name, mailDomain: s.domain, domains: s.domains, clientIds: s.clientIds,
-  ...(s.accent ? { accent: s.accent } : {}), ...(s.url ? { url: s.url } : {}), ...(s.iconUrl ? { iconUrl: s.iconUrl } : {})
+  id: s.id, name: s.name, ...(s.sending ? { mailDomain: s.domain } : {}), domains: s.domains, clientIds: s.clientIds,
+  accent: s.accent, ...(s.url ? { url: s.url } : {}), iconUrl: s.iconUrl
 });
 
 // {"doc": base64url(JSON {v, at, brands}), "sig": Ed25519 over "shipkey-brands:v1." + doc}: the pools' envelope.

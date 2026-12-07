@@ -105,6 +105,8 @@ async function approve(code: string, over: Partial<Env> = {}) {
 
 const mails = () => calls.filter((c) => c.url.endsWith("/email/sending/send"));
 const email = { domain: "acme.app", name: "Acme", accent: "#2563EB", iconUrl: "https://acme.app/email-icon.png", clientIds: ["AcmeClient1234"] };
+const sending = { ...email, sending: true };
+const look = { accent: "#2563EB", iconUrl: "https://acme.app/i.png" };
 
 async function storedBrands() {
   const envelope = JSON.parse(store.get("brands")!);
@@ -116,14 +118,18 @@ async function storedBrands() {
 describe("email spec", () => {
   test("normalized, with the product as the brand id", () => {
     expect(parseEmailSpec(undefined, "acme")).toBeNull();
-    expect(parseEmailSpec({ domain: "Acme.App.", name: " Acme " }, "acme")).toEqual({
-      id: "acme", domain: "acme.app", name: "Acme", accent: null, url: null, iconUrl: null, clientIds: [], domains: ["acme.app"]
+    expect(parseEmailSpec({ domain: "Acme.App.", name: " Acme ", ...look }, "acme")).toEqual({
+      id: "acme", domain: "acme.app", sending: false, name: "Acme", accent: "#2563EB", url: null, iconUrl: "https://acme.app/i.png", clientIds: [], domains: ["acme.app"]
     });
-    for (const bad of [{ name: "Acme" }, { domain: "acme", name: "Acme" }, { domain: "acme.app" }, { domain: "acme.app", name: "Acme", accent: "blue" },
-      { domain: "acme.app", name: "Acme", iconUrl: "http://acme.app/i.png" }, { domain: "acme.app", name: "Acme", clientIds: ["bad id!"] }, [1], "acme.app"]) {
+    expect(parseEmailSpec({ domain: "acme.app", name: "Acme", ...look, sending: true }, "acme")!.sending).toBe(true);
+    // The brand colour and the logo are required: they are the point of the block.
+    for (const bad of [{ name: "Acme", ...look }, { domain: "acme", name: "Acme", ...look }, { domain: "acme.app", ...look }, { domain: "acme.app", name: "Acme", ...look, accent: "blue" },
+      { domain: "acme.app", name: "Acme", iconUrl: look.iconUrl }, { domain: "acme.app", name: "Acme", accent: look.accent },
+      { domain: "acme.app", name: "Acme", ...look, iconUrl: "http://acme.app/i.png" }, { domain: "acme.app", name: "Acme", ...look, clientIds: ["bad id!"] },
+      { domain: "acme.app", name: "Acme", ...look, sending: "yes" }, [1], "acme.app"]) {
       expect(() => parseEmailSpec(bad, "acme")).toThrow(EmailSpecError);
     }
-    expect(() => parseEmailSpec({ domain: "notify.chekusu.com", name: "X" }, "x", { blockedDomains: ["chekusu.com"] })).toThrow(/not offered/);
+    expect(() => parseEmailSpec({ domain: "notify.chekusu.com", name: "X", ...look }, "x", { blockedDomains: ["chekusu.com"] })).toThrow(/not offered/);
   });
 
   test("the passkey covers the brand; plans without one hash as before", async () => {
@@ -132,12 +138,27 @@ describe("email spec", () => {
     expect(planParts(base)).toHaveLength(6);
     expect(planParts({ ...base, email: spec })).toEqual([...planParts(base), null, null, null, emailCanonical(spec)]);
     expect(await planHash({ ...base, email: { ...spec, domain: "evil.example" } })).not.toBe(await planHash({ ...base, email: spec }));
+    expect(await planHash({ ...base, email: { ...spec, sending: true } })).not.toBe(await planHash({ ...base, email: spec }));
   });
 });
 
 describe("brand email", () => {
-  test("one approval: the domain is onboarded for sending, missing DNS records added, the brand signed into the store", async () => {
-    const asked = await call("POST", "/requests", { product: "acme", note: "launch", providers: ["deepseek"], email }, await asker());
+  test("by default: the brand (name, colour, logo) is signed into the store; Cloudflare and DNS are not touched", async () => {
+    const asked = await call("POST", "/requests", { product: "acme", email }, await asker(), { CLOUDFLARE_EMAIL_TOKEN: undefined });
+    expect(asked.status).toBe(200);
+    expect(mails()[0].body.text).toContain("Acme（从统一地址发）");
+    expect(mails()[0].body.text).not.toContain("Cloudflare Email Sending");
+    const done = await approve(asked.data.code, { CLOUDFLARE_EMAIL_TOKEN: undefined });
+    expect(done.data.request.emailRun).toMatchObject({ state: "done", steps: { brand: "added" } });
+    expect(done.data.request.emailRun.steps.sending).toBeUndefined();
+    expect(calls.some((c) => c.url.includes("zone"))).toBe(false);
+    const { valid, doc } = await storedBrands();
+    expect(valid).toBe(true);
+    expect(doc.brands).toEqual([{ id: "acme", name: "Acme", domains: ["acme.app"], clientIds: ["AcmeClient1234"], accent: "#2563EB", iconUrl: "https://acme.app/email-icon.png" }]);
+  });
+
+  test("with sending: the domain is onboarded for sending, missing DNS records added, the brand signed into the store", async () => {
+    const asked = await call("POST", "/requests", { product: "acme", note: "launch", providers: ["deepseek"], email: sending }, await asker());
     expect(asked.status).toBe(200);
     expect(asked.data.request.email).toMatchObject({ id: "acme", domain: "acme.app", name: "Acme" });
     expect(mails()[0].body.text).toContain("Acme <no-reply@acme.app>");
@@ -165,8 +186,8 @@ describe("brand email", () => {
     expect(calls.some((c) => c.method === "POST" && c.url.includes("zone-acme"))).toBe(false);
   });
 
-  test("without the email token the brand is registered and sending waits; the cron finishes it", async () => {
-    const asked = await call("POST", "/requests", { product: "acme", email }, await asker(), { CLOUDFLARE_EMAIL_TOKEN: undefined });
+  test("with sending but without the email token the brand is registered and sending waits; the cron finishes it", async () => {
+    const asked = await call("POST", "/requests", { product: "acme", email: sending }, await asker(), { CLOUDFLARE_EMAIL_TOKEN: undefined });
     const done = await approve(asked.data.code, { CLOUDFLARE_EMAIL_TOKEN: undefined });
     expect(done.data.request.emailRun.state).toBe("waiting");
     expect(done.data.request.emailRun.steps.brand).toBe("added");
@@ -178,7 +199,7 @@ describe("brand email", () => {
   });
 
   test("a domain that is not a zone yet waits (e.g. registered in the same plan)", async () => {
-    const asked = await call("POST", "/requests", { product: "acme", email }, await asker());
+    const asked = await call("POST", "/requests", { product: "acme", email: sending }, await asker());
     zones = {};
     const done = await approve(asked.data.code);
     expect(done.data.request.emailRun.state).toBe("waiting");
@@ -191,7 +212,7 @@ describe("brand email", () => {
 
   test("the store holds every approved brand, the latest approval per product", async () => {
     for (const [product, domain, name] of [["acme", "acme.app", "Acme"], ["beta", "acme.app", "Beta"], ["acme", "acme.app", "Acme 2"]]) {
-      const asked = await call("POST", "/requests", { product, email: { domain, name } }, await asker());
+      const asked = await call("POST", "/requests", { product, email: { domain, name, ...look } }, await asker());
       await approve(asked.data.code);
     }
     const { doc } = await storedBrands();
@@ -200,6 +221,6 @@ describe("brand email", () => {
 
   test("refused without a brand store; a blocked domain is refused", async () => {
     expect((await call("POST", "/requests", { product: "acme", email }, await asker(), { BRAND_STORE: undefined })).data.error).toBe("email_not_configured");
-    expect((await call("POST", "/requests", { product: "acme", email: { domain: "mail.chekusu.com", name: "X" } }, await asker())).data.error).toBe("bad_email");
+    expect((await call("POST", "/requests", { product: "acme", email: { domain: "mail.chekusu.com", name: "X", ...look } }, await asker())).data.error).toBe("bad_email");
   });
 });
