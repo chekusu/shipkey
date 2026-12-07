@@ -14,7 +14,7 @@ class HttpError extends Error {
 
 const DEMO_APPROVE_SECONDS = 15;
 const MAX_WAIT_SECONDS = 50;
-const HEAD = "Demo issuer: nothing here is real and nothing is issued. To use your own shipkey deployment, point the plugin at your issuer (SHIPKEY_ISSUER_URL).";
+const HEAD = "Demo issuer: nothing here is real and nothing is issued. To use your own shipkey deployment, point the plugin at your issuer (SHIPKEY_ISSUER, or `shipkey-agent mcp` for other hosts).";
 
 const CAPABILITIES = [
   { name: "email-send", mode: "standing", tier: "yellow", description: "Send mail from the product domains", effect: "Sends mail as hello@ for the products", worst: "A wrong mail goes out under the product's name" },
