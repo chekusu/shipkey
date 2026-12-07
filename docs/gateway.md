@@ -1,6 +1,6 @@
 # Gateway and issuer
 
-Cloud coding agents (Claude Code on the web, Codex, Cursor background agents, …) run in sandboxes you do not fully
+Cloud coding agents (Claude Projects, Codex, Cursor background agents, …) run in sandboxes you do not fully
 control, yet they need model APIs, package registries and deploy tokens. Putting long-lived keys into those
 environments means every prompt injection or leaked log is a leaked key. Two Cloudflare Workers in this repository
 solve that. You deploy both in your own Cloudflare account; the shipkey project runs neither for anyone.

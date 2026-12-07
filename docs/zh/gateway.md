@@ -1,6 +1,6 @@
 # Gateway 与 issuer
 
-云端编码 agent（Claude Code on the web、Codex、Cursor 后台 agent 等）运行在你无法完全掌控的沙箱里，却需要模型
+云端编码 agent（Claude Projects、Codex、Cursor 后台 agent 等）运行在你无法完全掌控的沙箱里，却需要模型
 API、包仓库和部署令牌。把长期有效的 key 放进这些环境，意味着每一次提示注入或日志泄露都是一次密钥泄露。本仓库里
 的两个 Cloudflare Worker 解决这个问题。两者都由你部署在自己的 Cloudflare 账户里；shipkey 项目不替任何人运行它们。
 

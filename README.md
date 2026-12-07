@@ -39,7 +39,7 @@ Agents call APIs through a gateway you run, with tokens that expire. The real ke
 
 ## What is shipkey?
 
-Cloud coding agents (Claude Code on the web, Codex, Cursor, Gemini CLI) run in sandboxes you don't fully control, yet
+Cloud coding agents (Claude Projects, Codex, Cursor, Gemini CLI) run in sandboxes you don't fully control, yet
 they need model APIs, deploy tokens and package registries. Put a long-lived key in there and every prompt injection,
 malicious dependency or shared log is a leaked key.
 
@@ -144,7 +144,7 @@ The approval page in any browser does the same with a passkey from your password
 
 | Cloud environment | Guide |
 |---|---|
-| Claude Code on the web | [shipkey.dev/agents/claude-code-on-the-web](https://shipkey.dev/agents/claude-code-on-the-web) |
+| Claude Projects | [shipkey.dev/agents/claude-code-on-the-web](https://shipkey.dev/agents/claude-code-on-the-web) |
 | Codex cloud | [shipkey.dev/agents/codex-cloud](https://shipkey.dev/agents/codex-cloud) |
 | Cursor Cloud Agents | [shipkey.dev/agents/cursor-cloud-agents](https://shipkey.dev/agents/cursor-cloud-agents) |
 | Gemini CLI (in CI) | [shipkey.dev/agents/gemini-cli](https://shipkey.dev/agents/gemini-cli) |

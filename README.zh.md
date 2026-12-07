@@ -39,7 +39,7 @@ Agent 经你自己部署的网关调用 API，拿到的是会过期的令牌，�
 
 ## shipkey 是什么？
 
-云端编程 Agent（Claude Code 网页版、Codex、Cursor、Gemini CLI）跑在你无法完全掌控的沙箱里，却需要模型 API、部署令牌和私有包。
+云端编程 Agent（Claude Projects、Codex、Cursor、Gemini CLI）跑在你无法完全掌控的沙箱里，却需要模型 API、部署令牌和私有包。
 把长期有效的 key 放进去，任何一次提示注入、恶意依赖或被分享出去的日志，都等于泄露了 key。
 
 shipkey 给它们的是另一样东西：**一枚只管几小时的令牌，来自你自己部署的网关，在手机上批准。**
@@ -137,7 +137,7 @@ shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Wor
 
 | 云环境 | 指南 |
 |---|---|
-| Claude Code 网页版 | [shipkey.dev/zh/agents/claude-code-on-the-web](https://shipkey.dev/zh/agents/claude-code-on-the-web) |
+| Claude Projects | [shipkey.dev/zh/agents/claude-code-on-the-web](https://shipkey.dev/zh/agents/claude-code-on-the-web) |
 | Codex 云端 | [shipkey.dev/zh/agents/codex-cloud](https://shipkey.dev/zh/agents/codex-cloud) |
 | Cursor Cloud Agents | [shipkey.dev/zh/agents/cursor-cloud-agents](https://shipkey.dev/zh/agents/cursor-cloud-agents) |
 | Gemini CLI（CI 里） | [shipkey.dev/zh/agents/gemini-cli](https://shipkey.dev/zh/agents/gemini-cli) |

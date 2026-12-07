@@ -39,7 +39,7 @@
 
 ## shipkey とは
 
-クラウドのコーディングエージェント（Claude Code on the web、Codex、Cursor、Gemini CLI）は、あなたが完全には管理できないサンドボックスで動きながら、モデル API やデプロイトークン、プライベートパッケージを必要とします。
+クラウドのコーディングエージェント（Claude Projects、Codex、Cursor、Gemini CLI）は、あなたが完全には管理できないサンドボックスで動きながら、モデル API やデプロイトークン、プライベートパッケージを必要とします。
 長期有効なキーを置けば、プロンプトインジェクションも悪意ある依存も共有されたログも、すべてキーの漏洩になります。
 
 shipkey が渡すのは別のものです：**あなたが動かすゲートウェイから、スマホで承認した、数時間だけ有効なトークン。**
@@ -137,7 +137,7 @@ shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイ
 
 | クラウド環境 | ガイド |
 |---|---|
-| Claude Code on the web | [shipkey.dev/ja/agents/claude-code-on-the-web](https://shipkey.dev/ja/agents/claude-code-on-the-web) |
+| Claude Projects | [shipkey.dev/ja/agents/claude-code-on-the-web](https://shipkey.dev/ja/agents/claude-code-on-the-web) |
 | Codex クラウド | [shipkey.dev/ja/agents/codex-cloud](https://shipkey.dev/ja/agents/codex-cloud) |
 | Cursor Cloud Agents | [shipkey.dev/ja/agents/cursor-cloud-agents](https://shipkey.dev/ja/agents/cursor-cloud-agents) |
 | Gemini CLI（CI 上） | [shipkey.dev/ja/agents/gemini-cli](https://shipkey.dev/ja/agents/gemini-cli) |
