@@ -1,4 +1,11 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/shipkey/shipkey-lockup-white.svg">
+    <img src="brand/logo/shipkey/shipkey-lockup.svg" alt="shipkey" width="300">
+  </picture>
+</p>
+
+<p align="center">
   <a href="https://github.com/chekusu/shipkey/blob/main/README.md">English</a> | <strong>中文</strong> | <a href="https://github.com/chekusu/shipkey/blob/main/README.ja.md">日本語</a>
 </p>
 
