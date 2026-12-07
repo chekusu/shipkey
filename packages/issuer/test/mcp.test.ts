@@ -11,7 +11,8 @@ const MANIFEST = {
   tokenHours: 12,
   renewDays: 7,
   gateway: { providers: ["openai"] },
-  capabilities: { "email-send": SEND, "zone.write": ZONE }
+  capabilities: { "email-send": SEND, "zone.write": ZONE },
+  profiles: { browser: { tokenHours: 2, renewDays: 7, gateway: { providers: ["openai"] } } }
 };
 
 let signing: { pem: string; x: string };
@@ -154,6 +155,8 @@ describe("mcp tools", () => {
     expect(decided.structuredContent).toMatchObject({ state: "approved", env: "codex-cloud" });
     expect(decided.content[0].text).toContain("shipkey-agent ensure");
     expect(decided.raw).not.toContain(done.data.envKeyValue);
+    // Asked again with the same ticket (an answer lost on the way): still approved.
+    expect((await tool("wait_for_approval", { ticket: out.ticket, seconds: 0 })).structuredContent.state).toBe("approved");
     // Nobody collects it: ended, so it does not count as a live grant. The environment's approval stays.
     expect((db.sqlite.query("SELECT status, ended_by FROM grants WHERE id = ?").get(out.requestId) as any)).toEqual({ status: "lapsed", ended_by: "not-collected" });
     const status = await tool("get_status", {}, { "x-cloud-env-key": done.data.envKeyValue });
@@ -169,6 +172,17 @@ describe("mcp tools", () => {
     // A host that sends secrets only as a bearer token (Codex plugins) sends the environment key that way.
     const bearer = await tool("get_status", {}, { authorization: `Bearer ${envKey}` });
     expect(bearer.structuredContent).toMatchObject({ env: "codex-cloud", provedWith: "env-key" });
+  });
+
+  test("a live grant token asking for another profile stays its environment", async () => {
+    const { envKey } = await approvedEnv("token-env");
+    const asked = await http("POST", "/grants", { body: { env: "token-env" }, headers: { "x-cloud-env-key": envKey } });
+    const got = await http("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } });
+    expect(got.data.token).toBeTruthy();
+    const other = await tool("request_grant", { why: "Drive the browser for the login test", profile: "browser" }, { "x-cloud-grant-token": got.data.token });
+    expect(other.structuredContent).toMatchObject({ state: "pending", env: "token-env" });
+    const row = db.sqlite.query("SELECT anonymous, profile FROM grants WHERE id = ?").get(other.structuredContent.requestId) as any;
+    expect(row).toEqual({ anonymous: 0, profile: "browser" });
   });
 
   test("a reason is required, and the issuer's refusals are tool errors", async () => {
