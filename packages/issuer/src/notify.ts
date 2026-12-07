@@ -84,7 +84,7 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     title: `${agent} 来申请，`,
     accent: "等你批准。",
     who: asker,
-    ...(tier ? { tier: { level: tier, label: TIER_ZH[tier] } } : {}),
+    ...(tier ? { tier: { level: tier, label: TIER_ZH[tier].split(" · ")[1] } } : {}),
     items,
     itemsLabel: notice.capability ? `能力 ${notice.capability} 会给它` : "批准后它能用",
     intro: leadZh + (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
@@ -101,7 +101,7 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     title: `${agent} asks for a grant.`,
     accent: "You approve.",
     who: asker,
-    ...(tier ? { tier: { level: tier, label: TIER_EN[tier] } } : {}),
+    ...(tier ? { tier: { level: tier, label: TIER_EN[tier].split(" · ")[1] } } : {}),
     items,
     itemsLabel: notice.capability ? `What the capability ${notice.capability} gives` : "What approving gives",
     intro: leadEn + (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")

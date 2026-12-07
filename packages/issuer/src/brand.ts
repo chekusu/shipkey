@@ -224,7 +224,7 @@ export interface MailParts {
   intro: string;
   items?: { icon: string; label: string; sub?: string; write?: boolean }[];   // what is asked for, as tiles
   itemsLabel?: string;
-  tier?: { level: "green" | "yellow" | "red"; label: string };
+  tier?: { level: "green" | "yellow" | "red"; label: string };   // the colour says the tier; the label says what it means
   rows: [string, string][]; // label, value (plain text)
   button?: { href: string; label: string };
   code?: string;            // shown in large mono, to compare with what the asking session shows
@@ -246,7 +246,7 @@ export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets = MAIL
 <td style="vertical-align:middle;"><div style="${mono}color:${c.text};font-size:13px;line-height:1.3;">${e(p.who.name)}</div>${p.who.detail ? `<div style="${font}color:${c.muted};font-size:12px;line-height:1.4;">${e(p.who.detail)}</div>` : ""}</td>
 </tr></table></td></tr>` : "";
 
-  const tier = p.tier ? `<tr><td style="padding:0 0 14px;"><span style="${font}display:inline-block;font-size:12px;font-weight:600;color:${TIER_COLOR[p.tier.level]};border:1px solid ${TIER_COLOR[p.tier.level]};border-radius:999px;padding:3px 10px;">&#9679; ${e(p.tier.label)}</span></td></tr>` : "";
+  const tier = p.tier ? `<tr><td style="padding:0 0 14px;"><span style="${font}display:inline-block;font-size:12px;font-weight:700;color:#000000;background:${TIER_COLOR[p.tier.level]};border-radius:999px;padding:4px 12px;">${e(p.tier.label)}</span></td></tr>` : "";
 
   const items = p.items?.length ? `<tr><td style="padding:4px 0 10px;">
 ${p.itemsLabel ? `<div style="${font}color:${c.muted};font-size:12px;padding-bottom:10px;">${e(p.itemsLabel)}</div>` : ""}
