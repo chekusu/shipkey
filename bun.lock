@@ -22,6 +22,10 @@
         "typescript": "^5.7.0",
       },
     },
+    "packages/demo": {
+      "name": "@shipkey/demo",
+      "version": "0.1.0",
+    },
     "packages/gateway": {
       "name": "@shipkey/gateway",
       "version": "0.1.0",
@@ -154,6 +158,8 @@
     "@rollup/rollup-win32-x64-msvc": ["@rollup/rollup-win32-x64-msvc@4.59.0", "", { "os": "win32", "cpu": "x64" }, "sha512-2HRCml6OztYXyJXAvdDXPKcawukWY2GpR5/nxKp4iBgiO3wcoEGkAaqctIbZcNB6KlUQBIqt8VYkNSj2397EfA=="],
 
     "@shipkey/core": ["@shipkey/core@workspace:packages/core"],
+
+    "@shipkey/demo": ["@shipkey/demo@workspace:packages/demo"],
 
     "@shipkey/gateway": ["@shipkey/gateway@workspace:packages/gateway"],
 

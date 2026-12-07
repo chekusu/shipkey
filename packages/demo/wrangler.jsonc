@@ -1,0 +1,18 @@
+{
+  // Example configuration for the shipkey demo issuer (README.md). A deployment keeps its own copy with its own route
+  // and KV namespace. It has no secrets: it holds no keys and issues nothing.
+  "name": "shipkey-demo",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "demo.example.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  // npx wrangler kv namespace create shipkey-demo
+  "kv_namespaces": [{ "binding": "DEMO", "id": "00000000000000000000000000000000" }],
+  // Per client IP, for pairing.
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } }],
+  "vars": {
+    // The name the app shows for this gateway.
+    "DEMO_NAME": "Shipkey demo"
+  }
+}
