@@ -39,6 +39,7 @@ import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { pairPage } from "./pair-page";
+import { cloudflareGroups, permissionGroups } from "./permission-groups";
 import { registerPage } from "./register";
 import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
@@ -453,7 +454,13 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/approvals/find" && method === "POST") {
     // The check code is the only thing standing between a stranger and a request's details: guessing is throttled.
     if (await limited(env, request, "find")) return json(429, { error: "rate_limited" });
-    return json(200, await issuer.findByCode((await body(request)).code));
+    const found = await issuer.findByCode((await body(request)).code);
+    // The page draws what is asked as icon tiles, grouped as the app does.
+    return json(200, {
+      ...found,
+      permissions: permissionGroups(found.manifest),
+      ...(found.choices ? { choices: found.choices.map((c) => ({ ...c, permissions: permissionGroups(c.manifest) })) } : {})
+    });
   }
   if ((path === "/ci/token" || path === "/ci/sign") && method === "POST") {
     if (await limited(env, request, "ci")) return json(429, { error: "rate_limited" });
@@ -468,10 +475,12 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
     const deploys = deploysFor(env);
     const id = decode(approval[1]);
-    if (!approval[2]) return json(200, await deploys.view(id));
+    // What the page shows carries what the token may do as icon tiles.
+    const shown = (view: Awaited<ReturnType<typeof deploys.view>>) => ({ ...view, permissions: cloudflareGroups(view.cloudflare) });
+    if (!approval[2]) return json(200, shown(await deploys.view(id)));
     const action = approval[2] as DeployAction;
     if (!DEPLOY_ACTIONS.includes(action)) return json(404, { error: "not_found" });
-    return json(200, approval[3] ? await deploys.actionOptions(id, action) : await deploys.act(id, action, await body(request)));
+    return json(200, approval[3] ? await deploys.actionOptions(id, action) : shown(await deploys.act(id, action, await body(request))));
   }
   if (path === "/admin/list/options" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });

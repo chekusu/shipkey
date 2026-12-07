@@ -503,6 +503,8 @@ describe("the grant list", () => {
     const asked = await call("POST", "/grants", { body: { env: "find-me" } });
     const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
     expect(found.data).toMatchObject({ id: asked.data.id, manifestCurrent: true, manifest: { gateway: { providers: ["openai"] } } });
+    // The page draws what is asked as icon tiles in groups, from the same mapping the mails use.
+    expect(found.data.permissions).toContainEqual({ kind: "gateway", items: [{ icon: "provider.openai", label: "OpenAI" }] });
     manifest = { ...MANIFEST, tokenHours: 1 };
     expect((await call("POST", "/approvals/find", { body: { code: asked.data.code } })).data.manifestCurrent).toBe(false);
   });
@@ -517,6 +519,9 @@ describe("pages", () => {
     expect(csp).toContain("frame-ancestors 'none'");
     expect(res.data).toContain("navigator.credentials.get");
     expect(res.data).toContain('$("find").requestSubmit()');
+    // The app's look: the agent's face, permission tiles and the signing mark.
+    expect(res.data).toContain("function signMark(");
+    expect(res.data).toContain("agent.claude");
     expect((await call("GET", "/healthz")).data).toEqual({ ok: true, service: "shipkey-issuer" });
   });
 });

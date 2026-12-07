@@ -3,6 +3,8 @@
 // Pages load nothing from elsewhere (their CSP allows no third-party origin): the fonts are used when installed and fall
 // back to the system's.
 
+import { LOCKUP_SVG, MARK_CIRCLE, MARK_KEY, MARK_LOOP } from "./icons";
+
 export const COLORS = {
   bg: "#0a0a0a",
   surface: "#141414",
@@ -19,126 +21,129 @@ export const COLORS = {
 const SANS = `"IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`;
 const MONO = `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
 
-const KEY_PATHS = `<circle cx="11" cy="11" r="5"/><line x1="14.5" y1="14.5" x2="25" y2="25"/><line x1="21" y1="25" x2="25" y2="25"/><line x1="22" y1="21" x2="25" y2="21"/>`;
-
-// The shipkey key, as on shipkey.dev's favicon.
-export const KEY_ICON = `<svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true"><g stroke="${COLORS.green}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${KEY_PATHS}</g></svg>`;
-
+// The tab icon: the open mark (shipkey.dev's favicon), ink on light tabs and white on dark ones.
 export const FAVICON = `<link rel="icon" href="data:image/svg+xml,${encodeURIComponent(
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="6" fill="${COLORS.bg}"/><g stroke="${COLORS.green}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${KEY_PATHS}</g></svg>`
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><style>path{fill:#0D0D0D}@media (prefers-color-scheme:dark){path{fill:#FFFFFF}}</style><path fill-rule="evenodd" d="${MARK_CIRCLE} ${MARK_LOOP}"/><path d="${MARK_KEY}"/></svg>`
 )}">`;
 
 // Content-Security-Policy for these pages: inline script and style only, same-origin fetches, the data: favicon.
 export const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+// The pages look like shipkey.dev and the iOS app (shipkey-ios App/Theme.swift): near-black, cards with 20 px corners,
+// controls with 14, the system face, one green for the thing to do and monospace for what you might compare or copy.
+const UI_SANS = `-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", sans-serif`;
+const UI_MONO = `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", monospace`;
+
 export const PAGE_CSS = `
-:root { color-scheme: dark; --bg: ${COLORS.bg}; --surface: ${COLORS.surface}; --raised: ${COLORS.raised}; --border: ${COLORS.border};
-  --text: ${COLORS.text}; --muted: ${COLORS.muted}; --green: ${COLORS.green}; --cyan: ${COLORS.cyan}; --danger: ${COLORS.danger};
-  --warning: ${COLORS.warning}; --sans: ${SANS}; --mono: ${MONO}; }
+:root { color-scheme: dark; --bg: #0a0a0a; --surface: #151516; --raised: rgba(255,255,255,.07); --border: rgba(255,255,255,.09);
+  --line: rgba(255,255,255,.08); --text: rgba(255,255,255,.92); --muted: rgba(255,255,255,.55); --green: ${COLORS.green};
+  --cyan: #00d4ff; --danger: ${COLORS.danger}; --warning: #ffc74d; --sans: ${UI_SANS}; --mono: ${UI_MONO};
+  --card: 20px; --control: 14px; }
 * { box-sizing: border-box; }
 html { background: var(--bg); }
-body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.6 var(--sans);
-  -webkit-font-smoothing: antialiased; background-image: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(0,255,65,.07), transparent); }
-main { max-width: 40rem; margin: 0 auto; padding: 1.25rem 1rem 4rem; }
-header.top { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .6rem .9rem;
-  border: 1px solid var(--border); border-radius: .5rem; background: rgba(10,10,10,.8); margin-bottom: 2rem; }
-.brand { display: flex; align-items: center; gap: .55rem; font: 600 15px var(--mono); color: var(--text); letter-spacing: -.01em; }
-.brand .mark { width: 20px; height: 20px; }
-.cursor { display: inline-block; width: .55em; height: 1.05em; margin-left: .15em; background: var(--green); vertical-align: -.15em; animation: blink 1.1s steps(1) infinite; }
-@keyframes blink { 50% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased; background-image: radial-gradient(ellipse 70% 45% at 50% -8%, rgba(0,255,65,.08), transparent); }
+main { max-width: 36rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
+header.top { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .7rem .75rem .7rem 1rem;
+  border: 1px solid var(--border); border-radius: var(--card); background: rgba(0,0,0,.6); margin-bottom: 1.75rem;
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.brand { display: flex; align-items: center; color: #fff; }
+.brand .lockup { height: 26px; width: auto; display: block; }
 .top-right { display: flex; align-items: center; gap: .4rem; }
-button.lang { cursor: pointer; background: transparent; padding: .15rem .6rem; }
-button.lang:hover { color: var(--text); border-color: #3a3a3a; }
-html[lang="zh-CN"] body { font-family: var(--sans), "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
-.pill { font: 500 12px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: .15rem .6rem; white-space: nowrap; }
-h1 { font-size: 1.6rem; line-height: 1.25; font-weight: 600; letter-spacing: -.02em; margin: 0 0 .35rem; }
+button.lang { cursor: pointer; background: transparent; padding: .2rem .65rem; }
+button.lang:hover { color: var(--text); border-color: rgba(255,255,255,.2); }
+.pill { font: 500 12px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: .2rem .65rem; white-space: nowrap; }
+h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; margin: 0 0 .4rem; }
 .lead { color: var(--muted); margin: 0 0 1.5rem; }
-.prompt { font: 500 13px var(--mono); color: var(--green); margin: 0 0 .5rem; }
-.prompt::before { content: "$ "; color: var(--muted); }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: .5rem; padding: 1.25rem; margin: 0 0 1rem; }
+.prompt { font: 600 12px var(--sans); color: var(--muted); letter-spacing: .08em; text-transform: uppercase; margin: 0 0 .5rem; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--card); padding: 1.25rem; margin: 0 0 1rem; }
 .card h2 { font-size: 1rem; font-weight: 600; margin: 0 0 .75rem; }
-.tabs { display: flex; gap: .25rem; padding: .25rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); margin: 0 0 1rem; width: fit-content; }
-.tabs button { border: 0; background: transparent; color: var(--muted); padding: .4rem .85rem; }
+.tabs { display: flex; gap: .25rem; padding: .25rem; border: 1px solid var(--line); border-radius: var(--control); background: var(--surface); margin: 0 0 1.25rem; width: fit-content; }
+.tabs button { border: 0; background: transparent; color: var(--muted); padding: .4rem .9rem; border-radius: 10px; }
 .tabs button[aria-selected="true"] { background: var(--raised); color: var(--text); }
 form.row { display: flex; gap: .5rem; flex-wrap: wrap; }
-input { font: 500 16px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--text); background: var(--bg);
-  border: 1px solid var(--border); border-radius: .5rem; padding: .6rem .8rem; width: 11.5rem; outline: none; }
+input { font: 500 16px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--text); background: var(--raised);
+  border: 1px solid var(--border); border-radius: var(--control); padding: .7rem .9rem; width: 12rem; outline: none; }
 input.plain { text-transform: none; letter-spacing: 0; font: 15px var(--sans); }
 input:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(0,255,65,.15); }
-button { font: 500 14px var(--sans); color: var(--text); background: var(--raised); border: 1px solid var(--border);
-  border-radius: .5rem; padding: .6rem 1rem; cursor: pointer; transition: border-color .15s, background .15s, opacity .15s; }
-button:hover { border-color: #3a3a3a; }
-button:disabled { opacity: .5; cursor: default; }
-button.go { background: var(--green); border-color: var(--green); color: #031b09; font-weight: 600; }
+button { font: 600 15px var(--sans); color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--control); padding: .7rem 1.1rem; cursor: pointer; transition: border-color .15s, background .15s, opacity .15s, transform .12s; }
+button:hover { border-color: rgba(255,255,255,.2); }
+button:active { transform: scale(.985); }
+button:disabled { opacity: .45; cursor: default; transform: none; }
+button.go { background: var(--green); border-color: var(--green); color: #000; }
 button.go:hover { background: #33ff67; }
-button.danger { background: transparent; color: var(--danger); border-color: rgba(255,107,107,.35); }
-button.danger:hover { border-color: var(--danger); }
-button.small { padding: .3rem .65rem; font-size: 13px; }
-.actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: 1.25rem; }
-.actions .go { flex: 1 1 14rem; padding: .75rem 1rem; font-size: 15px; }
+button.go:disabled { background: rgba(0,255,65,.3); border-color: transparent; }
+button.danger { color: var(--danger); }
+button.danger:hover { border-color: rgba(255,107,107,.45); }
+button.small { padding: .35rem .75rem; font-size: 13px; border-radius: 999px; }
+.actions { display: flex; gap: .6rem; margin-top: 1.25rem; }
+.actions button { min-height: 52px; display: inline-flex; align-items: center; justify-content: center; gap: .5rem; }
+.actions .go { flex: 1 1 auto; font-size: 17px; }
+.actions .danger { flex: 0 0 34%; font-size: 17px; }
+.actions .ic { width: 22px; height: 22px; }
 dl.kv { display: grid; grid-template-columns: minmax(6.5rem, max-content) 1fr; gap: .55rem 1rem; margin: 0; }
 dl.kv dt { color: var(--muted); font-size: 13px; padding-top: .1rem; }
 dl.kv dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
 .subject { font: 600 1.15rem var(--mono); color: var(--text); overflow-wrap: anywhere; margin: 0 0 1rem; }
 .mono, code { font-family: var(--mono); font-size: .92em; }
-code { background: var(--raised); border: 1px solid var(--border); border-radius: .3rem; padding: .05rem .35rem; }
-.badge { display: inline-block; font: 500 12px var(--mono); padding: .1rem .5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-.badge.ok { color: var(--green); border-color: rgba(0,255,65,.35); }
-.badge.warn { color: var(--warning); border-color: rgba(251,191,36,.35); }
-.badge.bad { color: var(--danger); border-color: rgba(255,107,107,.35); }
+code { background: var(--raised); border-radius: 6px; padding: .05rem .35rem; }
+a { color: var(--green); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.badge { display: inline-block; font: 600 12px var(--sans); padding: .15rem .6rem; border-radius: 999px; color: var(--muted); background: var(--raised); white-space: nowrap; }
+.badge.ok { color: var(--green); background: rgba(0,255,65,.12); }
+.badge.warn { color: var(--warning); background: rgba(255,199,77,.13); }
+.badge.bad { color: var(--danger); background: rgba(255,107,107,.13); }
 .chips { display: flex; flex-wrap: wrap; gap: .35rem; }
-.chip { font: 500 12px var(--mono); background: var(--raised); border: 1px solid var(--border); border-radius: .3rem; padding: .1rem .45rem; }
-.notice { border-radius: .5rem; padding: .75rem .9rem; margin: 1rem 0 0; font-size: 14px; border: 1px solid var(--border); background: var(--raised); }
-.notice.ok { border-color: rgba(0,255,65,.35); }
-.notice.ok::before { content: "✓ "; color: var(--green); font-weight: 600; }
-.notice.bad { border-color: rgba(255,107,107,.4); color: #ffd2d2; }
-.notice.bad::before { content: "✕ "; color: var(--danger); font-weight: 600; }
-.notice.warn { border-color: rgba(251,191,36,.4); }
-.secret { margin-top: 1rem; border: 1px dashed rgba(0,255,65,.45); border-radius: .5rem; padding: .9rem; background: rgba(0,255,65,.04); }
+.chip { font: 500 12px var(--mono); background: var(--raised); border-radius: 8px; padding: .15rem .5rem; }
+.notice { border-radius: var(--control); padding: .8rem 1rem; margin: 1rem 0 0; font-size: 14px; background: var(--raised); }
+.notice.ok { background: rgba(0,255,65,.08); }
+.notice.ok::before { content: "✓ "; color: var(--green); font-weight: 700; }
+.notice.bad { background: rgba(255,107,107,.1); color: #ffd2d2; }
+.notice.bad::before { content: "✕ "; color: var(--danger); font-weight: 700; }
+.notice.warn { background: rgba(255,199,77,.1); color: #ffe7b0; }
+.secret { margin-top: 1rem; border-radius: var(--control); padding: 1rem; background: rgba(0,255,65,.06); border: 1px dashed rgba(0,255,65,.35); }
 .secret pre { font: 500 13px var(--mono); color: var(--green); margin: .5rem 0 .75rem; white-space: pre-wrap; word-break: break-all; }
 .secret p { margin: 0; font-size: 14px; }
 .muted { color: var(--muted); }
 .hint { color: var(--muted); font-size: 13px; margin: .75rem 0 0; }
 .table-wrap { overflow-x: auto; margin: 0 -.25rem; }
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
-th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; padding: .5rem .5rem; border-bottom: 1px solid var(--border); }
-td { padding: .6rem .5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; padding: .5rem; border-bottom: 1px solid var(--line); }
+td { padding: .6rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 td .mono { font-size: 12.5px; }
 tr:last-child td { border-bottom: 0; }
-footer { margin-top: 2.5rem; color: var(--muted); font: 12px var(--mono); text-align: center; }
+footer { margin-top: 2.5rem; color: var(--muted); font-size: 12px; text-align: center; }
 footer a { color: var(--muted); }
 .head-row { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
 .head-row .prompt { margin: 0; }
 .groups { display: grid; gap: .6rem; }
-.lead .effect { font-size: 17px; line-height: 1.5; }
 details.tech { margin-top: .3rem; }
 details.tech summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 details.must-read:not([data-read]) summary { color: var(--danger); }
 .hint.bad { color: var(--danger); }
-.why { font-size: 16px; line-height: 1.55; border-left: 3px solid var(--green); padding: .15rem 0 .15rem .7rem; white-space: pre-wrap; }
-.choice { display: block; border: 1px solid var(--border); border-radius: .4rem; padding: .5rem .6rem; }
-.choice .groups { margin-top: .4rem; }
-.choice input[type=checkbox] { width: auto; margin: 0 .35rem 0 0; vertical-align: middle; }
+.why { font-size: 16px; line-height: 1.55; white-space: pre-wrap; }
 .group-label { color: var(--muted); font-size: 12.5px; margin-bottom: .25rem; }
 .tiny { font-size: 11.5px; }
 [hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 `;
 
 // The head of every page: title, favicon, styles.
 export function pageHead(title: string): string {
   return `<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0a0a">
 <title>${escapeHtml(title)} · shipkey</title>
 ${FAVICON}
 <style>${PAGE_CSS}</style>`;
 }
 
-// The bar at the top: the shipkey wordmark, what this page is, and the language switch.
+// The bar at the top: the shipkey lockup, what this page is, and the language switch.
 export function topBar(labelKey: string): string {
-  return `<header class="top"><span class="brand">${KEY_ICON}shipkey<span class="cursor" aria-hidden="true"></span></span>`
+  return `<header class="top"><span class="brand">${LOCKUP_SVG}</span>`
     + `<span class="top-right"><span class="pill" data-i18n="${escapeHtml(labelKey)}"></span><button id="lang" class="pill lang" type="button"></button></span></header>`;
 }
 
