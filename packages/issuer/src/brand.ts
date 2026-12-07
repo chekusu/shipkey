@@ -3,7 +3,8 @@
 // Pages load nothing from elsewhere (their CSP allows no third-party origin): the fonts are used when installed and fall
 // back to the system's.
 
-import { LOCKUP_SVG, MARK_CIRCLE, MARK_KEY, MARK_LOOP } from "./icons";
+import { LINE_ICONS, LOCKUP_SVG, MARK_CIRCLE, MARK_KEY, MARK_LOOP } from "./icons";
+import { LOCALES, type Namespace } from "./locales";
 
 export const COLORS = {
   bg: "#0a0a0a",
@@ -50,10 +51,12 @@ main { max-width: 36rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
 body:has(.sheet:not([hidden])) .brand-line { display: none; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 36px; margin: 0 0 1.25rem; }
 .sheet-head .badge { margin: 0; }
-.langs { display: inline-flex; gap: 2px; }
-.langs button { font: 500 13px var(--mono); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: .3rem .5rem; min-width: 2rem; }
-.langs button:hover { color: var(--text); }
-.langs button[aria-pressed="true"] { color: var(--green); background: rgba(0,255,65,.12); }
+.lang-pick { position: relative; display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); }
+.lang-globe { display: inline-flex; width: 15px; height: 15px; pointer-events: none; }
+.lang-globe svg { width: 15px; height: 15px; }
+.lang-pick select { appearance: none; -webkit-appearance: none; font: 500 13px var(--sans); color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 10px; padding: .35rem .75rem; cursor: pointer; }
+.lang-pick select:hover { border-color: var(--border); }
 .toasts { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 50; width: min(32rem, calc(100% - 24px));
   display: grid; gap: 8px; pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: flex-start; gap: .75rem; padding: .8rem .6rem .8rem 1rem; border-radius: var(--control);
@@ -166,14 +169,24 @@ export function pageTop(): string {
 // The head of an approval sheet: the wordmark on the left, the request's state (filled in by the page) on the right.
 export const SHEET_HEAD = `<div class="sheet-head"><span class="brand">${LOCKUP_SVG}</span><span id="head-state"></span></div>`;
 
-export const PAGE_FOOTER = `<footer><span class="langs" role="group" aria-label="Language"><button type="button" data-lang="en">EN</button><button type="button" data-lang="zh">中</button><button type="button" data-lang="ja">日</button></span><span data-i18n="footer"></span></footer>`;
+// The languages of the shipkey app, each named in itself, in the order the switch lists them.
+export const LANGUAGES: [code: string, name: string][] = [
+  ["en", "English"], ["zh", "简体中文"], ["zh-Hant", "繁體中文"], ["ja", "日本語"], ["ko", "한국어"], ["ar", "العربية"],
+  ["bn", "বাংলা"], ["de", "Deutsch"], ["es", "Español"], ["fr", "Français"], ["hi", "हिन्दी"], ["id", "Bahasa Indonesia"],
+  ["it", "Italiano"], ["ms", "Bahasa Melayu"], ["nl", "Nederlands"], ["pl", "Polski"], ["pt-BR", "Português (Brasil)"],
+  ["ru", "Русский"], ["sv", "Svenska"], ["th", "ไทย"], ["tr", "Türkçe"], ["uk", "Українська"], ["vi", "Tiếng Việt"]
+];
+
+export const PAGE_FOOTER = `<footer><label class="lang-pick"><span class="lang-globe" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${LINE_ICONS.globe}</svg></span>`
+  + `<select id="lang" aria-label="Language">${LANGUAGES.map(([code, name]) => `<option value="${code}">${escapeHtml(name)}</option>`).join("")}</select></label>`
+  + `<span data-i18n="footer"></span></footer>`;
 
 // Page text in English, Chinese and Japanese, the languages of shipkey.dev. Pages pick the browser's language, the
 // switch in the footer overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for
 // inputs); scripts use t("key", {vars}). A page's Japanese may be missing: English stands in.
 export type Dict = Record<string, string>;
 export type Lang = "en" | "zh" | "ja";
-export type Texts = Record<"en" | "zh", Dict> & { ja?: Dict };
+export type Texts = Record<"en" | "zh", Dict> & Partial<Record<string, Dict>>;
 
 export const COMMON: Record<Lang, Dict> = {
   en: {
@@ -248,32 +261,49 @@ export const ERRORS: Record<Lang, Dict> = {
   }
 };
 
-// The client side: LANG, t(), the switch, localized errors and the toast. `dict` adds the page's own strings to COMMON.
-export function i18nScript(dict: Texts): string {
-  const err = (lang: Lang) => Object.fromEntries(Object.entries(ERRORS[lang]).map(([k, v]) => [`e_${k}`, v]));
-  const all = {
-    en: { ...COMMON.en, ...err("en"), ...dict.en },
-    zh: { ...COMMON.zh, ...err("zh"), ...dict.zh },
-    ja: { ...COMMON.ja, ...err("ja"), ...(dict.ja ?? {}) }
-  };
+// The client side: LANG, t(), the switch, localized errors and the toast. `dict` adds the page's own strings to COMMON;
+// `ns` names the page's namespaces in locales.ts, which give every language beyond the hand-written ones.
+export function i18nScript(dict: Texts, ...ns: Namespace[]): string {
+  const err = (d: Dict | undefined) => Object.fromEntries(Object.entries(d ?? {}).map(([k, v]) => [`e_${k}`, v]));
+  const all: Record<string, Dict> = {};
+  for (const [lang] of LANGUAGES) {
+    const loc = LOCALES[lang];
+    const generated = loc ? Object.assign({}, loc.common, err(loc.errors), ...ns.map((n) => loc[n])) : {};
+    const hand = (COMMON as Record<string, Dict>)[lang];
+    all[lang] = { ...generated, ...(hand ?? {}), ...err((ERRORS as Record<string, Dict>)[lang]), ...(dict[lang] ?? {}) };
+  }
   return `const I18N = ${JSON.stringify(all).replace(/</g, "\\u003c")};
-const LANGS = ["en", "zh", "ja"];
-let LANG = (() => { try { const v = localStorage.getItem("shipkey-lang"); if (LANGS.includes(v)) return v; } catch {} const n = navigator.language || ""; return /^zh/i.test(n) ? "zh" : /^ja/i.test(n) ? "ja" : "en"; })();
+const LANGS = Object.keys(I18N);
+// The device's languages in order: Traditional Chinese for zh-TW, zh-HK, zh-MO and zh-Hant, Brazilian Portuguese for pt.
+function pickLang(tags) {
+  for (const raw of tags) {
+    const tag = String(raw || "").toLowerCase();
+    if (/^zh-(hant|tw|hk|mo)/.test(tag)) return "zh-Hant";
+    const base = tag.split("-")[0];
+    if (base === "pt") return "pt-BR";
+    if (base === "in") return "id";
+    const hit = LANGS.find((l) => l.toLowerCase() === base);
+    if (hit) return hit;
+  }
+  return "en";
+}
+let LANG = (() => { try { const v = localStorage.getItem("shipkey-lang"); if (LANGS.includes(v)) return v; } catch {} return pickLang(navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language]); })();
 const t = (key, vars) => String((I18N[LANG] && I18N[LANG][key]) ?? I18N.en[key] ?? key).replace(/\\{(\\w+)\\}/g, (_, k) => (vars && k in vars ? vars[k] : "{" + k + "}"));
 const status = (s) => I18N[LANG]["s_" + s] || I18N.en["s_" + s] || s;
 function applyI18n() {
-  document.documentElement.lang = { zh: "zh-CN", ja: "ja", en: "en" }[LANG];
+  document.documentElement.lang = LANG === "zh" ? "zh-CN" : LANG;
+  document.documentElement.dir = LANG === "ar" ? "rtl" : "ltr";
   for (const n of document.querySelectorAll("[data-i18n]")) n.textContent = t(n.getAttribute("data-i18n"));
   for (const n of document.querySelectorAll("[data-i18n-placeholder]")) n.setAttribute("placeholder", t(n.getAttribute("data-i18n-placeholder")));
-  for (const b of document.querySelectorAll(".langs button")) b.setAttribute("aria-pressed", String(b.dataset.lang === LANG));
+  const pick = document.getElementById("lang"); if (pick) pick.value = LANG;
 }
 const langListeners = [];
-for (const b of document.querySelectorAll(".langs button")) b.onclick = () => {
-  if (b.dataset.lang === LANG) return;
-  LANG = b.dataset.lang;
+{ const pick = document.getElementById("lang"); if (pick) pick.onchange = () => {
+  if (!LANGS.includes(pick.value) || pick.value === LANG) return;
+  LANG = pick.value;
   try { localStorage.setItem("shipkey-lang", LANG); } catch {}
   applyI18n(); for (const f of langListeners) f();
-};
+}; }
 applyI18n();
 // An error from the issuer, in the page's language: its code if this page knows it, else its own message.
 function apiError(statusCode, data) {

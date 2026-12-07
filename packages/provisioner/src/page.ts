@@ -3,7 +3,7 @@
 
 import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "../../issuer/src/brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "provisioner", tab_approve: "Approve", tab_tokens: "Tokens", approve_title: "Approve a product token",
     approve_lead: "Open the link from the notice, or type the check code of the request.", req_eyebrow: "product token request",
@@ -114,14 +114,14 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT)}
+${i18nScript(TEXT, "provisioner")}
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 // Errors come as a note at the top of the screen; other notices stay in their place.
 const notice = (box, text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
-const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+const when = (iso) => iso ? new Date(iso).toLocaleString(LANG === "zh" ? "zh-CN" : LANG, { dateStyle: "medium", timeStyle: "short" }) : "";
 const KIND = { approved: "ok", pending: "warn", failed: "bad", rejected: "bad", lapsed: "", revoked: "bad", live: "ok" };
 const badge = (s) => el("span", "badge " + (KIND[s] || ""), status(s));
 
