@@ -1,0 +1,12 @@
+{
+  "name": "@shipkey/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: a demo issuer for the approval app. Made-up requests, no approver, nothing issued.",
+  "scripts": {
+    "test": "bun test",
+    "dev": "npx wrangler@4 dev",
+    "deploy": "npx wrangler@4 deploy"
+  }
+}

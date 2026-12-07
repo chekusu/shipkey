@@ -386,6 +386,7 @@ solve that. You deploy both in your own Cloudflare account; the shipkey project 
 | [`packages/gateway`](packages/gateway/README.md) | An API gateway. The agent uses a short-lived **grant token** as its "API key"; the gateway checks it and swaps in the real key, which only ever lives in the Worker's secrets. |
 | [`packages/issuer`](packages/issuer/README.md) | Signs those grant tokens after the owner approves the environment with a **passkey**, renews them, revokes them, and can mint other short-lived credentials (Cloudflare API tokens, R2 credentials, Tailscale auth keys, a JWT). |
 | [`packages/provisioner`](packages/provisioner/README.md) | Optional. Gives your own products (Workers) a long-lived, revocable gateway token after a passkey approval, written straight into the product Worker's secrets, so production code calls models through the same gateway. |
+| [`packages/demo`](packages/demo/README.md) | Optional. A demo issuer for the approval app: made-up requests, no approver, nothing issued. For trying the app before you deploy the real thing. |
 
 ```
                  ┌────────────── issuer ──────────────┐
