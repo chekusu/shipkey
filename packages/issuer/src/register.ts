@@ -12,6 +12,10 @@ const TEXT = {
   zh: {
     label: "审批 passkey", title: "创建审批用的 passkey", lead_1: "在这台设备上为", lead_2: "创建一个 passkey。把它的公钥加进 issuer 的 APPROVERS 配置之前，它什么都批不了。",
     create: "创建 passkey", result: "把下面这段加进 APPROVERS（这是公钥，可以给别人看）：", no_public_key: "这个浏览器拿不到公钥，换一个浏览器试试。"
+  },
+  ja: {
+    label: "承認用 passkey", title: "承認用の passkey を作成", lead_1: "このデバイスで", lead_2: "の passkey を作成します。公開鍵を issuer の APPROVERS 設定に追加するまでは、何も承認できません。",
+    create: "passkey を作成", result: "これを APPROVERS に追加してください（公開鍵なので共有しても問題ありません）：", no_public_key: "このブラウザでは公開鍵を取得できません。別のブラウザでお試しください。"
   }
 };
 
@@ -65,8 +69,7 @@ $("form").onsubmit = async (event) => {
     box.append(p, pre, copy);
     out.append(box);
   } catch (err) {
-    const n = document.createElement("div"); n.className = "notice bad"; n.textContent = (err && err.message) || String(err);
-    out.append(n);
+    toast(errMessage(err), "bad");
   }
 };
 </script>

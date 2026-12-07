@@ -50,8 +50,23 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .brand { display: flex; align-items: center; color: #fff; }
 .brand .lockup { height: 26px; width: auto; display: block; }
 .top-right { display: flex; align-items: center; gap: .4rem; }
-button.lang { cursor: pointer; background: transparent; padding: .2rem .65rem; }
-button.lang:hover { color: var(--text); border-color: rgba(255,255,255,.2); }
+.langs { display: inline-flex; gap: 2px; }
+.langs button { font: 500 12px var(--mono); color: var(--muted); background: transparent; border: 0; border-radius: 8px; padding: .3rem .5rem; min-width: 2rem; }
+.langs button:hover { color: var(--text); }
+.langs button[aria-pressed="true"] { color: var(--green); background: rgba(0,255,65,.12); }
+.toasts { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 50; width: min(32rem, calc(100% - 24px));
+  display: grid; gap: 8px; pointer-events: none; }
+.toast { pointer-events: auto; display: flex; align-items: flex-start; gap: .75rem; padding: .8rem .6rem .8rem 1rem; border-radius: var(--control);
+  background: rgba(28,28,30,.96); border: 1px solid var(--border); box-shadow: 0 12px 32px rgba(0,0,0,.5); font-size: 14px; line-height: 1.45;
+  -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); animation: toast-in .25s cubic-bezier(.16,1,.3,1); transition: opacity .25s, transform .25s; }
+.toast span { flex: 1; }
+.toast.bad { border-color: rgba(255,107,107,.45); }
+.toast.bad span::before { content: "✕  "; color: var(--danger); font-weight: 700; }
+.toast.ok span::before { content: "✓  "; color: var(--green); font-weight: 700; }
+.toast.warn { border-color: rgba(255,199,77,.45); }
+.toast.out { opacity: 0; transform: translateY(-8px); }
+.toast-x { background: transparent; border: 0; color: var(--muted); padding: 0 .4rem; font-size: 18px; line-height: 1.2; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(-12px); } }
 .pill { font: 500 12px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: .2rem .65rem; white-space: nowrap; }
 h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 700; letter-spacing: -.02em; margin: 0 0 .4rem; }
 .lead { color: var(--muted); margin: 0 0 1.5rem; }
@@ -141,53 +156,151 @@ ${FAVICON}
 <style>${PAGE_CSS}</style>`;
 }
 
-// The bar at the top: the shipkey lockup, what this page is, and the language switch.
+// The bar at the top: the shipkey lockup, what this page is, and the language switch (EN 中 日, as on shipkey.dev).
 export function topBar(labelKey: string): string {
   return `<header class="top"><span class="brand">${LOCKUP_SVG}</span>`
-    + `<span class="top-right"><span class="pill" data-i18n="${escapeHtml(labelKey)}"></span><button id="lang" class="pill lang" type="button"></button></span></header>`;
+    + `<span class="top-right"><span class="pill page-label" data-i18n="${escapeHtml(labelKey)}"></span>`
+    + `<span class="langs" role="group" aria-label="Language"><button type="button" data-lang="en">EN</button><button type="button" data-lang="zh">中</button><button type="button" data-lang="ja">日</button></span></span></header>`
+    + `<div id="toasts" class="toasts" role="status" aria-live="polite"></div>`;
 }
 
 export const PAGE_FOOTER = `<footer data-i18n="footer"></footer>`;
 
-// Page text in English and Chinese. Pages pick the browser's language (a Chinese browser gets Chinese), the switch in
-// the top bar overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for inputs);
-// scripts use t("key", {vars}).
+// Page text in English, Chinese and Japanese, the languages of shipkey.dev. Pages pick the browser's language, the
+// switch in the top bar overrides it for this browser. Static text carries data-i18n="key" (data-i18n-placeholder for
+// inputs); scripts use t("key", {vars}). A page's Japanese may be missing: English stands in.
 export type Dict = Record<string, string>;
-export const COMMON: Record<"en" | "zh", Dict> = {
+export type Lang = "en" | "zh" | "ja";
+export type Texts = Record<"en" | "zh", Dict> & { ja?: Dict };
+
+export const COMMON: Record<Lang, Dict> = {
   en: {
-    footer: "passkey-protected · nothing here is kept in your browser", lang: "中文", copy: "Copy", copied: "Copied", revoke: "Revoke",
+    footer: "passkey-protected · nothing here is kept in your browser", copy: "Copy", copied: "Copied", revoke: "Revoke",
     look_up: "Look up", approve: "Approve", reject: "Reject", approve_passkey: "Approve with passkey", code_label: "Check code",
     s_issued: "issued", s_approved: "approved", s_pending: "pending", s_revoked: "revoked", s_rejected: "rejected", s_lapsed: "lapsed",
-    s_failed: "failed", s_expired: "expired"
+    s_failed: "failed", s_expired: "expired", close: "Close"
   },
   zh: {
-    footer: "passkey 保护 · 浏览器里不保存任何东西", lang: "EN", copy: "复制", copied: "已复制", revoke: "吊销",
+    footer: "passkey 保护 · 浏览器里不保存任何东西", copy: "复制", copied: "已复制", revoke: "吊销",
     look_up: "查找", approve: "批准", reject: "拒绝", approve_passkey: "用 passkey 批准", code_label: "核对码",
     s_issued: "已签发", s_approved: "已批准", s_pending: "待批准", s_revoked: "已吊销", s_rejected: "已拒绝", s_lapsed: "已失效",
-    s_failed: "失败", s_expired: "已过期"
+    s_failed: "失败", s_expired: "已过期", close: "关闭"
+  },
+  ja: {
+    footer: "passkey で保護 · このブラウザには何も保存しません", copy: "コピー", copied: "コピーしました", revoke: "取り消す",
+    look_up: "検索", approve: "承認", reject: "拒否", approve_passkey: "passkey で承認", code_label: "確認コード",
+    s_issued: "発行済み", s_approved: "承認済み", s_pending: "承認待ち", s_revoked: "取り消し済み", s_rejected: "拒否済み", s_lapsed: "失効",
+    s_failed: "失敗", s_expired: "期限切れ", close: "閉じる"
   }
 };
 
-// The client side: LANG, t(), and the switch. `dict` adds the page's own strings to COMMON.
-export function i18nScript(dict: Record<"en" | "zh", Dict>): string {
-  const all = { en: { ...COMMON.en, ...dict.en }, zh: { ...COMMON.zh, ...dict.zh } };
+// What the server's error codes mean, in the page's language; a code not listed shows the server's English message.
+export const ERRORS: Record<Lang, Dict> = {
+  en: {
+    check_code_required: "Type the check code the session shows.",
+    check_code_unknown: "No waiting request has this check code. Check it against the session, or the request may have been decided or expired.",
+    check_code_mismatch: "That is not the check code this request's session shows.",
+    grant_not_found: "This request no longer exists.", grant_not_pending: "This request is no longer waiting: it was decided or expired.",
+    approval_not_found: "This deploy approval does not exist.", approval_not_pending: "This deploy approval is no longer waiting.",
+    manifest_changed: "What this request asks for changed after it was made. The session has to ask again.",
+    rule_changed: "The deploy rule changed after this was asked. Run the deploy again.",
+    passkey_invalid: "The passkey's signature did not verify. Try again.", challenge_invalid: "The passkey challenge expired. Try again.",
+    capabilities_invalid: "The ticked list was not accepted. Reload the page and try again.",
+    no_approvers: "No approver passkey is configured on this issuer.", rate_limited: "Too many attempts. Wait a minute and try again.",
+    not_found: "Not found.", internal_error: "Something went wrong on the issuer. Try again.", invalid_json: "The request was malformed.",
+    too_many_devices: "Remove a paired device before pairing another.", device_key_invalid: "This pairing link is not valid. Start again from the app.",
+    passkey_cancelled: "The passkey was cancelled or timed out.", network: "Could not reach the issuer. Check your connection and try again.",
+    http: "The issuer answered with an error (HTTP {status})."
+  },
+  zh: {
+    check_code_required: "请输入会话里显示的核对码。",
+    check_code_unknown: "没有等待中的申请用这个核对码。请和会话里显示的对一下，也可能这个申请已经处理过或过期了。",
+    check_code_mismatch: "这不是这个申请的会话显示的核对码。",
+    grant_not_found: "这个申请已经不存在了。", grant_not_pending: "这个申请已经不在等待中：已处理或已过期。",
+    approval_not_found: "这个部署审批不存在。", approval_not_pending: "这个部署审批已经不在等待中了。",
+    manifest_changed: "申请之后，它要的权限变了。需要会话重新申请。",
+    rule_changed: "申请之后部署规则变了。请重新运行部署。",
+    passkey_invalid: "passkey 签名没有通过验证，请再试一次。", challenge_invalid: "passkey 验证已过期，请再试一次。",
+    capabilities_invalid: "勾选的权限没有被接受。请刷新页面再试。",
+    no_approvers: "这个 issuer 还没有配置审批用的 passkey。", rate_limited: "尝试次数太多，请等一分钟再试。",
+    not_found: "没有找到。", internal_error: "issuer 出错了，请再试一次。", invalid_json: "请求格式不对。",
+    too_many_devices: "先移除一台已配对的设备，再配对新的。", device_key_invalid: "这个配对链接无效，请从 App 里重新开始。",
+    passkey_cancelled: "passkey 已取消或超时。", network: "连不上 issuer，请检查网络后再试。",
+    http: "issuer 返回了错误（HTTP {status}）。"
+  },
+  ja: {
+    check_code_required: "セッションに表示されている確認コードを入力してください。",
+    check_code_unknown: "この確認コードの待機中のリクエストはありません。セッションの表示と照合してください。すでに処理済みか期限切れの可能性もあります。",
+    check_code_mismatch: "このリクエストのセッションに表示されている確認コードではありません。",
+    grant_not_found: "このリクエストはもう存在しません。", grant_not_pending: "このリクエストはもう待機中ではありません（処理済みまたは期限切れ）。",
+    approval_not_found: "このデプロイ承認は存在しません。", approval_not_pending: "このデプロイ承認はもう待機中ではありません。",
+    manifest_changed: "リクエスト後に要求内容が変わりました。セッションから再度リクエストしてください。",
+    rule_changed: "リクエスト後にデプロイルールが変わりました。デプロイをもう一度実行してください。",
+    passkey_invalid: "passkey の署名を検証できませんでした。もう一度お試しください。", challenge_invalid: "passkey の確認が期限切れです。もう一度お試しください。",
+    capabilities_invalid: "選択した権限が受け付けられませんでした。ページを再読み込みしてお試しください。",
+    no_approvers: "この issuer には承認用の passkey が設定されていません。", rate_limited: "試行回数が多すぎます。1 分ほど待ってからお試しください。",
+    not_found: "見つかりません。", internal_error: "issuer でエラーが起きました。もう一度お試しください。", invalid_json: "リクエストの形式が正しくありません。",
+    too_many_devices: "別のデバイスをペアリングする前に、ペアリング済みのデバイスを 1 台削除してください。", device_key_invalid: "このペアリングリンクは無効です。アプリからやり直してください。",
+    passkey_cancelled: "passkey がキャンセルされたか、時間切れになりました。", network: "issuer に接続できません。接続を確認してもう一度お試しください。",
+    http: "issuer がエラーを返しました（HTTP {status}）。"
+  }
+};
+
+// The client side: LANG, t(), the switch, localized errors and the toast. `dict` adds the page's own strings to COMMON.
+export function i18nScript(dict: Texts): string {
+  const err = (lang: Lang) => Object.fromEntries(Object.entries(ERRORS[lang]).map(([k, v]) => [`e_${k}`, v]));
+  const all = {
+    en: { ...COMMON.en, ...err("en"), ...dict.en },
+    zh: { ...COMMON.zh, ...err("zh"), ...dict.zh },
+    ja: { ...COMMON.ja, ...err("ja"), ...(dict.ja ?? {}) }
+  };
   return `const I18N = ${JSON.stringify(all).replace(/</g, "\\u003c")};
-let LANG = (() => { try { const v = localStorage.getItem("shipkey-lang"); if (v === "en" || v === "zh") return v; } catch {} return /^zh/i.test(navigator.language || "") ? "zh" : "en"; })();
+const LANGS = ["en", "zh", "ja"];
+let LANG = (() => { try { const v = localStorage.getItem("shipkey-lang"); if (LANGS.includes(v)) return v; } catch {} const n = navigator.language || ""; return /^zh/i.test(n) ? "zh" : /^ja/i.test(n) ? "ja" : "en"; })();
 const t = (key, vars) => String((I18N[LANG] && I18N[LANG][key]) ?? I18N.en[key] ?? key).replace(/\\{(\\w+)\\}/g, (_, k) => (vars && k in vars ? vars[k] : "{" + k + "}"));
-const status = (s) => I18N[LANG]["s_" + s] || s;
+const status = (s) => I18N[LANG]["s_" + s] || I18N.en["s_" + s] || s;
 function applyI18n() {
-  document.documentElement.lang = LANG === "zh" ? "zh-CN" : "en";
+  document.documentElement.lang = { zh: "zh-CN", ja: "ja", en: "en" }[LANG];
   for (const n of document.querySelectorAll("[data-i18n]")) n.textContent = t(n.getAttribute("data-i18n"));
   for (const n of document.querySelectorAll("[data-i18n-placeholder]")) n.setAttribute("placeholder", t(n.getAttribute("data-i18n-placeholder")));
-  const b = document.getElementById("lang"); if (b) b.textContent = t("lang");
+  for (const b of document.querySelectorAll(".langs button")) b.setAttribute("aria-pressed", String(b.dataset.lang === LANG));
 }
 const langListeners = [];
-document.getElementById("lang").onclick = () => {
-  LANG = LANG === "zh" ? "en" : "zh";
+for (const b of document.querySelectorAll(".langs button")) b.onclick = () => {
+  if (b.dataset.lang === LANG) return;
+  LANG = b.dataset.lang;
   try { localStorage.setItem("shipkey-lang", LANG); } catch {}
   applyI18n(); for (const f of langListeners) f();
 };
 applyI18n();
+// An error from the issuer, in the page's language: its code if this page knows it, else its own message.
+function apiError(statusCode, data) {
+  const code = data && data.error;
+  const e = new Error(code && I18N.en["e_" + code] ? t("e_" + code) : (data && data.message) || code || t("e_http", { status: statusCode }));
+  e.code = code;
+  return e;
+}
+// What went wrong, for the person: a cancelled passkey and a lost connection get words of their own.
+function errMessage(err) {
+  if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return t("e_passkey_cancelled");
+  if (err && err.name === "TypeError" && /fetch|network|load/i.test(err.message || "")) return t("e_network");
+  return (err && err.message) || String(err);
+}
+// A note at the top of the screen that goes away by itself (errors stay longer and can be closed).
+function toast(text, kind) {
+  const box = document.getElementById("toasts");
+  if (!box) return;
+  const n = document.createElement("div");
+  n.className = "toast " + (kind || "");
+  const msg = document.createElement("span"); msg.textContent = text;
+  const x = document.createElement("button"); x.type = "button"; x.className = "toast-x"; x.setAttribute("aria-label", t("close")); x.textContent = "\\u00d7";
+  const go = () => { n.classList.add("out"); setTimeout(() => n.remove(), 250); };
+  x.onclick = go;
+  n.append(msg, x);
+  box.append(n);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(go, kind === "bad" ? 8000 : 4500);
+}
 `;
 }
 

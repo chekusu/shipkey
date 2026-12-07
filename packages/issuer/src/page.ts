@@ -32,9 +32,11 @@ const TEXT = {
     k_effect: "If you approve", k_id: "Request", k_worst: "Worst case", k_tier: "Risk", tech: "Technical details",
     tier_green: "read-only or easily undone", tier_yellow: "writes or spends within a limit", tier_red: "spends, publishes, cannot be undone or changes access",
     red_hint: "This one cannot be undone: open its technical details and read them before you can approve.",
-    sheet_title: "Grant request", session_of: "{agent} session", hours_short: "{h} hours", k_renews: "Renews", renews: "for {d} days",
+    session_of: "{agent} session", hours_short: "{h} hours", k_renews: "Renews", renews: "for {d} days",
     k_asked_as: "Asked as", approve_short: "Approve", done_title_ok: "Approved", done_title_no: "Rejected", done_no: "{env} gets nothing.",
-    choices_title: "Also allow"
+    choices_title: "Also allow",
+    f_live: "Live", f_pending: "Waiting", f_expired: "Expired", f_ended: "Revoked or rejected", f_all: "All",
+    none_here: "Nothing here.", prev: "Previous page", next: "Next page", page_of: "{n} / {total}", revoked_done: "{env} is revoked."
   },
   zh: {
     label: "授权签发", tab_approve: "批准", tab_grants: "授权列表", approve_title: "批准申请",
@@ -61,15 +63,49 @@ const TEXT = {
     k_effect: "批了会怎样", k_id: "申请编号", k_worst: "最坏情况", k_tier: "风险", tech: "技术细节",
     tier_green: "只读或容易撤回", tier_yellow: "有上限的写入或花费", tier_red: "花钱、对外、不可撤回或改权限",
     red_hint: "这一项不可撤回：先展开技术细节看完，才能批准。",
-    sheet_title: "授权申请", session_of: "{agent} 云端会话", hours_short: "{h} 小时", k_renews: "续期", renews: "{d} 天内自动续期",
+    session_of: "{agent} 云端会话", hours_short: "{h} 小时", k_renews: "续期", renews: "{d} 天内自动续期",
     k_asked_as: "申请的名称", approve_short: "批准", done_title_ok: "已批准", done_title_no: "已拒绝", done_no: "{env} 什么也拿不到。",
-    choices_title: "另外允许"
+    choices_title: "另外允许",
+    f_live: "有效", f_pending: "待批准", f_expired: "已过期", f_ended: "已吊销或拒绝", f_all: "全部",
+    none_here: "这里没有。", prev: "上一页", next: "下一页", page_of: "{n} / {total}", revoked_done: "已吊销 {env}。"
+  },
+  ja: {
+    label: "グラント発行", tab_approve: "承認", tab_grants: "グラント一覧", approve_title: "リクエストを承認",
+    approve_lead: "セッションや通知メールのリンクを開くか、セッションに表示された確認コードを入力してください。",
+    req_eyebrow: "グラントのリクエスト", new_env: "新しい環境", known_env: "以前に承認済み",
+    k_asked_for: "リクエスト名", k_note: "メモ", k_from: "送信元", k_asked: "リクエスト日時", k_grants: "付与内容", k_manifest: "マニフェスト",
+    manifest_changed: "リクエスト後にマニフェストが変わりました。再度リクエストが必要です",
+    approve_hint: "passkey はこのリクエストと上の権限だけに署名します。ほかの承認には使えません。",
+    grants_title: "グラント一覧", grants_lead: "すべての環境と、それぞれが持っているもの。取り消すと、その環境のグラントと環境キーがすぐに無効になります。",
+    show_grants: "passkey で表示", hours: "1 回 {h} 時間、{d} 日間は承認なしで自動更新", g_gateway: "モデルゲートウェイ",
+    g_jwt: "JWT の宛先", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "暗号化キー", seal_env: "環境ごとに 1 つ", g_reads: "{svc} を読み取る", no_manifest: "（マニフェストを読めません）",
+    done: "{env}：{status}。", done_ok: "{env} は認証情報を受け取れるようになりました。",
+    envkey_title: "環境キー（今回だけ表示されます）",
+    envkey_how: "この環境の network secret として保存してください：host は {host}、header は x-cloud-env-key。新しいコンテナはこれで自動更新します。",
+    th_env: "環境", th_status: "状態", th_until: "期限", confirm_revoke: "{env} のすべてのグラントと環境キーを取り消しますか？",
+    cf_pending: "Cloudflare トークンの削除待ち", k_profile: "プロファイル", enrolled_env: "新規（あなたの登録コード付き）",
+    enroll_title: "新しい環境", enroll_lead: "1 回だけ使える登録コードを作ります。その環境のリクエストはメールで届き、1 日待機します。承認は引き続き必要です。",
+    enroll_profile: "プロファイル（任意）", enroll_make: "passkey で登録コードを作成",
+    enroll_done: "登録コード（今回だけ表示されます）。{until} まで 1 回使えます。",
+    enroll_how: "新しい環境に渡してください。cloud-keys が最初のリクエストで header x-cloud-enroll-code として送ります。",
+    k_choices: "追加で許可", choices_hint: "この環境に使わせるものにチェックを入れてください。passkey はチェックした一覧だけに署名します。外すと取り消されます。あとでどれかが変わっても、止まるのはその項目だけです。",
+    c_held: "保持中", c_changed: "許可後に変更あり", c_wanted: "セッションが要求",
+    k_why: "理由", k_account: "アカウント", no_why: "エージェントは理由を書いていません。承認する前にセッションで確認してください。",
+    k_effect: "承認すると", k_id: "リクエスト番号", k_worst: "最悪の場合", k_tier: "リスク", tech: "技術的な詳細",
+    tier_green: "読み取りのみ、または簡単に戻せる", tier_yellow: "上限付きの書き込みや支出", tier_red: "支出、公開、元に戻せない、または権限の変更",
+    red_hint: "これは元に戻せません。承認する前に技術的な詳細を開いて確認してください。",
+    session_of: "{agent} クラウドセッション", hours_short: "{h} 時間", k_renews: "更新", renews: "{d} 日間自動更新",
+    k_asked_as: "リクエスト名", approve_short: "承認", done_title_ok: "承認しました", done_title_no: "拒否しました", done_no: "{env} には何も渡りません。",
+    choices_title: "追加で許可",
+    f_live: "有効", f_pending: "承認待ち", f_expired: "期限切れ", f_ended: "取り消し・拒否", f_all: "すべて",
+    none_here: "ありません。", prev: "前のページ", next: "次のページ", page_of: "{n} / {total}", revoked_done: "{env} を取り消しました。"
   }
 };
 
 const TEXTS = {
   en: { ...APPROVAL_TEXT.en, ...TEXT.en },
-  zh: { ...APPROVAL_TEXT.zh, ...TEXT.zh }
+  zh: { ...APPROVAL_TEXT.zh, ...TEXT.zh },
+  ja: { ...APPROVAL_TEXT.ja, ...TEXT.ja }
 };
 
 export function approvalPage(base: string, title: string): string {
@@ -91,7 +127,6 @@ ${topBar("label")}
 
 <section id="approve">
   <div id="lookup">
-    <p class="prompt">cloud-keys ensure</p>
     <h1 data-i18n="approve_title"></h1>
     <p class="lead" data-i18n="approve_lead"></p>
     <div class="card">
@@ -100,7 +135,6 @@ ${topBar("label")}
   </div>
 
   <div id="request" class="sheet" hidden>
-    <div class="sheet-head"><span id="mark"></span><span class="eyebrow"><b>SHIPKEY</b> · <span data-i18n="sheet_title"></span></span></div>
     <div id="body">
       <div class="who" id="who"></div>
       <div id="why"></div>
@@ -125,7 +159,6 @@ ${topBar("label")}
 </section>
 
 <section id="list" hidden>
-  <p class="prompt">grants --all</p>
   <h1 data-i18n="grants_title"></h1>
   <p class="lead" data-i18n="grants_lead"></p>
   <div class="card">
@@ -149,14 +182,15 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const notice = (box, text, kind) => { box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
+// Errors come as a note at the top of the screen; other notices stay in their place.
+const notice = (box, text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
 ${APPROVAL_SCRIPT}
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  if (!res.ok) throw apiError(res.status, data);
   return data;
 }
 
@@ -274,8 +308,6 @@ const ticked = () => (current && current.choices ? [...document.querySelectorAll
 
 let current = null;
 let busy = false;
-const mark = signMark(24, false);
-$("mark").append(mark.el);
 $("yes-ic").append(icon("faceid"));
 $("more-ic").append(icon("chevron"));
 
@@ -331,7 +363,7 @@ $("find").onsubmit = async (event) => {
     render();
     $("lookup").hidden = true;
     $("request").hidden = false;
-  } catch (err) { notice($("result"), err.message, "bad"); }
+  } catch (err) { notice($("result"), errMessage(err), "bad"); }
 };
 
 async function act(action) {
@@ -344,11 +376,9 @@ async function act(action) {
     // The ticked list goes with both steps: the passkey signs it.
     const capabilities = action === "approve" ? ticked() : undefined;
     const options = await api("/grants/" + current.id + "/" + action + "/options", { code, capabilities });
-    mark.set("waiting");
     sheet = signing($("done"), $("body"));
     const done = await api("/grants/" + current.id + "/" + action, { code, capabilities, credential: await sign(options) });
     const ok = done.status === "approved" || done.status === "issued";
-    mark.set(ok ? "done" : "still");
     const box = sheet.done(ok, t(ok ? "done_title_ok" : "done_title_no"), t(ok ? "done_ok" : "done_no", { env: current.env }));
     if (done.envKeyValue) {
       const secret = el("div", "secret");
@@ -364,11 +394,10 @@ async function act(action) {
       box.append(secret);
     }
   } catch (err) {
-    mark.set("failed");
     if (sheet) sheet.failed();
     busy = false;
     $("no").disabled = false; gate();
-    notice($("result"), err.message, "bad");
+    notice($("result"), errMessage(err), "bad");
   }
 }
 langListeners.push(() => { if (current && !$("request").hidden && !$("body").hidden) render(); });
@@ -377,43 +406,93 @@ $("no").onclick = () => act("reject");
 
 const statusBadge = (s) => el("span", "badge " + ({ issued: "ok", approved: "ok", pending: "warn", revoked: "bad", rejected: "bad" }[s] || ""), status(s));
 
-$("load").onclick = async () => {
+// The grants, filtered and a page at a time, all in this browser: the list was signed for once.
+const PAGE_SIZE = 20;
+const FILTERS = ["live", "pending", "expired", "ended", "all"];
+const list = { grants: [], filter: "live", page: 0, info: null };
+// Live: may still be used or renewed. Expired: its time ran out. Ended: revoked or rejected.
+function kindOf(g) {
+  const until = Date.parse(g.renewUntil || g.expiresAt || "") || 0;
+  if (g.status === "pending") return "pending";
+  if (g.status === "revoked" || g.status === "rejected") return "ended";
+  if ((g.status === "issued" || g.status === "approved") && (!until || until > Date.now())) return "live";
+  return "expired";
+}
+function revokeButton(g, cell) {
+  const b = el("button", "icon-btn danger");
+  b.type = "button"; b.title = t("revoke"); b.setAttribute("aria-label", t("revoke") + " " + g.env);
+  b.append(icon("ban"));
+  b.onclick = async () => {
+    if (!confirm(t("confirm_revoke", { env: g.env }))) return;
+    b.disabled = true;
+    try {
+      const options = await api("/grants/" + g.id + "/revoke/options");
+      const done = await api("/grants/" + g.id + "/revoke", { credential: await sign(options) });
+      g.status = "revoked";
+      toast(t("revoked_done", { env: g.env }), "ok");
+      if (done.cloudflarePending && done.cloudflarePending.length) toast(t("cf_pending"), "warn");
+      renderList();
+    } catch (err) { b.disabled = false; toast(errMessage(err), "bad"); }
+  };
+  cell.append(b);
+}
+function renderList() {
   const box = $("grants");
+  const counts = Object.fromEntries(FILTERS.map((f) => [f, f === "all" ? list.grants.length : list.grants.filter((g) => kindOf(g) === f).length]));
+  const bar = el("div", "filters");
+  for (const f of FILTERS) {
+    const b = el("button", "chip-btn", t("f_" + f) + " " + counts[f]);
+    b.type = "button"; b.setAttribute("aria-pressed", String(list.filter === f));
+    b.onclick = () => { list.filter = f; list.page = 0; renderList(); };
+    bar.append(b);
+  }
+  const shown = list.grants.filter((g) => list.filter === "all" || kindOf(g) === list.filter);
+  const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
+  list.page = Math.min(list.page, pages - 1);
+  const slice = shown.slice(list.page * PAGE_SIZE, (list.page + 1) * PAGE_SIZE);
+  const rowsBox = el("div", "grant-rows");
+  if (!slice.length) rowsBox.append(el("p", "muted", t("none_here")));
+  for (const g of slice) {
+    const row = el("div", "grant-row");
+    const agent = agentOf(g.env);
+    const who = el("div", "grant-who");
+    who.append(el("div", "mono", g.env + (g.profile ? " · " + g.profile : "")), el("div", "muted mono tiny", g.id));
+    const right = el("div", "grant-side");
+    const until = g.renewUntil || g.expiresAt;
+    right.append(statusBadge(g.status));
+    if (until) right.append(el("span", "muted tiny", when(until)));
+    const act = el("div", "grant-act");
+    if (g.status === "issued" || g.status === "approved") revokeButton(g, act);
+    const face = avatar(agent.icon, !agent.title); face.classList.add("small");
+    row.append(face, who, right, act);
+    rowsBox.append(row);
+  }
+  const pager = el("div", "pager");
+  if (pages > 1) {
+    const prev = el("button", "icon-btn"); prev.type = "button"; prev.setAttribute("aria-label", t("prev")); prev.append(icon("left"));
+    const next = el("button", "icon-btn"); next.type = "button"; next.setAttribute("aria-label", t("next")); next.append(icon("chevron"));
+    prev.disabled = list.page === 0; next.disabled = list.page >= pages - 1;
+    prev.onclick = () => { list.page--; renderList(); };
+    next.onclick = () => { list.page++; renderList(); };
+    pager.append(prev, el("span", "muted", t("page_of", { n: list.page + 1, total: pages })), next);
+  }
+  box.replaceChildren(bar, rowsBox, pager, list.info);
+}
+
+$("load").onclick = async () => {
   try {
     const options = await api("/admin/list/options");
     const data = await api("/admin/list", { credential: await sign(options) });
     $("load").hidden = true;
-    const wrap = el("div", "table-wrap");
-    const table = el("table");
-    const head = table.insertRow(); for (const h of ["th_env", "th_status", "th_until", ""]) head.append(el("th", "", h ? t(h) : ""));
-    for (const g of data.grants) {
-      const tr = el("tr");
-      const name = el("td"); name.append(el("div", "mono", g.env + (g.profile ? " \u00b7 " + g.profile : "")), el("div", "muted mono tiny", g.id));
-      const status = el("td"); status.append(statusBadge(g.status));
-      tr.append(name, status, el("td", "muted", when(g.expiresAt || g.renewUntil)));
-      const td = el("td");
-      if (g.status === "issued" || g.status === "approved") {
-        const b = el("button", "danger small", t("revoke"));
-        b.onclick = async () => {
-          if (!confirm(t("confirm_revoke", { env: g.env }))) return;
-          try {
-            const options = await api("/grants/" + g.id + "/revoke/options");
-            const done = await api("/grants/" + g.id + "/revoke", { credential: await sign(options) });
-            b.replaceWith(statusBadge("revoked"));
-            if (done.cloudflarePending && done.cloudflarePending.length) td.append(el("div", "muted", t("cf_pending")));
-          } catch (err) { alert(err.message); }
-        };
-        td.append(b);
-      }
-      tr.append(td); table.append(tr);
-    }
-    wrap.append(table);
+    list.grants = data.grants;
     const info = el("p", "hint mono");
     info.textContent = "manifest " + (data.manifestHash || "missing").slice(0, 12) + " · key " + (data.signingPublicKey ? data.signingPublicKey.slice(0, 12) + "…" : "missing")
       + " · cloudflare " + (data.cloudflare ? "on" : "off") + " · tailscale " + (data.tailscale ? "on" : "off") + " · seal " + (data.seal ? "on" : "off") + " · mail " + (data.mail ? "on" : "off");
-    box.replaceChildren(wrap, info);
-  } catch (err) { notice(box, err.message, "bad"); }
+    list.info = info;
+    renderList();
+  } catch (err) { toast(errMessage(err), "bad"); }
 };
+langListeners.push(() => { if (list.info) renderList(); });
 
 $("enroll").onsubmit = async (event) => {
   event.preventDefault();
@@ -429,7 +508,7 @@ $("enroll").onsubmit = async (event) => {
     copy.onclick = () => navigator.clipboard.writeText(done.code).then(() => { copy.textContent = t("copied"); });
     secret.append(copy, el("p", "hint", t("enroll_how")));
     box.replaceChildren(secret);
-  } catch (err) { notice(box, err.message, "bad"); }
+  } catch (err) { notice(box, errMessage(err), "bad"); }
 };
 
 const show = (tab) => {
