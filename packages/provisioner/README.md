@@ -55,7 +55,9 @@ POST /provision/requests
 3. Creates the internal TestFlight group (all builds) and adds the testers (`APPLE_TESTERS`, or every Admin and the
    Account Holder of the team). Without a group an upload succeeds and nobody sees the build.
 4. With `hayabuild`, registers the app with Hayabuild (`PUT /ci/operator/release-apps/<id>`), agent uploads and a
-   TestFlight upload on every merge on. A missing route or token waits.
+   TestFlight upload on every merge on. A missing route or token waits. `repo` is `owner/name` on GitHub, or the
+   repository's URL on Chekusu's Forgejo (`https://git.chekusu.com/chekusu/app`, or `forgejo:chekusu/app`): Hayabuild
+   already reaches that server with its own bot, so no one connects it or pastes a token, and the plan needs no other step.
 
 Every step looks first and only adds what is missing. What waits is tried again on every cron run (30 minutes) for
 14 days; the owner gets a mail when it is done or gives up. The block is part of the approved plan (and of the passkey

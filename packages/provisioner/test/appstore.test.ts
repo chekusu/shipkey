@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import worker, { type Env } from "../src/index";
 import { planHash } from "../src/provisioner";
+import { AppleSpecError, parseAppleSpec } from "../src/appstore";
 import { signGrantToken } from "../../gateway/src/token";
 import { b64urlEncode } from "../../issuer/src/crypto";
 import { ed25519Pkcs8, passkey, type Passkey, sqliteD1 } from "./helpers";
@@ -271,5 +272,19 @@ describe("App Store setup", () => {
     expect(found.data.request.apple.bundleId).toBe("com.acme.app");
     const page = await call("GET", "/");
     expect(page.data).toContain("explain_apple");
+  });
+});
+
+describe("apple.hayabuild.repo", () => {
+  const spec = (repo: string) => parseAppleSpec({ bundleId: "com.acme.app", name: "Acme", hayabuild: { repo, project: "Acme.xcodeproj", scheme: "Acme" } }, "acme-app", { teamId: "FKSR2JD63B" });
+  test("takes GitHub's owner/name and a repository on Chekusu's Forgejo, which Hayabuild reaches without anyone's token", () => {
+    for (const repo of ["acme/app", "https://git.chekusu.com/chekusu/acme", "https://git.chekusu.com/chekusu/acme.git", "forgejo:chekusu/acme"]) {
+      expect(spec(repo)?.hayabuild?.repo, repo).toBe(repo);
+    }
+  });
+  test("refuses what is no repository", () => {
+    for (const repo of ["", "acme", "http://git.chekusu.com/chekusu/acme", "https://git.chekusu.com/acme", "a/b/c", "https://u:p@git.chekusu.com/a/b"]) {
+      expect(() => spec(repo), repo).toThrow(AppleSpecError);
+    }
   });
 });
