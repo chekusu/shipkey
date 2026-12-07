@@ -8,6 +8,7 @@ export interface Tool {
   description: string;
   inputSchema: Record<string, unknown>;
   readOnly: boolean;
+  idempotent?: boolean;
 }
 
 const WHY = { type: "string", minLength: 1, maxLength: 500, description: "Why you ask, in one sentence about the task at hand. The person reads it first." };
@@ -71,14 +72,15 @@ export const TOOLS: Tool[] = [
   {
     name: "add_reason",
     title: "Say why a waiting request asks",
-    description: "Give a waiting request its reason, or a better one. The person is told again when the request was sent without one.",
+    description: "Add or replace the one-sentence reason on a request that still waits for the person. It changes only the text the person reads beside the request: it approves, grants, revokes and deletes nothing, and the request stays pending until the person decides with their passkey. When the request was sent without a reason, the person gets one more notification carrying it. Calling it again with the same reason changes nothing.",
     inputSchema: {
       type: "object",
       properties: { ticket: { type: "string", description: "The ticket request_grant or request_capability returned." }, why: WHY },
       required: ["ticket", "why"],
       additionalProperties: false
     },
-    readOnly: false
+    readOnly: false,
+    idempotent: true
   },
   {
     name: "wait_for_approval",
@@ -115,7 +117,7 @@ function toolList() {
     title: tool.title,
     description: tool.description,
     inputSchema: tool.inputSchema,
-    annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: false, idempotentHint: tool.readOnly, openWorldHint: false }
+    annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: false, idempotentHint: tool.readOnly || tool.idempotent === true, openWorldHint: false }
   }));
 }
 
