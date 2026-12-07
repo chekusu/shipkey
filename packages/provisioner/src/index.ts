@@ -6,8 +6,8 @@
 //   GET  {base}/jwks.json             this provisioner's public key (the gateway's GRANT_PUBLIC_KEYS lists it)
 //   GET  {base}/revoked               {"revoked": [...]}: revoked product tokens that have not expired
 //   POST {base}/requests              an approved environment asks for a product token (Bearer: its gateway token)
-//   GET  {base}/requests/<id>         status (and the App Store setup, the TYO run and the domain, when the plan has them)
-//   POST {base}/requests/<id>/retry   the asker runs the App Store steps again now (Bearer: its gateway token)
+//   GET  {base}/requests/<id>         status (and the App Store setup, the TYO run, the domain and the brand email, when the plan has them)
+//   POST {base}/requests/<id>/retry   the asker runs the App Store and brand-email steps again now (Bearer: its gateway token)
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
@@ -23,6 +23,7 @@ import { parseApprovers } from "../../issuer/src/webauthn";
 import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
 import { PoolKeeper, type PoolStoreWriter } from "./pools";
+import type { BrandStoreWriter } from "./brands";
 import { parseGatewayKeys, Vault } from "./vault";
 
 export interface Env {
@@ -64,6 +65,11 @@ export interface Env {
   // The domain part (src/domain.ts), optional.
   CLOUDFLARE_REGISTRAR_TOKEN?: string;   // secret: may check and register domains (Registrar write); nothing else needs it
   DOMAIN_MAX_TOTAL_USD?: string;         // the most one approved plan may cost (default 100)
+  // The brand-email part (src/brands.ts), optional.
+  BRAND_STORE?: BrandStoreWriter;        // KV binding: the namespace the mail sender reads approved brands from
+  BRAND_STORE_KEY?: string;              // default "brands"
+  CLOUDFLARE_EMAIL_TOKEN?: string;       // secret: Email Sending Edit, DNS Edit and Zone Read on the product zones; nothing else needs it
+  EMAIL_BLOCKED_DOMAINS?: unknown;       // domains (and their subdomains) a product brand may never send from
   // Password manager to gateway (src/vault.ts), optional.
   ISSUER_DB?: D1Database;                // the issuer's database: paired devices are read from it, nothing is written
   GATEWAY_WORKER?: string;               // the Worker whose secrets the vault is copied into
@@ -168,6 +174,10 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
       ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_REGISTRAR_TOKEN }
       : null,
     domainMaxTotal: domainLimit(env.DOMAIN_MAX_TOTAL_USD),
+    emailCloudflare: env.CLOUDFLARE_EMAIL_TOKEN ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", token: env.CLOUDFLARE_EMAIL_TOKEN } : null,
+    brandStore: env.BRAND_STORE && typeof env.BRAND_STORE.put === "function" ? env.BRAND_STORE : null,
+    brandStoreKey: env.BRAND_STORE_KEY || "brands",
+    emailBlockedDomains: list(env.EMAIL_BLOCKED_DOMAINS),
     hayabuild: env.HAYABUILD_API && env.HAYABUILD_OPERATOR_TOKEN && env.HAYABUILD_USER_ID
       ? { api: env.HAYABUILD_API, token: env.HAYABUILD_OPERATOR_TOKEN, userId: env.HAYABUILD_USER_ID, ascKey: env.HAYABUILD_ASC_KEY || "chekusu" }
       : null,
