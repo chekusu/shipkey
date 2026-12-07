@@ -156,8 +156,12 @@ async function requestGrant(ctx: McpContext, request: Request, input: Record<str
   }
   if (!ctx.ticketSecret) throw new HttpError(503, "not_configured", "This issuer has no signing key yet");
   const headers = new Headers();
-  const key = request.headers.get("x-cloud-env-key");
-  if (key) headers.set("x-cloud-env-key", key);
+  // The environment's proof, as sent: a known environment asking for another profile stays itself. (A grant token
+  // only reaches here for a profile other than its grant's, so its one renewal is never spent here.)
+  for (const header of ["x-cloud-env-key", "x-cloud-grant-token", "authorization"]) {
+    const value = request.headers.get(header);
+    if (value) headers.set(header, value);
+  }
   const enroll = text(input.enroll_code, 200) ?? request.headers.get("x-cloud-enroll-code");
   if (enroll) headers.set("x-cloud-enroll-code", enroll);
   const ip = request.headers.get("cf-connecting-ip");
@@ -208,10 +212,12 @@ async function requestCapability(ctx: McpContext, request: Request, input: Recor
   return pendingAnswer(ctx, grant, ticket, `The capability ${name} (${info.effect || info.description || "no description"}) for ${grant.env}`);
 }
 
-function stateAnswer(view: { id: string; env: string; status: string; capability?: { name: string } | null; code: string; why?: string | null }, ctx: McpContext): Answer {
+function stateAnswer(view: { id: string; env: string; status: string; endedBy?: string | null; capability?: { name: string } | null; code: string; why?: string | null }, ctx: McpContext): Answer {
   const cap = view.capability?.name ?? null;
   const base = { requestId: view.id, env: view.env, capability: cap };
-  switch (view.status) {
+  // Ended here after its approval (release): still the person's yes, when the agent asks again with the same ticket.
+  const status = view.status === "lapsed" && view.endedBy === "not-collected" ? "approved" : view.status;
+  switch (status) {
     case "pending":
       return {
         summary: `Still waiting for the person (check code ${view.code}, ${approvalLink(ctx, view.code)}). Call wait_for_approval again, or tell them it waits.`,
@@ -227,8 +233,8 @@ function stateAnswer(view: { id: string; env: string; status: string; capability
       };
     default:
       return {
-        summary: `The request is ${view.status}. That is the person's answer: ask again only when they tell you to.`,
-        data: { state: view.status, ...base }
+        summary: `The request is ${status}. That is the person's answer: ask again only when they tell you to.`,
+        data: { state: status, ...base }
       };
   }
 }
