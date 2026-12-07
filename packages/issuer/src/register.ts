@@ -4,7 +4,7 @@
 
 import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "approver passkey", title: "Create an approver passkey", lead_1: "Makes a passkey for", lead_2: "on this device. It approves nothing until its public key is added to the issuer's APPROVERS configuration.",
     create: "Create passkey", result: "Add this to APPROVERS (a public key, safe to share):", no_public_key: "This browser does not expose the public key; try another one."
@@ -40,7 +40,7 @@ ${PAGE_FOOTER}
 </main>
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT)}
+${i18nScript(TEXT, "register")}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 $("rp").textContent = CONFIG.rpId;

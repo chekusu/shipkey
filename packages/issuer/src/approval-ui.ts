@@ -52,6 +52,7 @@ dl.facts.small dd { font-size: 14px; color: var(--muted); }
   display: flex; align-items: center; justify-content: center; }
 .tile-pen .ic { width: 12px; height: 12px; stroke-width: 3; }
 .tile-name { max-width: 100%; font-size: 12px; font-weight: 500; color: rgba(255,255,255,.85); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-name { unicode-bidi: plaintext; }
 .tile-name.sub { font: 500 11px var(--mono); }
 .tiles.small .tile { width: 60px; }
 .tiles.small .tile-box { width: 40px; height: 40px; border-radius: 12px; }

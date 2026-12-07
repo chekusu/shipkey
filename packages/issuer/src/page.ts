@@ -6,7 +6,7 @@
 import { APPROVAL_CSS, APPROVAL_SCRIPT, APPROVAL_TEXT } from "./approval-ui";
 import { i18nScript, PAGE_FOOTER, pageHead, pageTop, SHEET_HEAD } from "./brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "grant issuer", tab_approve: "Approve", tab_grants: "Grants", approve_title: "Approve a request",
     approve_lead: "Open the link the session or the notice gives you, or type the check code the session shows.",
@@ -178,14 +178,14 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXTS)}
+${i18nScript(TEXTS, "approval", "grant")}
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 // Errors come as a note at the top of the screen; other notices stay in their place.
 const notice = (box, text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
-const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+const when = (iso) => iso ? new Date(iso).toLocaleString(LANG === "zh" ? "zh-CN" : LANG, { dateStyle: "medium", timeStyle: "short" }) : "";
 ${APPROVAL_SCRIPT}
 
 async function api(path, body) {

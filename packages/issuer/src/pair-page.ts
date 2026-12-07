@@ -7,7 +7,7 @@
 
 import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
-const TEXT = {
+export const TEXT = {
   en: {
     label: "pair a device", title: "Pair the approval app", lead: "A paired phone is told when a request waits and lists what is waiting. It cannot approve by itself: every approval still needs your passkey.",
     how: "Open this page's address on the phone that has the Shipkey app, or scan a pairing code the app shows.",
@@ -65,7 +65,7 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT)}
+${i18nScript(TEXT, "pair")}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
