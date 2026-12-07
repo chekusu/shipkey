@@ -11,6 +11,8 @@
 // A device's requests to /app/* are signed with its key exactly as a real issuer expects, and checked here, so one
 // tester's demo is not another's.
 
+import { handleDemoMcp } from "./mcp";
+
 export interface Env {
   DEMO: KVNamespace;
   DEMO_NAME?: string;
@@ -333,6 +335,17 @@ export async function handle(request: Request, env: Env, now = new Date()): Prom
   const demo = new Demo(env, url.origin, now);
   const name = (env.DEMO_NAME || "Shipkey demo").replace(/[<>&"']/g, "");
 
+  if (path === "/mcp") {
+    // The issuer's MCP tools with made-up answers (mcp.ts).
+    if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+    const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+    if (env.RATE_LIMITER && !(await env.RATE_LIMITER.limit({ key: `mcp:${ip}` })).success) throw new HttpError(429, "rate_limited", "Too many calls; try again in a minute");
+    const text = await request.text();
+    if (text.length > MAX_BODY) throw new HttpError(413, "too_large", "The request is too large");
+    let message: unknown;
+    try { message = JSON.parse(text); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
+    return handleDemoMcp(request, url.origin, name, message);
+  }
   if (request.method === "GET" || request.method === "HEAD") {
     if (path === "/.well-known/shipkey.json") return json(demo.wellKnown());
     if (path === "/" || path === "/pair" || path === "/deploy") return page(name);

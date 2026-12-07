@@ -40,6 +40,11 @@ To offer it in your build of the app, set `SHIPKEY_DEMO` to its host in the app'
 `POST /devices/<id>/remove[/options]`, and a page at `/`, `/pair` and `/deploy` that says what this is.
 Everything else is 404, including everything an environment or a CI job would ask an issuer for.
 
+`POST /mcp` is the issuer's MCP server (packages/issuer, "MCP") with made-up answers: the same eight tools, a check
+code and a link for every request, and a request that reads as approved 15 seconds after it was made. Every answer
+says it is a demo. It is the address an MCP host gets from the shipkey plugin until the person names their own issuer,
+so a plugin directory's review sees the tools work; it issues nothing and approves nothing real.
+
 ## Test
 
 ```sh

@@ -931,6 +931,72 @@ export class Issuer {
     return this.requesterView(await this.row(id));
   }
 
+  // What a request that waits has come to, for its asker (mcp.ts): checked with its claim like a collection, but it
+  // never issues anything. An approved grant stays approved, for whoever holds the claim to collect.
+  async peek(id: string, claim: string) {
+    const row = await this.row(id);
+    if (!claim || !sameString(row.claim_hash, await sha256b64(claim))) throw new HttpError(403, "claim_invalid", "This claim does not match the grant");
+    return this.requesterView(row);
+  }
+
+  // An approved grant that its asker will never collect (mcp.ts keeps the claim and never collects): ended, so it
+  // stops counting as live. What the approval wrote for the environment (its key's window, its standing capabilities)
+  // stays. Returns the request as it is now.
+  async release(id: string, claim: string) {
+    const row = await this.row(id);
+    if (!claim || !sameString(row.claim_hash, await sha256b64(claim))) throw new HttpError(403, "claim_invalid", "This claim does not match the grant");
+    if (row.status === "approved") await this.end(id, "approved", "lapsed", "not-collected");
+    return this.requesterView(await this.row(id));
+  }
+
+  // The environment a request proves (mcp.ts): its key, or a live grant token of it. Null for anyone else.
+  async caller(request: Request): Promise<{ env: string; via: "env-key" | "grant-token"; profile: string } | null> {
+    const key = await this.envForKey(request.headers.get("x-cloud-env-key") ?? "");
+    if (key) return { env: key.env, via: "env-key", profile: key.profile };
+    const grant = await this.grantFor(grantToken(request));
+    if (grant) return { env: grant.env, via: "grant-token", profile: grant.profile.startsWith(CAP_PREFIX) ? "" : grant.profile };
+    return null;
+  }
+
+  // What an environment holds, for that environment only (mcp.ts): its approval window and whether a new container
+  // renews without the owner, its standing capabilities, its live grants and what of it waits. No secret, no check code.
+  async environment(request: Request) {
+    const caller = await this.caller(request);
+    if (!caller) throw new HttpError(401, "environment_unknown", "Send this environment's key (x-cloud-env-key) or a live grant token of it");
+    await this.lapse();
+    const now = this.now();
+    const key = await this.db.prepare("SELECT renew_until, manifest_hash, profile, approved_at FROM env_keys WHERE env = ?")
+      .bind(caller.env).first<{ renew_until: number; manifest_hash: string; profile: string; approved_at: number }>();
+    let manifestCurrent = false;
+    if (key) {
+      try { manifestCurrent = (await manifestHash(this.config.manifest(key.profile), key.profile)) === key.manifest_hash; } catch { manifestCurrent = false; }
+    }
+    const caps = await this.envCaps(caller.env);
+    const { results } = await this.db.prepare(
+      "SELECT id, profile, created_at, why FROM grants WHERE env = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 20"
+    ).bind(caller.env).all<{ id: string; profile: string; created_at: number; why: string | null }>();
+    return {
+      env: caller.env,
+      provedWith: caller.via,
+      profile: (key?.profile ?? caller.profile) || null,
+      approval: key ? {
+        approvedAt: iso(key.approved_at),
+        renewUntil: iso(key.renew_until),
+        manifestCurrent,
+        // A new container with the environment key gets its grant without asking the owner.
+        renewsWithoutOwner: key.renew_until > now && manifestCurrent
+      } : null,
+      liveGrants: await this.liveGrants(caller.env),
+      capabilities: { held: Object.keys(caps.held).sort(), changed: caps.changed },
+      waiting: results.map((row) => ({
+        id: row.id,
+        capability: row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null,
+        createdAt: iso(row.created_at),
+        why: row.why
+      }))
+    };
+  }
+
   // The waiting request a check code belongs to (the approval page asks with what its owner typed).
   async findByCode(code: unknown) {
     const given = normalizeCode(code);
