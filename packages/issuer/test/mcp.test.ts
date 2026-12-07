@@ -166,6 +166,9 @@ describe("mcp tools", () => {
     const again = await tool("request_grant", { why: "Another run" }, { "x-cloud-env-key": envKey });
     expect(again.structuredContent).toMatchObject({ state: "approved", env: "codex-cloud" });
     expect((db.sqlite.query("SELECT COUNT(*) AS n FROM grants").get() as any).n).toBe(before);
+    // A host that sends secrets only as a bearer token (Codex plugins) sends the environment key that way.
+    const bearer = await tool("get_status", {}, { authorization: `Bearer ${envKey}` });
+    expect(bearer.structuredContent).toMatchObject({ env: "codex-cloud", provedWith: "env-key" });
   });
 
   test("a reason is required, and the issuer's refusals are tool errors", async () => {

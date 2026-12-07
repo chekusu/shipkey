@@ -18,6 +18,9 @@ import { b64urlDecode, b64urlEncode, concat, utf8 } from "./crypto";
 import type { Deploys } from "./deploys";
 import { HttpError, type Issuer } from "./grants";
 import { capabilityInfo, capabilityNames, profileNames } from "./manifest";
+import { type Answer, RpcError, serveMcp } from "./mcp-transport";
+
+export { type Answer, RpcError, serveMcp } from "./mcp-transport";
 
 export interface McpContext {
   issuer: Issuer;
@@ -33,9 +36,6 @@ export interface McpContext {
   apps: string[];
 }
 
-export const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const LATEST = "2025-06-18";
-const VERSION = "0.1.0";
 const MAX_WAIT_SECONDS = 50;
 const POLL_MS = 2_000;
 
@@ -96,130 +96,9 @@ export async function openTicket(secret: string, ticket: unknown): Promise<{ id:
 // ---------------------------------------------------------------------------------------------------------------
 // Tools
 
-interface Tool {
-  name: string;
-  title: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  readOnly: boolean;
-}
-
-const WHY = { type: "string", minLength: 1, maxLength: 500, description: "Why you ask, in one sentence about the task at hand. The person reads it first." };
-
-export const TOOLS: Tool[] = [
-  {
-    name: "get_deployment",
-    title: "About this shipkey deployment",
-    description: "What this shipkey issuer is: its name, where the person approves, whether a new environment needs an enrolment code, whether deploys wait for a passkey, and the profiles a grant can be for.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    readOnly: true
-  },
-  {
-    name: "list_capabilities",
-    title: "Capabilities you can ask for",
-    description: "The capabilities this deployment's grants leave out and that an environment can ask for on its own (sending mail, writing DNS, ...): name, what approving does, the worst case, its tier, and whether it is standing (remembered for the environment) or once. Needs this environment's key or a live grant token.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    readOnly: true
-  },
-  {
-    name: "get_status",
-    title: "This environment's approval",
-    description: "What this environment holds: its approval window and whether a new container renews without the person, its standing capabilities, its live grants and the requests that wait. Needs this environment's key or a live grant token.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    readOnly: true
-  },
-  {
-    name: "request_grant",
-    title: "Ask for a grant",
-    description: "Ask the person to approve this environment's grant (what the deployment's manifest gives: model APIs through the gateway, values a task reads, ...). Returns a check code and an approval link for the person, and a ticket for wait_for_approval and add_reason. Asks nothing when this environment's approval still holds. Never returns a credential.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        why: WHY,
-        env: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,62}$", description: "This environment's name as the person will see it, e.g. codex-cloud-myrepo. Ignored when the environment key names it." },
-        profile: { type: "string", description: "One of the deployment's profiles, only when the person told you to use it." },
-        capabilities: { type: "array", items: { type: "string" }, maxItems: 40, description: "Standing capabilities to have ticked on the approval page; the person decides." },
-        enroll_code: { type: "string", maxLength: 200, description: "A new environment's enrolment code, when the person gave you one." },
-        note: { type: "string", maxLength: 200, description: "A short label for this session (optional)." }
-      },
-      required: ["why"],
-      additionalProperties: false
-    },
-    readOnly: false
-  },
-  {
-    name: "request_capability",
-    title: "Ask for a capability",
-    description: "Ask the person to approve one standing capability for this environment, with its own reason. Asks nothing when the environment holds it already. Capability names come from list_capabilities; never guess one. Needs this environment's key or a live grant token.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        capability: { type: "string", maxLength: 41, description: "The capability's name, from list_capabilities." },
-        why: WHY
-      },
-      required: ["capability", "why"],
-      additionalProperties: false
-    },
-    readOnly: false
-  },
-  {
-    name: "add_reason",
-    title: "Say why a waiting request asks",
-    description: "Give a waiting request its reason, or a better one. The person is told again when the request was sent without one.",
-    inputSchema: {
-      type: "object",
-      properties: { ticket: { type: "string", description: "The ticket request_grant or request_capability returned." }, why: WHY },
-      required: ["ticket", "why"],
-      additionalProperties: false
-    },
-    readOnly: false
-  },
-  {
-    name: "wait_for_approval",
-    title: "Wait for the person's decision",
-    description: "The state of a request: pending, approved, rejected or lapsed. Waits up to `seconds` (at most 50) while it is pending; call it again while it says pending.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ticket: { type: "string", description: "The ticket request_grant or request_capability returned." },
-        seconds: { type: "integer", minimum: 0, maximum: MAX_WAIT_SECONDS, description: "How long to wait for a decision (default 25)." }
-      },
-      required: ["ticket"],
-      additionalProperties: false
-    },
-    readOnly: true
-  },
-  {
-    name: "check_deploy",
-    title: "A deploy that waits for a passkey",
-    description: "The state of a deploy approval (pending, approved, rejected, used, expired) from its link (\"Waiting for a passkey approval: https://.../deploy#ca-...\") or id. Read only: deploys are approved by the person, never by you.",
-    inputSchema: {
-      type: "object",
-      properties: { link: { type: "string", maxLength: 2048, description: "The log line, link or ca-... id." } },
-      required: ["link"],
-      additionalProperties: false
-    },
-    readOnly: true
-  }
-];
-
-function toolList() {
-  return TOOLS.map((tool) => ({
-    name: tool.name,
-    title: tool.title,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-    annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: false, idempotentHint: tool.readOnly, openWorldHint: false }
-  }));
-}
-
 function approvalLink(ctx: McpContext, code: string): string {
   if (ctx.approveUrl && /^https:\/\//.test(ctx.approveUrl)) return `${ctx.approveUrl.split("#")[0]}#${code}`;
   return `${ctx.origin}${ctx.base || "/"}#${code}`;
-}
-
-function args(value: unknown): Record<string, any> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 
 function text(value: unknown, max: number): string | undefined {
@@ -234,8 +113,6 @@ function needWhy(value: unknown): string {
   return why;
 }
 
-// A tool's answer: a summary for the model to read, and the same facts as structured content.
-interface Answer { summary: string; data: Record<string, unknown>; error?: boolean }
 
 function capabilityList(ctx: McpContext) {
   return capabilityNames(ctx.manifest).map((name) => {
@@ -438,88 +315,14 @@ async function callTool(ctx: McpContext, request: Request, name: string, input: 
   }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// JSON-RPC over Streamable HTTP
-
-class RpcError extends Error {
-  constructor(public code: number, message: string) {
-    super(message);
+export function handleMcp(request: Request, ctx: McpContext, read: (request: Request) => Promise<any>): Promise<Response> {
+  // Codex plugins can send a secret only as a bearer token: an environment key there is taken for x-cloud-env-key.
+  const bearer = (request.headers.get("authorization") ?? "").match(/^Bearer (cek_[A-Za-z0-9_-]{20,})$/)?.[1];
+  if (bearer && !request.headers.get("x-cloud-env-key")) {
+    const headers = new Headers(request.headers);
+    headers.set("x-cloud-env-key", bearer);
+    headers.delete("authorization");
+    request = new Request(request, { headers });
   }
-}
-
-function rpcJson(status: number, body: unknown): Response {
-  return new Response(body === null ? null : JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
-  });
-}
-
-async function answer(ctx: McpContext, request: Request, message: any): Promise<unknown | null> {
-  const id = message?.id;
-  const isRequest = id !== undefined && id !== null;
-  if (message?.jsonrpc !== "2.0" || typeof message?.method !== "string") {
-    return { jsonrpc: "2.0", id: isRequest ? id : null, error: { code: -32600, message: "Invalid request" } };
-  }
-  if (!isRequest) return null;   // notifications (initialized, cancelled, ...) need no answer
-  const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
-  try {
-    switch (message.method) {
-      case "initialize": {
-        const asked = String(message.params?.protocolVersion ?? "");
-        return ok({
-          protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : LATEST,
-          capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "shipkey", title: "shipkey", version: VERSION },
-          instructions: INSTRUCTIONS
-        });
-      }
-      case "ping": return ok({});
-      case "tools/list": return ok({ tools: toolList() });
-      case "tools/call": {
-        const name = String(message.params?.name ?? "");
-        try {
-          const result = await callTool(ctx, request, name, args(message.params?.arguments));
-          return ok({ content: [{ type: "text", text: result.summary }], structuredContent: result.data, isError: false });
-        } catch (err) {
-          if (err instanceof HttpError) {
-            // What the issuer refused is the tool's answer, for the model to read: not a protocol error.
-            return ok({ content: [{ type: "text", text: `${err.message} (${err.code})` }], structuredContent: { error: err.code, message: err.message }, isError: true });
-          }
-          throw err;
-        }
-      }
-      case "resources/list": return ok({ resources: [] });
-      case "prompts/list": return ok({ prompts: [] });
-      default: throw new RpcError(-32601, `Method not found: ${String(message.method).slice(0, 60)}`);
-    }
-  } catch (err) {
-    if (err instanceof RpcError) return { jsonrpc: "2.0", id, error: { code: err.code, message: err.message } };
-    console.error(`issuer mcp: ${(err as Error).stack || err}`);
-    return { jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error" } };
-  }
-}
-
-export async function handleMcp(request: Request, ctx: McpContext, read: (request: Request) => Promise<any>): Promise<Response> {
-  if (request.method !== "POST") {
-    // No event stream and no session to end: every answer comes with its request.
-    return new Response(null, { status: 405, headers: { allow: "POST" } });
-  }
-  // A browser page may not drive this server from another site (DNS rebinding, a page the person visits).
-  const origin = request.headers.get("origin");
-  if (origin && origin !== ctx.origin) return rpcJson(403, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Origin not allowed" } });
-  let message: any;
-  try {
-    message = await read(request);
-  } catch (err) {
-    if (err instanceof HttpError && err.code === "body_too_large") return rpcJson(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: err.message } });
-    return rpcJson(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-  }
-  if (Array.isArray(message)) {
-    // Batches, as protocol 2025-03-26 has them.
-    if (!message.length || message.length > 20) return rpcJson(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
-    const out = (await Promise.all(message.map((item) => answer(ctx, request, item)))).filter((item) => item !== null);
-    return out.length ? rpcJson(200, out) : new Response(null, { status: 202 });
-  }
-  const out = await answer(ctx, request, message);
-  return out === null ? new Response(null, { status: 202 }) : rpcJson(200, out);
+  return serveMcp(request, { origin: ctx.origin, instructions: INSTRUCTIONS, call: (req, name, input) => callTool(ctx, req, name, input) }, read);
 }
