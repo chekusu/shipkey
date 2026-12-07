@@ -25,6 +25,7 @@
 //   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
+//   POST {base}/mcp                             a remote MCP server: ask, explain, wait, check; never a credential (mcp.ts)
 
 import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
@@ -32,6 +33,7 @@ import { Devices } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
+import { handleMcp } from "./mcp";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { capabilityInfo, capabilityNames, profileManifest, profileNames } from "./manifest";
@@ -417,6 +419,27 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json(404, { error: "not_found" });
   }
   const issuer = await issuerFor(env);
+
+  if (path === "/mcp") {
+    if (method === "POST" && await limited(env, request, "mcp")) return json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Rate limited" } });
+    let apps: string[] = [];
+    try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
+    let deployApprovals = false;
+    try { deployApprovals = parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
+    return handleMcp(request, {
+      issuer,
+      deploys: () => deploysFor(env),
+      manifest: env.GRANT_MANIFEST,
+      name: env.RP_NAME || "shipkey issuer",
+      origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
+      base,
+      approveUrl: env.APPROVE_URL || null,
+      ticketSecret: env.GRANT_SIGNING_KEY || null,
+      anonymousRequests: env.ANONYMOUS_REQUESTS !== "false",
+      deployApprovals,
+      apps
+    }, body);
+  }
 
   if (path === "/revoked" && method === "GET") {
     const own = await issuer.revokedIds();
