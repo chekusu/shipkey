@@ -19,6 +19,7 @@
 
 import type { PushNote } from "./devices";
 import { type MailParts, mailHtml, mailText } from "./brand";
+import { cloudflareItems, type PermissionItem } from "./permissions";
 import type { CiRule } from "./ci";
 import { randomB64, randomHex, sha256b64 } from "./crypto";
 import type { D1Database } from "./db";
@@ -83,30 +84,41 @@ export function deployChallenge(action: DeployAction, row: Pick<ApprovalRow, "id
 
 const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Date(ms).toISOString() : null);
 
-export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en") {
+export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> | null, assets?: string) {
   const zh = locale === "zh";
+  // The deploy token's permissions, as the app shows them; the repository first.
+  const items: PermissionItem[] = [{ icon: "github", label: row.repository.split("/").pop() || "GitHub" }, ...cloudflareItems(rule?.cloudflare ?? [])];
+  const who = { avatar: "package", name: row.repository, detail: `${row.ref.replace("refs/heads/", "")} · ${row.sha.slice(0, 7)}` };
   const commit = `https://github.com/${row.repository}/commit/${row.sha}`;
   const parts: MailParts = zh ? {
     preheader: `${row.repository} 的一次部署在等你批准（规则 ${row.rule}）。`,
     eyebrow: "部署审批",
-    title: `${row.rule} 等你批准`,
+    title: `${row.rule} 要上线，`,
+    accent: "等你点头。",
+    who,
+    items,
+    itemsLabel: "批准后这次运行拿到",
     intro: "一次 GitHub Actions 运行想拿这条规则的部署 token。先看这次提交改了什么，没问题再用 passkey 批准；你不批准就不会发 token。",
-    rows: [["规则", row.rule], ["仓库", row.repository], ["分支", row.ref], ["提交", row.sha], ["提交链接", commit], ["workflow", row.workflow], ["触发人", row.actor], ["运行", row.run_id]],
+    rows: [["规则", row.rule, "capability"], ["仓库", row.repository, "repo"], ["分支", row.ref, "ref"], ["提交", row.sha, "commit"], ["提交链接", commit, "link"], ["workflow", row.workflow, "workflow"], ["触发人", row.actor, "actor"], ["运行", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     outro: "不是你在等的部署？打开链接拒绝它：这次提交之后就再也拿不到 token。什么都不做的话，申请 24 小时后失效。",
     footer: "shipkey 授权签发 · 邮件里没有任何密钥"
   } : {
     preheader: `A deploy of ${row.repository} waits for your approval (rule ${row.rule}).`,
     eyebrow: "deploy approval",
-    title: `${row.rule} waits for your approval`,
+    title: `${row.rule} wants to ship.`,
+    accent: "Production waits for your yes.",
+    who,
+    items,
+    itemsLabel: "What this run gets once you approve",
     intro: "A GitHub Actions run asks for this rule's deploy token. Look at what the commit changes, then approve it with your passkey; no token is handed out until you do.",
-    rows: [["Rule", row.rule], ["Repository", row.repository], ["Ref", row.ref], ["Commit", row.sha], ["Commit link", commit], ["Workflow", row.workflow], ["Actor", row.actor], ["Run", row.run_id]],
+    rows: [["Rule", row.rule, "capability"], ["Repository", row.repository, "repo"], ["Ref", row.ref, "ref"], ["Commit", row.sha, "commit"], ["Commit link", commit, "link"], ["Workflow", row.workflow, "workflow"], ["Actor", row.actor, "actor"], ["Run", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     outro: "Not a deploy you expect? Open the link and reject it: this commit then never gets a token. Left alone, the ask lapses in 24 hours.",
     footer: "shipkey grant issuer · this mail holds no key"
   };
   const subject = (zh ? `部署审批：${row.rule} ${row.sha.slice(0, 7)}` : `Deploy approval: ${row.rule} ${row.sha.slice(0, 7)}`).slice(0, 160);
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 export class Deploys {
@@ -203,7 +215,7 @@ export class Deploys {
   private async notify(row: ApprovalRow): Promise<string> {
     const mailer = this.config.mailer;
     if (!mailer || !mailer.to.length) return "off";
-    const { subject, text, html } = deployNotice(row, this.link(row.id), mailer.locale);
+    const { subject, text, html } = deployNotice(row, this.link(row.id), mailer.locale, this.config.rules.find((r) => r.name === row.rule), mailer.assets);
     try {
       const res = await (this.config.fetchImpl ?? fetch)(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
         method: "POST",

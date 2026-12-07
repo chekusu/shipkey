@@ -4,6 +4,7 @@
 // mailed: anyone can ask under any name, and only the asking session shows its code.
 
 import { type MailParts, mailHtml, mailText } from "./brand";
+import { type PermissionItem, agentAvatar } from "./permissions";
 
 export interface Mailer {
   api: string;
@@ -13,6 +14,7 @@ export interface Mailer {
   fromName?: string;
   to: string[];
   locale?: "en" | "zh";     // the notices' language (NOTIFY_LOCALE)
+  assets?: string;          // where the mails' PNGs are served (NOTIFY_ASSETS_URL); default MAIL_ASSETS
 }
 
 export interface Notice {
@@ -31,6 +33,7 @@ export interface Notice {
   effect?: string;
   worst?: string;
   tier?: "green" | "yellow" | "red";
+  items?: PermissionItem[]; // what approving gives, as the app's permission icons
 }
 
 const TIER_ZH = { green: "绿 · 只读或可撤回", yellow: "黄 · 有上限的写入或花费", red: "红 · 花钱、对外、不可撤回或改权限" } as const;
@@ -56,10 +59,11 @@ const REASONS_ZH: Record<string, string> = {
   [ENROLLED_REASON]: "它带着你生成的登记码"
 };
 
-export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en") {
+export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en", assets?: string) {
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
-  const reason = zh ? REASONS_ZH[notice.reason] ?? notice.reason : notice.reason;
+  const capReason = /^it asks for the capability (.+)$/.exec(notice.reason);
+  const reason = zh ? REASONS_ZH[notice.reason] ?? (capReason ? `它申请能力 ${capReason[1]}` : notice.reason) : notice.reason;
   // A new environment that came with an enrolment code was never approved before.
   const fresh = notice.reason === ENROLLED_REASON;
   const why = (notice.why ?? "").trim();
@@ -69,15 +73,27 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const effect = (notice.effect ?? "").trim();
   const worst = (notice.worst ?? "").trim();
   const tier = notice.capability ? notice.tier ?? "red" : null;
-  const leadZh = notice.capability && effect ? `批了会怎样：${effect}。${worst ? `最坏情况：${worst}。` : ""}` : "";
-  const leadEn = notice.capability && effect ? `If you approve: ${effect}. ${worst ? `Worst case: ${worst}. ` : ""}` : "";
+  const avatar = agentAvatar(notice.env);
+  const agent = { claude: "Claude", codex: "Codex", gemini: "Gemini", terminal: "" }[avatar] || "Agent";
+  const asker = { avatar, name: notice.env, detail: notice.account ?? (notice.note || undefined) };
+  const items = notice.items?.length ? notice.items : undefined;
   const parts: MailParts = zh ? {
     preheader: effect && notice.capability ? `[${TIER_ZH[tier!].split(" ")[0]}] ${effect}` : why ? `${who}：${why}` : fresh ? `新环境 ${notice.env} 申请授权（${reason}）。点一下用 passkey 批准。` : `${notice.env} 又来申请授权了（${reason}）。点一下用 passkey 批准。`,
     eyebrow: notice.again ? "授权申请 · 补充了理由" : "授权申请",
-    title: `${notice.env} 申请授权`,
-    intro: leadZh + (why ? `申请理由（Agent 自己写的）：${why} —— ` : "Agent 没有写申请理由。")
-      + (fresh ? `这是一个新环境：${reason}。打开申请，用 passkey 批准。` : `这个环境你之前批准过，又来申请了：${reason}。打开申请，用 passkey 批准。`),
-    rows: [...(tier ? [["等级", TIER_ZH[tier]], ["能力", notice.capability!]] as [string, string][] : []), ["环境", notice.env], ["账户", notice.account ?? ""], ["备注", notice.note], ["来源", notice.requestedFrom], ["申请编号", notice.id]],
+    title: `${agent} 来申请，`,
+    accent: "等你批准。",
+    who: asker,
+    ...(tier ? { tier: { level: tier, label: TIER_ZH[tier].split(" · ")[1] } } : {}),
+    items,
+    itemsLabel: notice.capability ? `能力 ${notice.capability} 会给它` : "批准后它能用",
+    intro: fresh ? "一个新环境带着你生成的登记码来申请。看完下面几项，用 passkey 批准。" : "这个环境你之前批准过，现在又来申请。看完下面几项，用 passkey 批准。",
+    facts: [
+      ...(notice.capability && effect ? [{ icon: "effect", label: "批了会怎样", text: effect }] : []),
+      ...(notice.capability && worst ? [{ icon: "worst", label: "最坏情况", text: worst, tone: "warn" as const }] : []),
+      { icon: "why", label: "申请理由（Agent 自己写的）", text: why || "没有写", tone: "why" as const },
+      ...(capReason ? [] : [{ icon: "reason", label: fresh ? "为什么能申请" : "为什么要重新批准", text: reason }])
+    ],
+    rows: [...(tier ? [["能力", notice.capability!, "capability"]] as [string, string, string][] : []), ["备注", notice.note, "note"], ["来源", notice.requestedFrom, "from"], ["申请编号", notice.id, "id"]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
     codeLabel: "核对码",
@@ -86,10 +102,20 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   } : {
     preheader: effect && notice.capability ? `[${tier}] ${effect}` : why ? `${whoEn}: ${why}` : `${notice.env} asks for a grant${fresh ? "" : " again"} (${reason}). One passkey touch to approve.`,
     eyebrow: notice.again ? "grant request · reason added" : "grant request",
-    title: `${notice.env} asks for a grant`,
-    intro: leadEn + (why ? `Why, in the agent's words: ${why} — ` : "The agent gave no reason. ")
-      + `${fresh ? "A new environment asks for a grant" : "An environment you approved before asks again"}: ${reason}. Open the request and approve it with your passkey.`,
-    rows: [...(tier ? [["Tier", TIER_EN[tier]], ["Capability", notice.capability!]] as [string, string][] : []), ["Environment", notice.env], ["Account", notice.account ?? ""], ["Note", notice.note], ["From", notice.requestedFrom], ["Request", notice.id]],
+    title: `${agent} asks for a grant.`,
+    accent: "You approve.",
+    who: asker,
+    ...(tier ? { tier: { level: tier, label: TIER_EN[tier].split(" · ")[1] } } : {}),
+    items,
+    itemsLabel: notice.capability ? `What the capability ${notice.capability} gives` : "What approving gives",
+    intro: fresh ? "A new environment asks, with an enrolment code you made. Read the points below, then approve with your passkey." : "An environment you approved before asks again. Read the points below, then approve with your passkey.",
+    facts: [
+      ...(notice.capability && effect ? [{ icon: "effect", label: "If you approve", text: effect }] : []),
+      ...(notice.capability && worst ? [{ icon: "worst", label: "Worst case", text: worst, tone: "warn" as const }] : []),
+      { icon: "why", label: "Why, in the agent's words", text: why || "No reason given", tone: "why" as const },
+      ...(capReason ? [] : [{ icon: "reason", label: fresh ? "Why it may ask" : "Why it needs a new approval", text: reason }])
+    ],
+    rows: [...(tier ? [["Capability", notice.capability!, "capability"]] as [string, string, string][] : []), ["Note", notice.note, "note"], ["From", notice.requestedFrom, "from"], ["Request", notice.id, "id"]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
     outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",
@@ -99,13 +125,13 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const subject = tier && effect
     ? (zh ? `[${TIER_ZH[tier].split(" ")[0]}] ${effect}（${notice.env}）` : `[${tier}] ${effect} (${notice.env})`)
     : zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 // "sent", "off" (no mailer configured) or "failed_<status>". Never throws: a notice is a courtesy, not a step.
 export async function sendNotice(mailer: Mailer | null, notice: Notice, approveUrl: string | null, fetchImpl: typeof fetch = fetch): Promise<string> {
   if (!mailer || !mailer.to.length) return "off";
-  const { subject, text, html } = noticeMessage(notice, approveUrl, mailer.locale);
+  const { subject, text, html } = noticeMessage(notice, approveUrl, mailer.locale, mailer.assets);
   try {
     const res = await fetchImpl(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
       method: "POST",
@@ -153,18 +179,33 @@ const ALERT_TEXT: Record<"en" | "zh", Record<AlertKind, { title: string; intro: 
   }
 };
 
-export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
+// An icon in front of each detail of an alert, by its label.
+const ALERT_ROW_ICONS: Record<string, string> = {
+  Environment: "env", Limit: "limit", From: "from", Grant: "id", "Renewed by": "renew", Request: "id", "Approved by": "people",
+  Note: "note", "Cloudflare tokens": "cloud", "Tailscale keys": "key", Orphans: "waiting", Repository: "repo", Ref: "ref",
+  Workflow: "workflow", Event: "activity", Run: "run", Rule: "capability", Until: "time"
+};
+
+// The one thing an alert is about, as a tile.
+const ALERT_ICONS: Partial<Record<AlertKind, PermissionItem[]>> = {
+  ci_refused: [{ icon: "github", label: "GitHub Actions" }],
+  ci_token: [{ icon: "github", label: "GitHub Actions" }, { icon: "cf.cloudflare", label: "Cloudflare" }],
+  cleanup_pending: [{ icon: "cf.cloudflare", label: "Cloudflare" }]
+};
+
+export function alertMessage(alert: Alert, locale: "en" | "zh" = "en", assets?: string) {
   const text = ALERT_TEXT[locale][alert.kind];
   const zh = locale === "zh";
   const parts: MailParts = {
     preheader: text.intro,
     eyebrow: zh ? "提醒" : "alert",
     title: text.title,
+    ...(ALERT_ICONS[alert.kind] ? { items: ALERT_ICONS[alert.kind] } : {}),
     intro: text.intro,
-    rows: alert.rows,
+    rows: alert.rows.map(([k, v]) => (ALERT_ROW_ICONS[k] ? [k, v, ALERT_ROW_ICONS[k]] : [k, v])) as MailParts["rows"],
     footer: zh ? "shipkey 授权签发 · 邮件里没有任何密钥" : "shipkey grant issuer · this mail holds no key"
   };
-  return { subject: `${text.title}${alert.key ? `: ${alert.key}` : ""}`.slice(0, 160), text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject: `${text.title}${alert.key ? `: ${alert.key}` : ""}`.slice(0, 160), text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 interface AlertDb {
@@ -185,7 +226,7 @@ export async function sendAlert(args: {
        ON CONFLICT (key) DO UPDATE SET sent_at = excluded.sent_at WHERE alerts.sent_at <= ?`
     ).bind(`${alert.kind}:${alert.key}`, now, now - (alert.quietMs ?? 3_600_000)).run();
     if (meta.changes !== 1) return "quiet";
-    const { subject, text, html } = alertMessage(alert, mailer.locale);
+    const { subject, text, html } = alertMessage(alert, mailer.locale, mailer.assets);
     const res = await (args.fetchImpl ?? fetch)(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${mailer.token}`, "content-type": "application/json; charset=utf-8" },

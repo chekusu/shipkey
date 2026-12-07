@@ -96,6 +96,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key of every version, so nothing sealed before can be opened. To rotate one key, raise its version in the manifest instead (below). |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
+| `NOTIFY_ASSETS_URL` | Where the mails' icons are served: the lockup, permission tiles and row icons as PNGs (mail clients do not show SVG). Default `https://shipkey.dev/brand/mail`. A mail client fetches them when a mail is opened, so that host sees the request (not the mail). To serve them yourself, copy [shipkey.dev's `public/brand/mail/`](https://github.com/chekusu/shipkey.dev/tree/main/packages/web/public/brand/mail) to any static host and set its URL. |
 | `ALERT_EVENTS` | Which alerts are mailed to `NOTIFY_TO` (below). Unset: all but `ci_token`. |
 | `MAX_LIVE_GRANTS`, `KNOWN_TTL_HOURS` | Live grants per environment (default 60); hours a known environment's request waits (default 24). |
 | `ANONYMOUS_REQUESTS` | `false`: a request from an environment the issuer does not know is refused unless it carries an enrolment code. Default: accepted, into the strangers' queue. |

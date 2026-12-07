@@ -95,50 +95,52 @@ export async function collectDigest(db: D1Database, now: number, cap: (name: str
 const TIER_ZH: Record<CapabilityTier, string> = { green: "绿", yellow: "黄", red: "红" };
 const day = (ms: number) => new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10);   // dates as seen in Tokyo
 
-export function digestMessage(d: DigestData, approveUrl: string | null, locale: "en" | "zh" = "en") {
+export function digestMessage(d: DigestData, approveUrl: string | null, locale: "en" | "zh" = "en", assets?: string) {
   const zh = locale === "zh";
   const range = `${day(d.from)} – ${day(d.to - 1)}`;
   const soon = d.held.filter((h) => h.renewUntil - d.to < WEEK);
   const heldText = (h: DigestData["held"][number]) =>
     `${h.env} · ${h.cap}${zh ? `（${TIER_ZH[h.tier]}${h.effect ? `，${h.effect}` : ""}）` : ` (${h.tier}${h.effect ? `, ${h.effect}` : ""})`}${zh ? `，到 ${day(h.renewUntil)}` : `, until ${day(h.renewUntil)}`}`;
-  const rows: [string, string][] = zh ? [
-    ["本周批准", `${d.approved} 次（授权 ${d.byTier.grant}，绿 ${d.byTier.green}，黄 ${d.byTier.yellow}，红 ${d.byTier.red}）`],
-    ["等人处理的申请", `${d.asked} 个：拒绝 ${d.rejected}，没人理过期 ${d.lapsed}，现在还在等 ${d.pending}`],
-    ["自动续期", `${d.renewed} 次（环境密钥、授权令牌或已持有的能力，没打扰你）`],
-    ["谁批的", d.byApprover.map(([who, n]) => `${who} ${n}`).join("，") || "无"],
-    ["申请最多的环境", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked}（批 ${e.approved}）`).join("，") || "无"],
-    ["持有的常驻能力", d.held.map(heldText).join("；") || "无"],
-    ["一周内到期", soon.map(heldText).join("；") || "无"],
-    ["用量", "未知：网关和 Scout 的调用量还没接进摘要"]
+  const rows: [string, string, string][] = zh ? [
+    ["本周批准", `${d.approved} 次（授权 ${d.byTier.grant}，绿 ${d.byTier.green}，黄 ${d.byTier.yellow}，红 ${d.byTier.red}）`, "approved"],
+    ["等人处理的申请", `${d.asked} 个：拒绝 ${d.rejected}，没人理过期 ${d.lapsed}，现在还在等 ${d.pending}`, "waiting"],
+    ["自动续期", `${d.renewed} 次（环境密钥、授权令牌或已持有的能力，没打扰你）`, "renew"],
+    ["谁批的", d.byApprover.map(([who, n]) => `${who} ${n}`).join("，") || "无", "people"],
+    ["申请最多的环境", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked}（批 ${e.approved}）`).join("，") || "无", "activity"],
+    ["持有的常驻能力", d.held.map(heldText).join("；") || "无", "held"],
+    ["一周内到期", soon.map(heldText).join("；") || "无", "ending"],
+    ["用量", "未知：网关和 Scout 的调用量还没接进摘要", "limit"]
   ] : [
-    ["Approved this week", `${d.approved} (grants ${d.byTier.grant}, green ${d.byTier.green}, yellow ${d.byTier.yellow}, red ${d.byTier.red})`],
-    ["Requests that waited", `${d.asked}: rejected ${d.rejected}, lapsed unanswered ${d.lapsed}, still waiting ${d.pending}`],
-    ["Renewed by themselves", `${d.renewed} (environment key, grant token or a held capability)`],
-    ["Approved by", d.byApprover.map(([who, n]) => `${who} ${n}`).join(", ") || "none"],
-    ["Busiest environments", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked} (approved ${e.approved})`).join(", ") || "none"],
-    ["Standing capabilities held", d.held.map(heldText).join("; ") || "none"],
-    ["Ending within a week", soon.map(heldText).join("; ") || "none"],
-    ["Usage", "unknown: gateway and Scout usage is not in the digest yet"]
+    ["Approved this week", `${d.approved} (grants ${d.byTier.grant}, green ${d.byTier.green}, yellow ${d.byTier.yellow}, red ${d.byTier.red})`, "approved"],
+    ["Requests that waited", `${d.asked}: rejected ${d.rejected}, lapsed unanswered ${d.lapsed}, still waiting ${d.pending}`, "waiting"],
+    ["Renewed by themselves", `${d.renewed} (environment key, grant token or a held capability)`, "renew"],
+    ["Approved by", d.byApprover.map(([who, n]) => `${who} ${n}`).join(", ") || "none", "people"],
+    ["Busiest environments", d.envs.slice(0, 5).map((e) => `${e.env} ${e.asked} (approved ${e.approved})`).join(", ") || "none", "activity"],
+    ["Standing capabilities held", d.held.map(heldText).join("; ") || "none", "held"],
+    ["Ending within a week", soon.map(heldText).join("; ") || "none", "ending"],
+    ["Usage", "unknown: gateway and Scout usage is not in the digest yet", "limit"]
   ];
   const parts: MailParts = zh ? {
     preheader: `本周批准 ${d.approved} 次，红色 ${d.byTier.red} 次，还在等 ${d.pending} 个。`,
-    eyebrow: "每周授权回看",
-    title: `授权周报 ${range}`,
+    eyebrow: `每周授权回看 · ${range}`,
+    title: "这一周，",
+    accent: `你批准了 ${d.approved} 次。`,
     intro: "过去 7 天谁申请了什么、你批了什么、哪些能力还在生效。哪项不该再有，打开批准页撤掉。",
     rows,
     ...(approveUrl ? { button: { href: approveUrl, label: "打开批准页" } } : {}),
     footer: "shipkey 授权签发 · 每周一 09:00（东京）· 邮件里没有任何密钥"
   } : {
     preheader: `${d.approved} approvals this week, ${d.byTier.red} red, ${d.pending} still waiting.`,
-    eyebrow: "weekly grant review",
-    title: `Grants, ${range}`,
+    eyebrow: `weekly grant review · ${range}`,
+    title: "This week,",
+    accent: `you approved ${d.approved}.`,
     intro: "Who asked for what in the last 7 days, what you approved, and which capabilities are still held. Revoke on the approval page what should not stay.",
     rows,
     ...(approveUrl ? { button: { href: approveUrl, label: "Open the approval page" } } : {}),
     footer: "shipkey grant issuer · Mondays 09:00 Tokyo · this mail holds no key"
   };
   const subject = zh ? `授权周报 ${range}：批准 ${d.approved} 次（红 ${d.byTier.red}）` : `Grants ${range}: ${d.approved} approved (${d.byTier.red} red)`;
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 // Sends the digest for this week once: "sent", "off", "not_due", "already_sent" or "failed_<status>".
@@ -155,7 +157,7 @@ export async function sendDigest(args: {
   if (!claimed.meta.changes) return "already_sent";
   let result: string;
   try {
-    const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale);
+    const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale, args.mailer.assets);
     const res = await (args.fetchImpl ?? fetch)(`${args.mailer.api}/accounts/${args.mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${args.mailer.token}`, "content-type": "application/json; charset=utf-8" },

@@ -93,6 +93,7 @@ export interface Env {
   NOTIFY_FROM?: string;
   NOTIFY_FROM_NAME?: string;
   NOTIFY_LOCALE?: string;                 // "zh" for notices in Chinese (default English)
+  NOTIFY_ASSETS_URL?: string;             // where the mails' icons are served (default https://shipkey.dev/brand/mail)
   NOTIFY_EMAIL_TOKEN?: string;            // secret: may send email for NOTIFY_FROM's domain
   [binding: string]: unknown;
 }
@@ -156,7 +157,7 @@ function cloudflareIssuer(env: Env) {
 function mailerOf(env: Env): Mailer | null {
   const api = String(env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4").replace(/\/$/, "");
   return env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && list(env.NOTIFY_TO).length
-    ? { api, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const }
+    ? { api, accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME || undefined, to: list(env.NOTIFY_TO), locale: env.NOTIFY_LOCALE === "zh" ? "zh" as const : "en" as const, assets: env.NOTIFY_ASSETS_URL || undefined }
     : null;
 }
 
