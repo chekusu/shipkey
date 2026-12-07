@@ -36,12 +36,28 @@ const TEXT = {
     state: "这个部署审批的状态是：{status}。", s_used: "已使用", missing: "链接里没有部署审批编号。",
     deploy_of: "部署 {ref} 的 {sha}", by: "{actor}", approve_short: "批准", k_workers: "Worker",
     see_changes: "{sha} 以来的改动", done_title_ok: "已批准", done_title_no: "已拒绝", k_scope: "Cloudflare"
+  },
+  ja: {
+    label: "デプロイ承認", title: "デプロイを承認", lead: "通知メールのリンク、または待機中の実行ログに表示されたリンクを開いてください。",
+    eyebrow: "デプロイトークン", k_repo: "リポジトリ", k_ref: "ブランチ", k_commit: "コミット", k_changes: "変更", k_workflow: "workflow",
+    k_run: "実行", k_actor: "実行者", k_asked: "リクエスト日時", k_token: "トークンでできること", k_rule: "ルール", k_id: "承認番号",
+    see_commit: "GitHub でこのコミットを見る", see_compare: "前回承認したデプロイ（{sha}）以降のすべての変更", first_deploy: "承認済みのデプロイはまだありません。このコミットとデプロイされるファイルを確認してください",
+    see_run: "GitHub でこの実行を見る", minutes: "{m} 分間有効", scope_worker: "Worker {n} 個を変更：{ids}", scope_other: "{scope}",
+    rule_changed: "リクエスト後にルールが変わりました。実行し直す必要があります。",
+    hint: "passkey はこのルールとこのコミットだけに署名します。トークンは待機中の実行に 1 回だけ渡され、次のデプロイでは再度承認が必要です。",
+    reject_hint: "拒否はこのコミットに対して最終的です。このコミットはトークンを受け取れません。",
+    done_approved: "承認しました。待機中の実行が数秒以内にトークンを受け取ります。実行が終了していた場合は、1 時間以内にもう一度実行してください。",
+    done_rejected: "拒否しました。このコミットにはデプロイトークンが渡りません。",
+    state: "このデプロイ承認の状態：{status}。", s_used: "使用済み", missing: "このリンクにはデプロイ承認が含まれていません。",
+    deploy_of: "{ref} の {sha} をデプロイ", by: "{actor}", approve_short: "承認", k_workers: "Worker",
+    see_changes: "{sha} 以降の変更", done_title_ok: "承認しました", done_title_no: "拒否しました", k_scope: "Cloudflare"
   }
 };
 
 const TEXTS = {
   en: { ...APPROVAL_TEXT.en, ...TEXT.en },
-  zh: { ...APPROVAL_TEXT.zh, ...TEXT.zh }
+  zh: { ...APPROVAL_TEXT.zh, ...TEXT.zh },
+  ja: { ...APPROVAL_TEXT.ja, ...TEXT.ja }
 };
 
 export function deployPage(base: string): string {
@@ -88,14 +104,15 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const notice = (text, kind) => { $("result").replaceChildren(el("div", "notice " + (kind || ""), text)); };
+// Errors come as a note at the top of the screen; other notices stay in their place.
+const notice = (text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } $("result").replaceChildren(el("div", "notice " + (kind || ""), text)); };
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
 ${APPROVAL_SCRIPT}
 
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  if (!res.ok) throw apiError(res.status, data);
   return data;
 }
 
@@ -213,7 +230,7 @@ async function act(action) {
   } catch (err) {
     if (sheet) sheet.failed();
     $("yes").disabled = !current.ruleCurrent; $("no").disabled = false;
-    notice(err.message, "bad");
+    notice(errMessage(err), "bad");
   }
 }
 $("yes").onclick = () => act("approve");
@@ -222,8 +239,8 @@ langListeners.push(() => { if (current && !$("body").hidden) render(); });
 
 const id = decodeURIComponent(location.hash.slice(1));
 if (/^ca-[0-9a-f]{24}$/.test(id)) {
-  api("/ci/approvals/" + id).then((d) => { current = d; render(); }).catch((err) => notice(err.message, "bad"));
-} else notice(t("missing"), "bad");
+  api("/ci/approvals/" + id).then((d) => { current = d; render(); }).catch((err) => { notice(errMessage(err), "bad"); $("result").replaceChildren(el("p", "muted", errMessage(err))); });
+} else { notice(t("missing"), "bad"); $("result").replaceChildren(el("p", "muted", t("missing"))); }
 </script>
 </body>
 </html>

@@ -60,6 +60,23 @@ dl.facts.small dd { font-size: 14px; color: var(--muted); }
 .tiles.small .tile-pen { width: 18px; height: 18px; right: -6px; bottom: -6px; }
 .tiles.small .tile-pen .ic { width: 10px; height: 10px; }
 .choices { margin: 0 0 1.1rem; }
+.avatar.small { width: 36px; height: 36px; }
+.avatar.small .ic { width: 22px; height: 22px; }
+.avatar.small.plain .ic { width: 18px; height: 18px; }
+.filters { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0 0 .9rem; }
+.chip-btn { font: 500 13px var(--sans); padding: .35rem .8rem; border-radius: 999px; background: var(--raised); border: 0; color: var(--muted); }
+.chip-btn[aria-pressed="true"] { color: #000; background: var(--green); }
+.grant-rows { display: grid; }
+.grant-row { display: grid; grid-template-columns: auto 1fr auto auto; gap: .75rem; align-items: center; padding: .7rem 0; border-bottom: 1px solid var(--line); }
+.grant-row:last-child { border-bottom: 0; }
+.grant-who { min-width: 0; overflow-wrap: anywhere; }
+.grant-side { display: flex; flex-direction: column; align-items: flex-end; gap: .2rem; text-align: right; }
+.icon-btn { width: 36px; height: 36px; padding: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--raised); border: 0; }
+.icon-btn .ic { width: 18px; height: 18px; }
+.icon-btn.danger { color: var(--danger); background: rgba(255,107,107,.12); }
+.icon-btn.danger:hover { background: rgba(255,107,107,.22); }
+.pager { display: flex; align-items: center; justify-content: center; gap: 1rem; margin-top: .9rem; font-size: 14px; }
+.pager:empty { display: none; }
 .choices-title { color: var(--muted); font-size: 15px; margin: 0 0 .3rem; }
 .choices .hint { margin: 0 0 .65rem; }
 label.choice { display: grid; grid-template-columns: auto 1fr; gap: .2rem .75rem; align-items: start; background: var(--raised); border-radius: 16px;
@@ -265,6 +282,11 @@ export const APPROVAL_TEXT = {
   en: {
     may_write: "may write", more: "More details", signing: "Waiting for your passkey", signing_hint: "Confirm with Face ID, Touch ID or your security key.", g_gateway: "Model gateway", g_jwt: "Signed tokens for", g_tailscale: "Tailscale",
     g_seal: "Encryption keys", g_reads_svc: "Reads keys · {svc}", g_workers: "{n} Worker(s)"
+  },
+  ja: {
+    may_write: "書き込み可", more: "詳細", signing: "passkey の署名を待っています", signing_hint: "Face ID、Touch ID またはセキュリティキーで確認してください。",
+    g_gateway: "モデルゲートウェイ", g_jwt: "署名トークンの宛先", g_tailscale: "Tailscale",
+    g_seal: "暗号化キー", g_reads_svc: "キーを読み取る · {svc}", g_workers: "Worker {n} 個"
   },
   zh: {
     may_write: "可写", more: "更多信息", signing: "等待 passkey 签名", signing_hint: "用 Face ID、Touch ID 或安全密钥确认。", g_gateway: "模型网关", g_jwt: "签名令牌用于", g_tailscale: "Tailscale",

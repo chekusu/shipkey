@@ -119,7 +119,8 @@ const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
-const notice = (box, text, kind) => { box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
+// Errors come as a note at the top of the screen; other notices stay in their place.
+const notice = (box, text, kind) => { if (kind === "bad") { toast(text, "bad"); return; } box.replaceChildren(el("div", "notice " + (kind || ""), text)); };
 const when = (iso) => iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
 const KIND = { approved: "ok", pending: "warn", failed: "bad", rejected: "bad", lapsed: "", revoked: "bad", live: "ok" };
 const badge = (s) => el("span", "badge " + (KIND[s] || ""), status(s));
@@ -127,7 +128,7 @@ const badge = (s) => el("span", "badge " + (KIND[s] || ""), status(s));
 async function api(path, body) {
   const res = await fetch(CONFIG.base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+  if (!res.ok) throw apiError(res.status, data);
   return data;
 }
 
@@ -226,7 +227,7 @@ function show(r) {
 let code = "";
 async function find(value) {
   $("result").replaceChildren(); $("request").hidden = true;
-  try { code = value; show((await api("/approvals/find", { code })).request); } catch (err) { notice($("result"), err.message, "bad"); }
+  try { code = value; show((await api("/approvals/find", { code })).request); } catch (err) { notice($("result"), errMessage(err), "bad"); }
 }
 langListeners.push(() => { if (code && !$("request").hidden) find(code); });
 $("find").onsubmit = (event) => { event.preventDefault(); find($("code").value); };
@@ -241,7 +242,7 @@ for (const [id, action] of [["yes", "approve"], ["no", "reject"]]) {
       else if (r.status === "approved") notice($("result"), t("done", { product: r.product, status: status(r.status) }), "ok");
       else if (r.status === "failed") notice($("result"), t("done_failed", { error: r.error || "" }), "bad");
       else notice($("result"), t("done", { product: r.product, status: status(r.status) }));
-    } catch (err) { $("yes").disabled = $("no").disabled = false; notice($("result"), err.message, "bad"); }
+    } catch (err) { $("yes").disabled = $("no").disabled = false; notice($("result"), errMessage(err), "bad"); }
   };
 }
 
@@ -264,7 +265,7 @@ $("load").onclick = async () => {
         const b = el("button", "danger small", t("revoke"));
         b.onclick = async () => {
           if (!confirm(t("confirm_revoke", { product: tk.product }))) return;
-          try { await withPasskey({ action: "revoke", token: tk.gid }); b.replaceWith(badge("revoked")); } catch (err) { alert(err.message); }
+          try { await withPasskey({ action: "revoke", token: tk.gid }); b.replaceWith(badge("revoked")); } catch (err) { toast(errMessage(err), "bad"); }
         };
         td.append(b);
       }
@@ -272,7 +273,7 @@ $("load").onclick = async () => {
     wrap.append(table);
     box.replaceChildren(wrap);
     if (!data.tokens.length) box.append(el("p", "hint", t("no_tokens")));
-  } catch (err) { notice(box, err.message, "bad"); }
+  } catch (err) { notice(box, errMessage(err), "bad"); }
 };
 
 const tab = (which) => {
