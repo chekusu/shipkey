@@ -292,6 +292,7 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_PROVISION_TOKEN` | The account, and a token that may write Worker secrets (secret). |
 | `NOTIFY_EMAIL_TOKEN`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_TO` | Approval notices through Cloudflare Email Sending. |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The page follows the browser's language and has a switch. |
+| `NOTIFY_ASSETS_URL` | Where the mails' icons are served: the lockup, permission tiles and row icons as PNGs (mail clients do not show SVG). Default `https://shipkey.dev/brand/mail`. A mail client fetches them when a mail is opened, so that host sees the request (not the mail). To serve them yourself, copy [shipkey.dev's `public/brand/mail/`](https://github.com/chekusu/shipkey.dev/tree/main/packages/web/public/brand/mail) to any static host and set its URL. |
 | `PROVISION_SIGNING_KEY` | Ed25519 private key, PKCS#8 (secret). Its public key is at `/jwks.json`. |
 | `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY` | App Store Connect API key, Admin or App Manager (the `.p8` is a secret). Without it `apple` requests cannot be approved. |
 | `ASC_API` | Default `https://api.appstoreconnect.apple.com`. |

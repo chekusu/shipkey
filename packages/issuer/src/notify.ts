@@ -14,6 +14,7 @@ export interface Mailer {
   fromName?: string;
   to: string[];
   locale?: "en" | "zh";     // the notices' language (NOTIFY_LOCALE)
+  assets?: string;          // where the mails' PNGs are served (NOTIFY_ASSETS_URL); default MAIL_ASSETS
 }
 
 export interface Notice {
@@ -58,7 +59,7 @@ const REASONS_ZH: Record<string, string> = {
   [ENROLLED_REASON]: "它带着你生成的登记码"
 };
 
-export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en") {
+export function noticeMessage(notice: Notice, approveUrl: string | null, locale: "en" | "zh" = "en", assets?: string) {
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
   const capReason = /^it asks for the capability (.+)$/.exec(notice.reason);
@@ -124,13 +125,13 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const subject = tier && effect
     ? (zh ? `[${TIER_ZH[tier].split(" ")[0]}] ${effect}（${notice.env}）` : `[${tier}] ${effect} (${notice.env})`)
     : zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 // "sent", "off" (no mailer configured) or "failed_<status>". Never throws: a notice is a courtesy, not a step.
 export async function sendNotice(mailer: Mailer | null, notice: Notice, approveUrl: string | null, fetchImpl: typeof fetch = fetch): Promise<string> {
   if (!mailer || !mailer.to.length) return "off";
-  const { subject, text, html } = noticeMessage(notice, approveUrl, mailer.locale);
+  const { subject, text, html } = noticeMessage(notice, approveUrl, mailer.locale, mailer.assets);
   try {
     const res = await fetchImpl(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
       method: "POST",
@@ -192,7 +193,7 @@ const ALERT_ICONS: Partial<Record<AlertKind, PermissionItem[]>> = {
   cleanup_pending: [{ icon: "cf.cloudflare", label: "Cloudflare" }]
 };
 
-export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
+export function alertMessage(alert: Alert, locale: "en" | "zh" = "en", assets?: string) {
   const text = ALERT_TEXT[locale][alert.kind];
   const zh = locale === "zh";
   const parts: MailParts = {
@@ -204,7 +205,7 @@ export function alertMessage(alert: Alert, locale: "en" | "zh" = "en") {
     rows: alert.rows.map(([k, v]) => (ALERT_ROW_ICONS[k] ? [k, v, ALERT_ROW_ICONS[k]] : [k, v])) as MailParts["rows"],
     footer: zh ? "shipkey 授权签发 · 邮件里没有任何密钥" : "shipkey grant issuer · this mail holds no key"
   };
-  return { subject: `${text.title}${alert.key ? `: ${alert.key}` : ""}`.slice(0, 160), text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject: `${text.title}${alert.key ? `: ${alert.key}` : ""}`.slice(0, 160), text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 interface AlertDb {
@@ -225,7 +226,7 @@ export async function sendAlert(args: {
        ON CONFLICT (key) DO UPDATE SET sent_at = excluded.sent_at WHERE alerts.sent_at <= ?`
     ).bind(`${alert.kind}:${alert.key}`, now, now - (alert.quietMs ?? 3_600_000)).run();
     if (meta.changes !== 1) return "quiet";
-    const { subject, text, html } = alertMessage(alert, mailer.locale);
+    const { subject, text, html } = alertMessage(alert, mailer.locale, mailer.assets);
     const res = await (args.fetchImpl ?? fetch)(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${mailer.token}`, "content-type": "application/json; charset=utf-8" },

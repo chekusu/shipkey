@@ -354,7 +354,7 @@ export class PoolKeeper {
         body: JSON.stringify({
           from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to,
           subject: zh ? `key 池变更：${describe(change, true)}` : `Key pool change: ${describe(change, false)}`,
-          text: mailText(parts), html: mailHtml(parts, m.locale)
+          text: mailText(parts), html: mailHtml(parts, m.locale, m.assets)
         }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)

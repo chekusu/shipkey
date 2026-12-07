@@ -49,6 +49,7 @@ export interface Env {
   NOTIFY_FROM?: string;
   NOTIFY_FROM_NAME?: string;
   NOTIFY_LOCALE?: string;                // "zh" for notices in Chinese (default English)
+  NOTIFY_ASSETS_URL?: string;            // where the mails' icons are served (default https://shipkey.dev/brand/mail)
   NOTIFY_TO?: unknown;
   // The App Store part (src/appstore.ts), optional.
   ASC_KEY_ID?: string;                   // App Store Connect API key (Admin or App Manager)
@@ -138,7 +139,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
   try {
     const to = list(env.NOTIFY_TO);
     const mailer: Mailer | null = env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
-      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: env.NOTIFY_LOCALE === "zh" ? "zh" : "en" }
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: env.NOTIFY_LOCALE === "zh" ? "zh" : "en", assets: env.NOTIFY_ASSETS_URL || undefined }
       : null;
     const maxDays = Number(env.MAX_DAYS || 365);
     config = {
@@ -226,7 +227,7 @@ export async function poolKeeperFor(env: Env, fetchImpl?: typeof fetch, now?: ()
       providers: providers.length ? providers : list(env.PROVIDERS),
       secrets: [...new Set([...parseGatewayKeys(env.GATEWAY_KEYS).map((k) => k.secret), ...list(env.POOL_SECRETS)])],
       mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
-        ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: (env.NOTIFY_LOCALE === "zh" ? "zh" : "en") as "zh" | "en" }
+        ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.NOTIFY_EMAIL_TOKEN, from: env.NOTIFY_FROM, fromName: env.NOTIFY_FROM_NAME, to, locale: (env.NOTIFY_LOCALE === "zh" ? "zh" : "en") as "zh" | "en", assets: env.NOTIFY_ASSETS_URL || undefined }
         : null
     };
   } catch (err) {

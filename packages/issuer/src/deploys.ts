@@ -84,7 +84,7 @@ export function deployChallenge(action: DeployAction, row: Pick<ApprovalRow, "id
 
 const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Date(ms).toISOString() : null);
 
-export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> | null) {
+export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> | null, assets?: string) {
   const zh = locale === "zh";
   // The deploy token's permissions, as the app shows them; the repository first.
   const items: PermissionItem[] = [{ icon: "github", label: row.repository.split("/").pop() || "GitHub" }, ...cloudflareItems(rule?.cloudflare ?? [])];
@@ -118,7 +118,7 @@ export function deployNotice(row: ApprovalRow, link: string | null, locale: "en"
     footer: "shipkey grant issuer · this mail holds no key"
   };
   const subject = (zh ? `部署审批：${row.rule} ${row.sha.slice(0, 7)}` : `Deploy approval: ${row.rule} ${row.sha.slice(0, 7)}`).slice(0, 160);
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 export class Deploys {
@@ -215,7 +215,7 @@ export class Deploys {
   private async notify(row: ApprovalRow): Promise<string> {
     const mailer = this.config.mailer;
     if (!mailer || !mailer.to.length) return "off";
-    const { subject, text, html } = deployNotice(row, this.link(row.id), mailer.locale, this.config.rules.find((r) => r.name === row.rule));
+    const { subject, text, html } = deployNotice(row, this.link(row.id), mailer.locale, this.config.rules.find((r) => r.name === row.rule), mailer.assets);
     try {
       const res = await (this.config.fetchImpl ?? fetch)(`${mailer.api}/accounts/${mailer.accountId}/email/sending/send`, {
         method: "POST",

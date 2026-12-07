@@ -38,6 +38,7 @@ export interface Mailer {
   token: string;
   from: string;
   fromName?: string;
+  assets?: string;          // where the mails' icons are served (NOTIFY_ASSETS_URL)
   to: string[];
   locale?: "en" | "zh";
 }
@@ -889,7 +890,7 @@ export class Provisioner {
       const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale, m.assets) }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)
       });
@@ -936,7 +937,7 @@ export class Provisioner {
       const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale, m.assets) }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)
       });
@@ -971,7 +972,7 @@ export class Provisioner {
       const res = await this.f(`${m.api}/accounts/${m.accountId}/email/sending/send`, {
         method: "POST",
         headers: { authorization: `Bearer ${m.token}`, "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale) }),
+        body: JSON.stringify({ from: { address: m.from, name: m.fromName ?? "shipkey provisioner" }, to: m.to, subject: title, text: mailText(parts), html: mailHtml(parts, m.locale, m.assets) }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)
       });
@@ -1040,7 +1041,7 @@ export class Provisioner {
           subject: plan.domain && !plan.providers.length
             ? (zh ? `买域名申请：${plan.domain.name}（${plan.domain.total} ${plan.domain.currency}）` : `Domain purchase request: ${plan.domain.name} (${plan.domain.total} ${plan.domain.currency})`)
             : zh ? `产品 token 申请：${row.product}` : `Product token request: ${row.product}`,
-          text: mailText(parts), html: mailHtml(parts, m.locale)
+          text: mailText(parts), html: mailHtml(parts, m.locale, m.assets)
         }),
         redirect: "manual",
         signal: AbortSignal.timeout(15_000)

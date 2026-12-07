@@ -234,7 +234,8 @@ export interface MailParts {
   footer: string;
 }
 
-export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets = MAIL_ASSETS): string {
+export function mailHtml(p: MailParts, locale: "en" | "zh" = "en", assets: string = MAIL_ASSETS): string {
+  assets = (assets || MAIL_ASSETS).replace(/\/+$/, "");
   const c = MAIL;
   const e = escapeHtml;
   const font = `font-family:${MAIL_SANS[locale]};`;

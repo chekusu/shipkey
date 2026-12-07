@@ -95,7 +95,7 @@ export async function collectDigest(db: D1Database, now: number, cap: (name: str
 const TIER_ZH: Record<CapabilityTier, string> = { green: "绿", yellow: "黄", red: "红" };
 const day = (ms: number) => new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10);   // dates as seen in Tokyo
 
-export function digestMessage(d: DigestData, approveUrl: string | null, locale: "en" | "zh" = "en") {
+export function digestMessage(d: DigestData, approveUrl: string | null, locale: "en" | "zh" = "en", assets?: string) {
   const zh = locale === "zh";
   const range = `${day(d.from)} – ${day(d.to - 1)}`;
   const soon = d.held.filter((h) => h.renewUntil - d.to < WEEK);
@@ -140,7 +140,7 @@ export function digestMessage(d: DigestData, approveUrl: string | null, locale: 
     footer: "shipkey grant issuer · Mondays 09:00 Tokyo · this mail holds no key"
   };
   const subject = zh ? `授权周报 ${range}：批准 ${d.approved} 次（红 ${d.byTier.red}）` : `Grants ${range}: ${d.approved} approved (${d.byTier.red} red)`;
-  return { subject, text: mailText(parts), html: mailHtml(parts, locale) };
+  return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };
 }
 
 // Sends the digest for this week once: "sent", "off", "not_due", "already_sent" or "failed_<status>".
@@ -157,7 +157,7 @@ export async function sendDigest(args: {
   if (!claimed.meta.changes) return "already_sent";
   let result: string;
   try {
-    const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale);
+    const { subject, text, html } = digestMessage(await collectDigest(args.db, args.now, args.cap), args.approveUrl, args.mailer.locale, args.mailer.assets);
     const res = await (args.fetchImpl ?? fetch)(`${args.mailer.api}/accounts/${args.mailer.accountId}/email/sending/send`, {
       method: "POST",
       headers: { authorization: `Bearer ${args.mailer.token}`, "content-type": "application/json; charset=utf-8" },
