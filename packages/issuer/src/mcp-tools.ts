@@ -9,6 +9,8 @@ export interface Tool {
   inputSchema: Record<string, unknown>;
   readOnly: boolean;
   idempotent?: boolean;
+  // Marked for hosts that ask the person before a tool changes what the person is shown (OpenAI's directory requires it here).
+  destructive?: boolean;
 }
 
 const WHY = { type: "string", minLength: 1, maxLength: 500, description: "Why you ask, in one sentence about the task at hand. The person reads it first." };
@@ -80,7 +82,8 @@ export const TOOLS: Tool[] = [
       additionalProperties: false
     },
     readOnly: false,
-    idempotent: true
+    idempotent: true,
+    destructive: true
   },
   {
     name: "wait_for_approval",
@@ -117,7 +120,7 @@ function toolList() {
     title: tool.title,
     description: tool.description,
     inputSchema: tool.inputSchema,
-    annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: false, idempotentHint: tool.readOnly || tool.idempotent === true, openWorldHint: false }
+    annotations: { title: tool.title, readOnlyHint: tool.readOnly, destructiveHint: tool.destructive === true, idempotentHint: tool.readOnly || tool.idempotent === true, openWorldHint: false }
   }));
 }
 
