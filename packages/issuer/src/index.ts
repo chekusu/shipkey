@@ -493,14 +493,15 @@ async function route(request: Request, env: Env): Promise<Response> {
     // authorization server's metadata (MCP authorization) instead of being served as a stranger.
     const challenge = `Bearer resource_metadata="${new URL(request.url).origin}/.well-known/oauth-protected-resource${base}/mcp"`;
     if (method === "POST") {
+      let proven = false;
       try {
-        await issuer.wagCaller(request);
+        // The identity itself, not just a header: an unknown key or a dead grant token proves nothing.
+        proven = Boolean(await issuer.caller(request));
       } catch (err) {
         if (err instanceof HttpError && err.code === "invalid_token") return json(401, { error: "invalid_token" }, { "www-authenticate": `${challenge}, error="invalid_token"` });
         throw err;
       }
-      const proves = request.headers.get("authorization") || request.headers.get("x-cloud-env-key") || request.headers.get("x-cloud-grant-token") || request.headers.get("x-cloud-wag-token");
-      if (env.MCP_AUTH === "required" && !proves && wagFor(env)) return json(401, { error: "unauthorized" }, { "www-authenticate": challenge });
+      if (env.MCP_AUTH === "required" && !proven && wagFor(env)) return json(401, { error: "unauthorized" }, { "www-authenticate": challenge });
     }
     let apps: string[] = [];
     try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }

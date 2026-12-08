@@ -158,7 +158,7 @@ async function requestGrant(ctx: McpContext, request: Request, input: Record<str
   const headers = new Headers();
   // The environment's proof, as sent: a known environment asking for another profile stays itself. (A grant token
   // only reaches here for a profile other than its grant's, so its one renewal is never spent here.)
-  for (const header of ["x-cloud-env-key", "x-cloud-grant-token", "authorization"]) {
+  for (const header of ["x-cloud-env-key", "x-cloud-grant-token", "x-cloud-wag-token", "authorization"]) {
     const value = request.headers.get(header);
     if (value) headers.set(header, value);
   }
@@ -199,7 +199,7 @@ async function requestCapability(ctx: McpContext, request: Request, input: Recor
   }
   if (!ctx.ticketSecret) throw new HttpError(503, "not_configured", "This issuer has no signing key yet");
   const headers = new Headers();
-  for (const header of ["x-cloud-env-key", "x-cloud-grant-token", "authorization", "cf-connecting-ip"]) {
+  for (const header of ["x-cloud-env-key", "x-cloud-grant-token", "x-cloud-wag-token", "authorization", "cf-connecting-ip"]) {
     const value = request.headers.get(header);
     if (value) headers.set(header, value);
   }
