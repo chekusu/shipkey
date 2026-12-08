@@ -11,6 +11,7 @@
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
+//   POST {base}/app/requests          a paired device's inbox: the requests waiting for the owner (signed like /app/vault)
 //   POST {base}/app/vault, {base}/vault/..., {base}/keys/...   password manager to gateway, and key plans (vault.ts)
 //   GET  {base}/pools, POST {base}/pools/changes, GET {base}/pools/changes/<id>   key pools (pools.ts); approved on the
 //                                     same page and endpoints as requests, by check code
@@ -291,6 +292,13 @@ async function vaultRoute(request: Request, env: Env, path: string): Promise<Res
     const text = await request.text();
     if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
     return json(200, await vaultFor(env).forDevice(request, text));
+  }
+  if (path === "/app/requests" && method === "POST") {
+    if (await limited(env, request, "app")) return json(429, { error: "rate_limited" });
+    const text = await request.text();
+    if (text.length > MAX_BODY) throw new HttpError(413, "body_too_large", "Request body is too large");
+    await vaultFor(env).authenticateDevice(request, text);
+    return json(200, await (await provisionerFor(env)).waiting());
   }
   if (path === "/keys/agent/plans" && method === "GET") {
     if (await limited(env, request, "runner")) return json(429, { error: "rate_limited" });

@@ -368,6 +368,14 @@ export class Provisioner {
     return row;
   }
 
+  // POST /app/requests, for a paired device: the requests waiting for the owner, newest first, each with its check
+  // code and approval link. The device then reads one with find() and decides it with a passkey like the page does.
+  async waiting() {
+    const { results } = await this.db.prepare("SELECT * FROM requests WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 50")
+      .bind(this.now()).all<RequestRow>();
+    return { requests: results.map((row) => ({ code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), request: this.view(row) })) };
+  }
+
   async find(body: { code?: unknown }) {
     const row = await this.byCode(body?.code);
     return {
