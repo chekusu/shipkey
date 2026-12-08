@@ -16,7 +16,7 @@ export const TEXT = {
     approve_hint: "Your passkey signs this request and exactly these permissions; it cannot approve anything else.",
     grants_title: "Grants", grants_lead: "Every environment and what it holds. Revoking ends its grants and its environment key at once.",
     show_grants: "Show grants with passkey", hours: "{h} h at a time, renewing without you for {d} days", g_gateway: "Model gateway",
-    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", seal_env: "per environment", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
+    g_jwt: "JWT for", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "Encryption keys", seal_env: "per environment", seal_project: "per project", g_reads: "Reads {svc}", no_manifest: "(the manifest is unavailable)",
     done: "{env}: {status}.", done_ok: "{env} can pick up its credentials now.",
     envkey_title: "Environment key \u2014 shown only now.",
     envkey_how: "Store it as this environment's network secret for {host} with header x-cloud-env-key. New containers renew with it.",
@@ -47,7 +47,7 @@ export const TEXT = {
     approve_hint: "passkey 只签这一个申请和上面这些权限，不能拿去批准别的。",
     grants_title: "授权列表", grants_lead: "所有环境和它们拿到的东西。吊销会立刻结束它的授权和环境密钥。",
     show_grants: "用 passkey 查看", hours: "每次 {h} 小时，{d} 天内自动续期，不用你再批", g_gateway: "模型网关",
-    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", seal_env: "每个环境一把", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
+    g_jwt: "JWT 用于", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "加密密钥", seal_env: "每个环境一把", seal_project: "每个项目一把", g_reads: "读取 {svc}", no_manifest: "（读不到清单）",
     done: "{env}：{status}。", done_ok: "{env} 现在可以领取凭据了。",
     envkey_title: "环境密钥，只显示这一次。",
     envkey_how: "把它存成这个环境的 network secret：host 填 {host}，header 填 x-cloud-env-key。新容器靠它自动续期。",
@@ -78,7 +78,7 @@ export const TEXT = {
     approve_hint: "passkey はこのリクエストと上の権限だけに署名します。ほかの承認には使えません。",
     grants_title: "グラント一覧", grants_lead: "すべての環境と、それぞれが持っているもの。取り消すと、その環境のグラントと環境キーがすぐに無効になります。",
     show_grants: "passkey で表示", hours: "1 回 {h} 時間、{d} 日間は承認なしで自動更新", g_gateway: "モデルゲートウェイ",
-    g_jwt: "JWT の宛先", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "暗号化キー", seal_env: "環境ごとに 1 つ", g_reads: "{svc} を読み取る", no_manifest: "（マニフェストを読めません）",
+    g_jwt: "JWT の宛先", g_cloudflare: "Cloudflare {scope}", g_tailscale: "Tailscale", g_seal: "暗号化キー", seal_env: "環境ごとに 1 つ", seal_project: "プロジェクトごとに 1 つ", g_reads: "{svc} を読み取る", no_manifest: "（マニフェストを読めません）",
     done: "{env}：{status}。", done_ok: "{env} は認証情報を受け取れるようになりました。",
     envkey_title: "環境キー（今回だけ表示されます）",
     envkey_how: "この環境の network secret として保存してください：host は {host}、header は x-cloud-env-key。新しいコンテナはこれで自動更新します。",
@@ -231,7 +231,7 @@ function grantsOf(m, part) {
   if (m.tailscale) group(t("g_tailscale"), m.tailscale.tags);
   // name@version, the versions still opened next to it, and whether each environment has its own.
   if (m.seal) group(t("g_seal"), (m.seal.names || []).concat((m.seal.keys || []).map((k) =>
-    k.name + "@" + k.version + (k.previous || []).map((old) => " +@" + old.version).join("") + (k.scope === "env" ? " · " + t("seal_env") : ""))));
+    k.name + "@" + k.version + (k.previous || []).map((old) => " +@" + old.version).join("") + (k.scope === "env" ? " · " + t("seal_env") : k.scope === "project" ? " · " + t("seal_project") : ""))));
   for (const [svc, keys] of Object.entries((m.read && m.read.keys) || {})) group(t("g_reads", { svc }), keys);
   return box;
 }

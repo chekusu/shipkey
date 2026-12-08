@@ -95,6 +95,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `GATEWAY_AUDIENCE` | `aud` of gateway tokens. |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ISSUER_TOKEN` | Secret token with "API Tokens Write": mints the manifest's `cloudflare` token (and its R2 S3 credentials). |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Secrets: an OAuth client with `auth_keys` that owns the manifest's `tailscale` tags. |
+| `SEAL_PROJECTS` | Optional, `{"<project>": ["<environment>", ...]}`: which environments share a `"scope": "project"` seal key (below). |
 | `SEAL_ROOT_KEY` | Secret, at least 32 characters: derives the manifest's `seal` keys. Losing or changing it changes every seal key of every version, so nothing sealed before can be opened. To rotate one key, raise its version in the manifest instead (below). |
 | `NOTIFY_TO`, `NOTIFY_FROM`, `NOTIFY_FROM_NAME`, `NOTIFY_EMAIL_TOKEN` | Approval notices through Cloudflare Email Sending (the token is a secret). |
 | `NOTIFY_LOCALE` | `zh` for notices in Chinese (default English). The pages follow the browser's language and have a switch. |
@@ -296,6 +297,12 @@ And every holder of a shared key can seal data the others will open. So:
   only that environment reads: no other environment can open it or seal something it will accept. Revoking an
   environment changes its key for good, also for whoever is approved under the same name later, so what the revoked
   one sealed cannot be opened again. Use `"shared"` (the default) only for data several environments must read.
+- **`"scope": "project"`** gives one key to each project: the environments the setting `SEAL_PROJECTS` lists under it
+  (`{"<project>": ["<environment>", ...]}`, lowercase names) share it, and no other project can open or forge their
+  data. An environment in no project gets its own key (as `"env"`), never a shared one. An environment listed under two
+  projects makes the issuer refuse the whole setting (every project key falls back to each environment's own) rather
+  than guess. The grant says which project in `seals.<name>.project`. Revoking one environment does not change its
+  project's key, which the others still hold: after a leak, raise the key's version.
 - Version 1 of a shared key is the key issuers before versions gave for that name, so upgrading changes nothing.
 
 ### Tailscale

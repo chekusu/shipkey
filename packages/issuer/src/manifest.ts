@@ -13,7 +13,8 @@
 //   "seal": { "names": ["notes"],                          // an encryption key per name (derived, never stored)
 //             "keys": [{ "name": "browser-profile", "version": 2,          // ... with a version: raising it rotates the key
 //                        "previous": [{ "version": 1, "until": "2027-01-10" }],   // older ones, to open old data until a date
-//                        "scope": "env" }] }                                // "env": each environment gets its own key
+//                        "scope": "env" }] }                                // "env": each environment gets its own key;
+//                                                                           // "project": one per project (SEAL_PROJECTS), shared by its environments
 //   "profiles": { "browser": { ...a whole manifest... } }  // what a request with {"profile": "browser"} is for
 //   "capabilities": { "email-send": {                      // what a request with {"capability": "email-send"} adds
 //       "mode": "standing",                                 // standing: approved once per environment, renews with it;
@@ -56,7 +57,8 @@ export interface Manifest {
 export interface SealKeySpec {
   name: string;
   version: number;                                  // raised to rotate: a new key, which earlier grants never held
-  scope: "shared" | "env";                          // shared: the same key in every environment; env: one per environment
+  scope: "shared" | "env" | "project";              // shared: the same key in every environment; env: one per environment;
+                                                    // project: one per project (the issuer's SEAL_PROJECTS), the env's own if in none
   previous: { version: number; until: string }[];   // handed out too, for opening only, until that time (ISO)
 }
 
@@ -94,7 +96,7 @@ function sealKeySpecs(value: unknown): SealKeySpec[] {
     if (typeof item.name !== "string" || !SERVICE.test(item.name)) fail(`${label}.name must be a lowercase name`);
     const current = version(item.version ?? 1, `${label}.version`);
     const scope = item.scope ?? "shared";
-    if (scope !== "shared" && scope !== "env") fail(`${label}.scope must be shared or env`);
+    if (scope !== "shared" && scope !== "env" && scope !== "project") fail(`${label}.scope must be shared, env or project`);
     if (item.previous !== undefined && !Array.isArray(item.previous)) fail(`${label}.previous must be a list`);
     const previous = ((item.previous ?? []) as any[]).map((old, at) => {
       const where = `${label}.previous[${at}]`;

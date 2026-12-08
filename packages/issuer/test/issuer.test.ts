@@ -129,7 +129,7 @@ describe("manifest", () => {
     expect(bad([{ name: "A" }])).toThrow("lowercase name");
     expect(bad([{ name: "a", version: 0 }])).toThrow("whole number");
     expect(bad([{ name: "a", version: "2" }])).toThrow("whole number");
-    expect(bad([{ name: "a", scope: "team" }])).toThrow("shared or env");
+    expect(bad([{ name: "a", scope: "team" }])).toThrow("shared, env or project");
     expect(bad([{ name: "a", version: 2, previous: [{ version: 2, until: "2027-01-10" }] }])).toThrow("lower than the current");
     expect(bad([{ name: "a", version: 2, previous: [{ version: 1 }] }])).toThrow("until must be a date");
     expect(bad([{ name: "a", version: 2, previous: [{ version: 1, until: "soon" }] }])).toThrow("until must be a date");

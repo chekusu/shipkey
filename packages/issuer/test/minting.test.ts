@@ -315,6 +315,28 @@ describe("seal key rotation", () => {
     expect(db.sqlite.query("SELECT env, epoch FROM seal_epochs ORDER BY env").all()).toEqual([{ env: "env-one", epoch: 1 }]);
   });
 
+  test("a per-project key: the same for the environments of one project, another for each other project and for none", async () => {
+    manifest = rotated([{ name: "artifacts", scope: "project" }]);
+    const projects = { env: { SEAL_PROJECTS: JSON.stringify({ "proj-a": ["env-a1", "env-a2"], "proj-b": ["env-b1"] }) } };
+    const grab = async (name: string, over = projects) => {
+      const { asked } = await approved(name);
+      return call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim }, ...over });
+    };
+    const a1 = await grab("env-a1"), a2 = await grab("env-a2"), b1 = await grab("env-b1"), lone = await grab("env-lone");
+    expect(sealOf(a1, "artifacts")).toMatchObject({ version: 1, scope: "project", project: "proj-a" });
+    expect(sealOf(a1, "artifacts").key).toBe(sealOf(a2, "artifacts").key);
+    expect(sealOf(b1, "artifacts")).toMatchObject({ scope: "project", project: "proj-b" });
+    expect(sealOf(b1, "artifacts").key).not.toBe(sealOf(a1, "artifacts").key);
+    // In no project: the environment's own key, not a shared one.
+    expect(sealOf(lone, "artifacts")).toMatchObject({ scope: "env" });
+    expect(sealOf(lone, "artifacts").project).toBeUndefined();
+    expect([sealOf(a1, "artifacts").key, sealOf(b1, "artifacts").key]).not.toContain(sealOf(lone, "artifacts").key);
+    expect(a1.data.seal.keys).toEqual([{ name: "artifacts", version: 1, scope: "project", project: "proj-a", previous: [] }]);
+    // An environment listed in two projects: the setting is refused, so nobody gets a project key by mistake.
+    const both = await grab("env-a1", { env: { SEAL_PROJECTS: JSON.stringify({ "proj-a": ["env-a1"], "proj-b": ["env-a1"] }) } });
+    expect(sealOf(both, "artifacts")).toMatchObject({ scope: "env" });
+  });
+
   test("a grant collected while its environment is revoked is not handed out with the old per-environment key", async () => {
     manifest = rotated([{ name: "browser-profile", scope: "env" }]);
     const { asked } = await approved("env-one");

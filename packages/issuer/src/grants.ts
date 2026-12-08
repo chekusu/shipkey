@@ -28,7 +28,7 @@ import {
   signJwt
 } from "./crypto";
 import type { D1Database } from "./db";
-import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type CapabilityTier, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
+import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type CapabilityTier, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, type SealKeySpec, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import type { PushNote } from "./devices";
 import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
@@ -70,6 +70,7 @@ export interface IssuerConfig {
   cloudflare?: CloudflareIssuer | null; // mints the manifest's Cloudflare token when set
   tailscale?: TailscaleIssuer | null;   // mints the manifest's Tailscale key when set
   sealRoot?: string | null;             // SEAL_ROOT_KEY: derives the manifest's seal keys when set
+  projects?: Record<string, string>;    // SEAL_PROJECTS by environment: the project whose "project" seal keys it gets
   mailer?: Mailer | null;               // approval notices
   push?: (note: PushNote) => Promise<string>;   // tells the paired devices (devices.ts)
   revoked?: RevokedPublisher | null;    // the store the gateway also reads revoked ids from (revoked-store.ts)
@@ -83,7 +84,8 @@ export interface IssuerConfig {
 // One name's seal keys in a grant: the current one seals and opens, the previous ones only open.
 export interface SealKeys {
   version: number;
-  scope: "shared" | "env";
+  scope: "shared" | "env" | "project";             // a "project" key of an environment in no project is its own: "env"
+  project?: string;                                 // scope "project": which one
   key: string;
   previous: { version: number; key: string; until: string }[];
 }
@@ -770,22 +772,28 @@ export class Issuer {
       const root = this.config.sealRoot;
       if (root) {
         const specs = sealSpecs(manifest);
-        const epoch = specs.some((spec) => spec.scope === "env") ? await this.sealEpoch(row.env) : 0;
+        // A "project" key goes to the environments the issuer lists under that project (SEAL_PROJECTS); an environment in
+        // no project gets its own instead, so data sealed with it is never shared by accident.
+        const project = this.config.projects?.[row.env];
+        const scopeOf = (spec: SealKeySpec) => spec.scope === "project" && !project ? "env" : spec.scope;
+        const epoch = specs.some((spec) => scopeOf(spec) === "env") ? await this.sealEpoch(row.env) : 0;
         sealKeys = {};
         seals = {};
         for (const spec of specs) {
-          const env = spec.scope === "env" ? { name: row.env, epoch } : undefined;
+          const scope = scopeOf(spec);
+          const env = scope === "env" ? { name: row.env, epoch } : undefined;
+          const own = scope === "project" ? project : undefined;
           const previous = [];
           for (const old of spec.previous) {
-            if (Date.parse(old.until) > now) previous.push({ version: old.version, key: await sealKey(root, spec.name, { version: old.version, env }), until: old.until });
+            if (Date.parse(old.until) > now) previous.push({ version: old.version, key: await sealKey(root, spec.name, { version: old.version, env, project: own }), until: old.until });
           }
-          const key = await sealKey(root, spec.name, { version: spec.version, env });
+          const key = await sealKey(root, spec.name, { version: spec.version, env, project: own });
           sealKeys[spec.name] = key;
-          seals[spec.name] = { version: spec.version, scope: spec.scope, key, previous };
+          seals[spec.name] = { version: spec.version, scope, ...(own ? { project: own } : {}), key, previous };
         }
         parts.seal = {
           names: specs.map((spec) => spec.name),
-          keys: specs.map((spec) => ({ name: spec.name, version: spec.version, scope: spec.scope, previous: seals![spec.name].previous.map((old) => old.version) }))
+          keys: specs.map((spec) => ({ name: spec.name, version: spec.version, scope: seals![spec.name].scope, ...(seals![spec.name].project ? { project: seals![spec.name].project } : {}), previous: seals![spec.name].previous.map((old) => old.version) }))
         };
       } else parts.seal = "not_configured";
     }

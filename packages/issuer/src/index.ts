@@ -89,6 +89,7 @@ export interface Env {
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_ISSUER_TOKEN?: string;       // secret: "API Tokens Write", mints the manifest's Cloudflare token
   SEAL_ROOT_KEY?: string;                 // secret: derives the manifest's seal keys (at least 32 characters)
+  SEAL_PROJECTS?: unknown;                // { "<project>": ["<environment>", ...] }: who shares a "project" seal key
   TAILSCALE_API?: string;
   TAILSCALE_OAUTH_CLIENT_ID?: string;     // secret
   TAILSCALE_OAUTH_CLIENT_SECRET?: string; // secret
@@ -170,6 +171,31 @@ function mailerOf(env: Env): Mailer | null {
 function alertKinds(env: Env): readonly string[] | undefined {
   if (env.ALERT_EVENTS === undefined || env.ALERT_EVENTS === null) return undefined;
   return list(env.ALERT_EVENTS).filter((kind) => (ALERT_KINDS as readonly string[]).includes(kind));
+}
+
+// SEAL_PROJECTS: which environments share a project's "project" seal keys (manifest seal.keys scope "project"). By
+// environment, for the grant. An environment in two projects is a mistake that would let them read each other's data,
+// so the whole setting is refused (every "project" key falls back to the environment's own) rather than guessed.
+export function sealProjects(value: unknown): Record<string, string> {
+  if (value === undefined || value === null || value === "") return {};
+  let o = value;
+  if (typeof o === "string") {
+    try { o = JSON.parse(o); } catch { console.error("issuer: SEAL_PROJECTS is not JSON"); return {}; }
+  }
+  if (!o || typeof o !== "object" || Array.isArray(o)) { console.error("issuer: SEAL_PROJECTS must be an object"); return {}; }
+  const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+  const byEnv: Record<string, string> = {};
+  for (const [project, envs] of Object.entries(o as Record<string, unknown>)) {
+    if (!NAME.test(project) || !Array.isArray(envs) || envs.some((e) => typeof e !== "string" || !NAME.test(e))) {
+      console.error(`issuer: SEAL_PROJECTS.${project.slice(0, 63)} must be a lowercase name with a list of environment names`);
+      return {};
+    }
+    for (const e of envs as string[]) {
+      if (byEnv[e] && byEnv[e] !== project) { console.error(`issuer: SEAL_PROJECTS puts ${e} in two projects`); return {}; }
+      byEnv[e] = project;
+    }
+  }
+  return byEnv;
 }
 
 function ciRules(env: Env): CiRule[] {
@@ -300,6 +326,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
       ? { api: String(env.TAILSCALE_API || "https://api.tailscale.com").replace(/\/$/, ""), clientId: env.TAILSCALE_OAUTH_CLIENT_ID, clientSecret: env.TAILSCALE_OAUTH_CLIENT_SECRET }
       : null,
     sealRoot: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
+    projects: sealProjects(env.SEAL_PROJECTS),
     revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     mailer: mailerOf(env),
     push: async (note) => (await devicesFor(env)).push(note),
