@@ -25,7 +25,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "已失效",
    "s_failed": "失敗",
    "s_expired": "已過期",
-   "close": "關閉"
+   "close": "關閉",
+   "open_in_app": "在 Shipkey App 中開啟"
   },
   "errors": {
    "check_code_required": "請輸入工作階段顯示的核對碼。",
@@ -317,7 +318,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "失効",
    "s_failed": "失敗",
    "s_expired": "期限切れ",
-   "close": "閉じる"
+   "close": "閉じる",
+   "open_in_app": "Shipkey アプリで開く"
   },
   "errors": {
    "check_code_required": "セッションに表示されている確認コードを入力してください。",
@@ -609,7 +611,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "만료됨",
    "s_failed": "실패",
    "s_expired": "만료됨",
-   "close": "닫기"
+   "close": "닫기",
+   "open_in_app": "Shipkey 앱에서 열기"
   },
   "errors": {
    "check_code_required": "세션에 표시된 확인 코드를 입력하세요.",
@@ -901,7 +904,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "منتهي",
    "s_failed": "فشل",
    "s_expired": "منتهي الصلاحية",
-   "close": "إغلاق"
+   "close": "إغلاق",
+   "open_in_app": "افتح في تطبيق Shipkey"
   },
   "errors": {
    "check_code_required": "أدخل رمز التحقق المعروض في الجلسة.",
@@ -1193,7 +1197,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "মেয়াদোত্তীর্ণ",
    "s_failed": "ব্যর্থ",
    "s_expired": "মেয়াদ শেষ",
-   "close": "বন্ধ করুন"
+   "close": "বন্ধ করুন",
+   "open_in_app": "Shipkey অ্যাপে খুলুন"
   },
   "errors": {
    "check_code_required": "সেশনে দেখানো চেক কোডটি লিখুন।",
@@ -1485,7 +1490,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "verfallen",
    "s_failed": "fehlgeschlagen",
    "s_expired": "abgelaufen",
-   "close": "Schließen"
+   "close": "Schließen",
+   "open_in_app": "In der Shipkey-App öffnen"
   },
   "errors": {
    "check_code_required": "Gib den Check-Code ein, den die Session anzeigt.",
@@ -1777,7 +1783,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "caducado",
    "s_failed": "fallido",
    "s_expired": "expirado",
-   "close": "Cerrar"
+   "close": "Cerrar",
+   "open_in_app": "Abrir en la app de Shipkey"
   },
   "errors": {
    "check_code_required": "Escribe el código de verificación que muestra la sesión.",
@@ -2069,7 +2076,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "expiré",
    "s_failed": "échoué",
    "s_expired": "expiré",
-   "close": "Fermer"
+   "close": "Fermer",
+   "open_in_app": "Ouvrir dans l’app Shipkey"
   },
   "errors": {
    "check_code_required": "Saisissez le code de vérification affiché dans la session.",
@@ -2361,7 +2369,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "समाप्त",
    "s_failed": "विफल",
    "s_expired": "एक्सपायर",
-   "close": "बंद करें"
+   "close": "बंद करें",
+   "open_in_app": "Shipkey ऐप में खोलें"
   },
   "errors": {
    "check_code_required": "सेशन में दिखाया गया चेक कोड टाइप करें।",
@@ -2653,7 +2662,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "kedaluwarsa",
    "s_failed": "gagal",
    "s_expired": "kedaluwarsa",
-   "close": "Tutup"
+   "close": "Tutup",
+   "open_in_app": "Buka di aplikasi Shipkey"
   },
   "errors": {
    "check_code_required": "Masukkan kode verifikasi yang ditampilkan sesi.",
@@ -2945,7 +2955,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "scaduto",
    "s_failed": "fallito",
    "s_expired": "scaduto",
-   "close": "Chiudi"
+   "close": "Chiudi",
+   "open_in_app": "Apri nell’app Shipkey"
   },
   "errors": {
    "check_code_required": "Inserisci il codice di verifica mostrato nella sessione.",
@@ -3237,7 +3248,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "luput",
    "s_failed": "gagal",
    "s_expired": "tamat tempoh",
-   "close": "Tutup"
+   "close": "Tutup",
+   "open_in_app": "Buka dalam aplikasi Shipkey"
   },
   "errors": {
    "check_code_required": "Taipkan kod semak yang ditunjukkan dalam sesi.",
@@ -3529,7 +3541,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "verlopen",
    "s_failed": "mislukt",
    "s_expired": "verlopen",
-   "close": "Sluiten"
+   "close": "Sluiten",
+   "open_in_app": "Openen in de Shipkey-app"
   },
   "errors": {
    "check_code_required": "Voer de controlecode in die de sessie toont.",
@@ -3821,7 +3834,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "wygasły",
    "s_failed": "błąd",
    "s_expired": "przeterminowany",
-   "close": "Zamknij"
+   "close": "Zamknij",
+   "open_in_app": "Otwórz w aplikacji Shipkey"
   },
   "errors": {
    "check_code_required": "Wpisz kod kontrolny wyświetlany w sesji.",
@@ -4113,7 +4127,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "expirado",
    "s_failed": "falhou",
    "s_expired": "expirado",
-   "close": "Fechar"
+   "close": "Fechar",
+   "open_in_app": "Abrir no app Shipkey"
   },
   "errors": {
    "check_code_required": "Digite o código de verificação mostrado na sessão.",
@@ -4405,7 +4420,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "истёк",
    "s_failed": "ошибка",
    "s_expired": "истёк",
-   "close": "Закрыть"
+   "close": "Закрыть",
+   "open_in_app": "Открыть в приложении Shipkey"
   },
   "errors": {
    "check_code_required": "Введите код проверки, показанный в сессии.",
@@ -4697,7 +4713,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "förfallen",
    "s_failed": "misslyckad",
    "s_expired": "utgången",
-   "close": "Stäng"
+   "close": "Stäng",
+   "open_in_app": "Öppna i Shipkey-appen"
   },
   "errors": {
    "check_code_required": "Ange kontrollkoden som visas i sessionen.",
@@ -4989,7 +5006,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "หมดอายุ",
    "s_failed": "ล้มเหลว",
    "s_expired": "หมดอายุ",
-   "close": "ปิด"
+   "close": "ปิด",
+   "open_in_app": "เปิดในแอป Shipkey"
   },
   "errors": {
    "check_code_required": "กรุณาพิมพ์รหัสตรวจสอบที่แสดงในเซสชัน",
@@ -5281,7 +5299,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "geçersiz",
    "s_failed": "başarısız",
    "s_expired": "süresi doldu",
-   "close": "Kapat"
+   "close": "Kapat",
+   "open_in_app": "Shipkey uygulamasında aç"
   },
   "errors": {
    "check_code_required": "Oturumda gösterilen kontrol kodunu girin.",
@@ -5573,7 +5592,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "втрачено",
    "s_failed": "помилка",
    "s_expired": "прострочено",
-   "close": "Закрити"
+   "close": "Закрити",
+   "open_in_app": "Відкрити в застосунку Shipkey"
   },
   "errors": {
    "check_code_required": "Введіть код перевірки, який показує сесія.",
@@ -5865,7 +5885,8 @@ export const LOCALES: Record<string, Record<Namespace, Record<string, string>>> 
    "s_lapsed": "đã hết hạn",
    "s_failed": "thất bại",
    "s_expired": "đã hết hạn",
-   "close": "Đóng"
+   "close": "Đóng",
+   "open_in_app": "Mở trong ứng dụng Shipkey"
   },
   "errors": {
    "check_code_required": "Nhập mã kiểm tra hiển thị trong phiên.",

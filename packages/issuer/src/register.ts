@@ -29,7 +29,6 @@ ${pageHead("Approver passkey")}
 <body>
 <main>
 ${pageTop()}
-<p class="prompt">passkey create</p>
 <h1 data-i18n="title"></h1>
 <p class="lead"><span data-i18n="lead_1"></span> <code id="rp"></code> <span data-i18n="lead_2"></span></p>
 <div class="card">

@@ -1,7 +1,7 @@
 // The approval page: open the link from the notice (the check code is the URL fragment, never sent to the server
 // except in the lookup), read the plan, approve or reject with a passkey. "Tokens" lists product tokens, with revoke.
 
-import { i18nScript, PAGE_FOOTER, pageHead, pageTop } from "../../issuer/src/brand";
+import { i18nScript, PAGE_FOOTER, pageHead, pageTop, SHEET_HEAD } from "../../issuer/src/brand";
 
 export const TEXT = {
   en: {
@@ -66,6 +66,7 @@ export function approvalPage(options: { base: string; title: string }): string {
 <html lang="en">
 <head>
 ${pageHead("Product tokens")}
+<style>.sheet { background: var(--surface); border: 1px solid var(--line); border-radius: 24px; padding: 1.25rem; margin: 0 0 1rem; } .eyebrow { color: var(--muted); font-size: 13px; margin: 0 0 .25rem; }</style>
 </head>
 <body>
 <main>
@@ -78,7 +79,6 @@ ${pageTop()}
 
 <section id="approve">
   <div id="lookup">
-    <p class="prompt">provision --product</p>
     <h1 data-i18n="approve_title"></h1>
     <p class="lead" data-i18n="approve_lead"></p>
     <div class="card">
@@ -86,8 +86,9 @@ ${pageTop()}
     </div>
   </div>
 
-  <div id="request" class="card" hidden>
-    <div class="head-row"><span class="prompt" data-i18n="req_eyebrow"></span><span id="status" class="badge"></span></div>
+  <div id="request" class="sheet" hidden>
+    ${SHEET_HEAD}
+    <p class="eyebrow" id="eyebrow" data-i18n="req_eyebrow"></p>
     <p class="subject" id="product"></p>
     <dl class="kv" id="details"></dl>
     <div class="actions" id="buttons">
@@ -101,7 +102,6 @@ ${pageTop()}
 </section>
 
 <section id="list" hidden>
-  <p class="prompt">tokens --all</p>
   <h1 data-i18n="tokens_title"></h1>
   <p class="lead" data-i18n="tokens_lead"></p>
   <div class="card">
@@ -149,8 +149,8 @@ function chips(items) { const box = el("div", "chips"); for (const i of items) b
 function showPool(r) {
   const c = r.change;
   $("product").textContent = r.product;
-  $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
-  document.querySelector("#request .prompt").textContent = t("pool_eyebrow");
+  $("head-state").replaceChildren(badge(r.status));
+  $("eyebrow").textContent = t("pool_eyebrow");
   const rows = [[t("k_pool_change"), t("op_" + c.op)]];
   if (c.op === "add") {
     rows.push([t("k_pool_provider"), c.provider], [t("k_pool_origin"), t("origin_" + c.origin)]);
@@ -175,9 +175,9 @@ function showPool(r) {
 }
 function show(r) {
   if (r.kind === "pool") return showPool(r);
-  document.querySelector("#request .prompt").textContent = t("req_eyebrow");
+  $("eyebrow").textContent = t("req_eyebrow");
   $("product").textContent = r.product;
-  $("status").replaceWith(Object.assign(badge(r.status), { id: "status" }));
+  $("head-state").replaceChildren(badge(r.status));
   const tokenPart = r.providers.length > 0;
   const target = tokenPart ? el("span", "mono", r.worker + " → " + r.secretName) : null;
   const a = r.apple;

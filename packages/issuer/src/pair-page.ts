@@ -43,13 +43,12 @@ ${pageHead("Pair a device")}
 ${pageTop()}
 
 <section>
-  <p class="prompt">pair --device</p>
   <h1 data-i18n="title"></h1>
   <p class="lead" data-i18n="lead"></p>
   <p class="lead" id="how" data-i18n="how" hidden></p>
 
   <div id="request" class="card" hidden>
-    <div class="head-row"><span class="prompt" data-i18n="eyebrow"></span></div>
+    <p class="eyebrow" data-i18n="eyebrow"></p>
     <dl class="kv">
       <dt data-i18n="k_name"></dt><dd id="name"></dd>
       <dt data-i18n="k_key"></dt><dd id="finger" class="mono"></dd>

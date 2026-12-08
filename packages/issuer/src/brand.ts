@@ -48,6 +48,10 @@ main { max-width: 36rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
 .brand { display: flex; align-items: center; color: #fff; }
 .brand .lockup { height: 36px; width: auto; display: block; }
 .brand-line { margin: .5rem 0 1.5rem; }
+.open-app { display: flex; align-items: center; justify-content: center; gap: .5rem; margin: 0 0 1rem; padding: .7rem 1rem; border-radius: var(--control);
+  background: rgba(0,255,65,.1); border: 1px solid rgba(0,255,65,.35); color: var(--green); font-weight: 600; text-decoration: none; }
+.open-app[hidden] { display: none; }
+.open-app-ic { display: inline-flex; width: 18px; height: 18px; } .open-app-ic svg { width: 18px; height: 18px; }
 body:has(.sheet:not([hidden])) .brand-line { display: none; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 36px; margin: 0 0 1.25rem; }
 .sheet-head .badge { margin: 0; }
@@ -159,10 +163,14 @@ ${FAVICON}
 <style>${PAGE_CSS}</style>`;
 }
 
+// The app's mark in the "open in the app" button: a phone.
+const APP_GLYPH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>`;
+
 // No bar at the top: an approval sheet carries the wordmark in its own head (sheetHead), and a page with no sheet open
 // shows the wordmark alone above its title. The language switch (EN 中 日, as on shipkey.dev) sits in the footer.
 export function pageTop(): string {
   return `<div class="brand brand-line">${LOCKUP_SVG}</div>`
+    + `<a id="open-app" class="open-app" hidden><span class="open-app-ic" aria-hidden="true">${APP_GLYPH}</span><span data-i18n="open_in_app"></span></a>`
     + `<div id="toasts" class="toasts" role="status" aria-live="polite"></div>`;
 }
 
@@ -193,19 +201,19 @@ export const COMMON: Record<Lang, Dict> = {
     footer: "passkey-protected · nothing here is kept in your browser", copy: "Copy", copied: "Copied", revoke: "Revoke",
     look_up: "Look up", approve: "Approve", reject: "Reject", approve_passkey: "Approve with passkey", code_label: "Check code",
     s_issued: "issued", s_approved: "approved", s_pending: "pending", s_revoked: "revoked", s_rejected: "rejected", s_lapsed: "lapsed",
-    s_failed: "failed", s_expired: "expired", close: "Close"
+    s_failed: "failed", s_expired: "expired", close: "Close", open_in_app: "Open in the Shipkey app"
   },
   zh: {
     footer: "passkey 保护 · 浏览器里不保存任何东西", copy: "复制", copied: "已复制", revoke: "吊销",
     look_up: "查找", approve: "批准", reject: "拒绝", approve_passkey: "用 passkey 批准", code_label: "核对码",
     s_issued: "已签发", s_approved: "已批准", s_pending: "待批准", s_revoked: "已吊销", s_rejected: "已拒绝", s_lapsed: "已失效",
-    s_failed: "失败", s_expired: "已过期", close: "关闭"
+    s_failed: "失败", s_expired: "已过期", close: "关闭", open_in_app: "在 Shipkey App 中打开"
   },
   ja: {
     footer: "passkey で保護 · このブラウザには何も保存しません", copy: "コピー", copied: "コピーしました", revoke: "取り消す",
     look_up: "検索", approve: "承認", reject: "拒否", approve_passkey: "passkey で承認", code_label: "確認コード",
     s_issued: "発行済み", s_approved: "承認済み", s_pending: "承認待ち", s_revoked: "取り消し済み", s_rejected: "拒否済み", s_lapsed: "失効",
-    s_failed: "失敗", s_expired: "期限切れ", close: "閉じる"
+    s_failed: "失敗", s_expired: "期限切れ", close: "閉じる", open_in_app: "Shipkey アプリで開く"
   }
 };
 
@@ -305,6 +313,12 @@ const langListeners = [];
   applyI18n(); for (const f of langListeners) f();
 }; }
 applyI18n();
+// On an iPhone or iPad, an approval link also offers the app: Gmail's and other apps' own browsers never hand a link
+// to the app by themselves. The app takes shipkey://open?link=<this page's address> and reads the request itself.
+{ const a = document.getElementById("open-app");
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const show = () => { if (!a) return; const on = ios && /^#[A-Za-z0-9-]{8,}$/.test(location.hash) && !/\\/(provision|pair)(\\/|$)/.test(location.pathname); a.hidden = !on; if (on) a.href = "shipkey://open?link=" + encodeURIComponent(location.href); };
+  show(); addEventListener("hashchange", show); }
 // An error from the issuer, in the page's language: its code if this page knows it, else its own message.
 function apiError(statusCode, data) {
   const code = data && data.error;
