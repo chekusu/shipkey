@@ -239,6 +239,12 @@ export class Vault {
 
   /** POST /app/vault: the state, for a paired device. `text` is the body exactly as it was sent. */
   async forDevice(request: Request, text: string) {
+    await this.authenticateDevice(request, text);
+    return this.state();
+  }
+
+  /** Refuses a request not signed by one of the issuer's paired devices. `text` is the body exactly as it was sent. */
+  async authenticateDevice(request: Request, text: string) {
     if (!this.config.devices) throw new HttpError(503, "devices_not_configured", "This provisioner cannot see the issuer's paired devices");
     const devices = new Devices({ db: this.config.devices, approvers: [], rpId: this.config.rpId, origin: this.config.origin, apps: [], now: this.now });
     try {
@@ -247,7 +253,6 @@ export class Vault {
       if (err instanceof IssuerHttpError) throw new HttpError(err.status, err.code, err.message);
       throw err;
     }
-    return this.state();
   }
 
   // ---- passkey ----

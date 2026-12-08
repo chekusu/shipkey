@@ -160,6 +160,7 @@ service account's token and a mapping: this field of that item is that secret of
 
 | Endpoint | Authorised by | Does |
 |---|---|---|
+| `POST /app/requests` | a paired device's signature (as the issuer's `/app/inbox`) | the product token requests waiting for the owner, newest first: `{requests: [{code, approveUrl, request}]}`. The app reads one with `/approvals/find` and decides it with a passkey through `/actions/options` and `/actions/act`, as the page does |
 | `POST /app/vault` | a paired device's signature (as the issuer's `/app/inbox`) | the state: the configuration key, the keys the gateway holds, the connection, the plans |
 | `POST /vault/connect[/options]` | an approver's passkey | connects a vault, or changes its mapping |
 | `POST /vault/disconnect[/options]` | an approver's passkey | forgets the token, stops the sync |

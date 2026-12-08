@@ -3,6 +3,9 @@ import worker, { type Env } from "../src/index";
 import { verifyGrantToken, signGrantToken } from "../../gateway/src/token";
 import { b64urlEncode } from "../../issuer/src/crypto";
 import { ed25519Pkcs8, passkey, type Passkey, sqliteD1 } from "./helpers";
+import { sha256b64 } from "../../issuer/src/crypto";
+import { deviceId } from "../../issuer/src/devices";
+import { rawToDer, sqliteD1 as issuerD1 } from "../../issuer/test/helpers";
 
 const ORIGIN = "https://keys.test";
 let db: ReturnType<typeof sqliteD1>;
@@ -260,5 +263,40 @@ describe("provisioner", () => {
     expect(page.status).toBe(200);
     expect(page.data).toContain("Product tokens");
     expect((await worker.fetch(new Request(`${ORIGIN}/grants`), env())).status).toBe(404);
+  });
+});
+
+describe("a paired device's inbox", () => {
+  // A device the issuer paired, and its signature over a request (the app's request signing, as in vault.test.ts).
+  async function pairedDevice(issuerDb: ReturnType<typeof issuerD1>) {
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const publicKey = b64urlEncode(new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey)));
+    const id = await deviceId(publicKey);
+    issuerDb.sqlite.query("INSERT INTO devices (id, name, public_key, paired_by, created_at) VALUES (?, 'Test iPhone', ?, 'owner', 1)").run(id, publicKey);
+    return async (path: string, text: string) => {
+      const time = String(Date.now());
+      const message = `shipkey-app:v1\nPOST\n/provision${path}\n${time}\n${await sha256b64(text)}`;
+      const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, new TextEncoder().encode(message)));
+      return { "x-shipkey-device": id, "x-shipkey-time": time, "x-shipkey-signature": b64urlEncode(rawToDer(raw)) };
+    };
+  }
+  const inbox = async (issuerDb: ReturnType<typeof issuerD1>, headers: Record<string, string>) => {
+    const res = await worker.fetch(new Request(`${ORIGIN}/provision/app/requests`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: "{}" }),
+      env({ ISSUER_DB: issuerDb }));
+    return { status: res.status, data: (await res.json()) as any };
+  };
+
+  test("lists the waiting requests, with their check codes, for a paired device only", async () => {
+    const issuerDb = issuerD1();
+    const sign = await pairedDevice(issuerDb);
+    const first = await ask({ worker: "acme-app-one" });
+    const second = await ask({ worker: "acme-app-two" });
+    await decide("reject", { code: first.data.code });
+    const res = await inbox(issuerDb, await sign("/app/requests", "{}"));
+    expect(res.status).toBe(200);
+    expect(res.data.requests.map((r: any) => r.code)).toEqual([second.data.code]);
+    expect(res.data.requests[0]).toMatchObject({ approveUrl: second.data.approveUrl, request: { product: "acme-app", worker: "acme-app-two", status: "pending" } });
+    expect((await inbox(issuerDb, {})).data.error).toBe("device_unauthorized");
+    expect((await inbox(issuerDb, await sign("/app/vault", "{}"))).data.error).toBe("device_unauthorized");
   });
 });
