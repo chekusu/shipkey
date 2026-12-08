@@ -35,6 +35,7 @@ import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from 
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type PermissionItem, permissionItems } from "./permissions";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
+import { ACCESS_PREFIX, accessToken, readAccessToken } from "./wag";
 
 export class HttpError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -74,6 +75,9 @@ export interface IssuerConfig {
   revoked?: RevokedPublisher | null;    // the store the gateway also reads revoked ids from (revoked-store.ts)
   fetchImpl?: typeof fetch;
   now?: () => number;
+  // Workload Authorization Grants (wag.ts): the access tokens' secret and the resources they are for. Unset: an
+  // access token is never accepted.
+  wag?: { secret: string; api: string; mcp: string } | null;
 }
 
 // One name's seal keys in a grant: the current one seals and opens, the previous ones only open.
@@ -195,7 +199,8 @@ export function grantToken(request: Request): string {
   const header = request.headers.get("x-cloud-grant-token");
   if (header) return header;
   const auth = request.headers.get("authorization") ?? "";
-  return auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  // A WAG access token (wag.ts) is an agent's identity, not a grant token.
+  return auth.startsWith("Bearer ") && !auth.startsWith(`Bearer ${ACCESS_PREFIX}`) ? auth.slice(7) : "";
 }
 
 export class Issuer {
@@ -432,6 +437,24 @@ export class Issuer {
   }
 
   // Uses up an enrolment code: null when it is unknown, used or expired. `profile` is the one it was made for, if any.
+  // The agent a WAG access token names (wag.ts), for the resource this request is made to: the MCP server for
+  // {base}/mcp, the API for everything else. Null without one; a token that does not verify is refused, so the agent's
+  // platform fetches a new one (401 invalid_token).
+  // The account label: the one asked with, else, for an agent, the platform that vouches for it.
+  private accountOf(value: unknown, wag: { registration: string } | null): string | null {
+    return accountLabel(value) ?? (wag ? accountLabel(`wag-${wag.registration}`) : null);
+  }
+
+  async wagCaller(request: Request): Promise<{ env: string; registration: string; nickname: string | null } | null> {
+    const token = accessToken(request);
+    if (!token) return null;
+    const wag = this.config.wag;
+    const audience = wag ? (new URL(request.url).pathname.endsWith("/mcp") ? wag.mcp : wag.api) : "";
+    const claims = wag ? await readAccessToken(wag.secret, token, audience, this.now()) : null;
+    if (!claims) throw new HttpError(401, "invalid_token", "This access token is invalid or expired; exchange a new workload authorization grant at /oauth/token");
+    return { env: claims.env, registration: claims.reg, nickname: claims.nick ?? null };
+  }
+
   private async takeEnrollCode(code: string, grantId: string): Promise<{ profile: string | null } | null> {
     const now = this.now();
     return this.db.prepare(
@@ -455,23 +478,26 @@ export class Issuer {
   }
 
   async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown; why?: unknown; account?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
-    const requestedEnv = normalizeEnvName(body?.env);
-    const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200);
+    const presentedKey = request.headers.get("x-cloud-env-key") ?? "";
+    const keyRow = await this.envForKey(presentedKey);
+    // An agent with a workload authorization grant is its own environment, whatever name it asks for.
+    const wag = keyRow ? null : await this.wagCaller(request);
+    const requestedEnv = wag ? wag.env : normalizeEnvName(body?.env);
+    const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200) || (wag?.nickname ? `agent: ${wag.nickname}` : "");
     const why = whyText(body?.why);
-    const account = accountLabel(body?.account);
     const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
     if (asked !== null && !(PROFILE_NAME.test(asked) && (this.config.profiles?.() ?? []).includes(asked))) {
       throw new HttpError(400, "unknown_profile", "The grant manifest has no such profile");
     }
-    const presentedKey = request.headers.get("x-cloud-env-key") ?? "";
     // The environment key names the environment, not the name asked for. Without one (and without a current grant
-    // token of this very environment) the request is anonymous: a new environment, or anyone on the internet. A name
-    // another environment holds is then changed to a free one.
-    const keyRow = await this.envForKey(presentedKey);
+    // token of this very environment, or a WAG access token) the request is anonymous: a new environment, or anyone on
+    // the internet. A name another environment holds is then changed to a free one.
     const keyEnv = keyRow?.env ?? null;
+    const wagEnv = wag?.env ?? null;
+    const wagRow = wagEnv ? await this.db.prepare("SELECT profile FROM env_keys WHERE env = ?").bind(wagEnv).first<{ profile: string }>() : null;
     const token = keyEnv ? "" : grantToken(request);
     const tokenGrant = token ? await this.grantFor(token) : null;
-    const anonymous = !keyEnv && tokenGrant?.env !== requestedEnv;
+    const anonymous = !keyEnv && !wagEnv && tokenGrant?.env !== requestedEnv;
     // A capability (manifest.ts): a grant of its own next to the environment's, asked for by an environment that is
     // already known: its key, or a live grant token of it. Never by a stranger, so a capability never names a new one.
     const capName = body?.capability === undefined || body?.capability === null || body?.capability === "" ? null : String(body.capability);
@@ -484,7 +510,7 @@ export class Issuer {
       if (anonymous) throw new HttpError(403, "capability_needs_grant", "Ask for a capability with this environment's key or a live grant token of it");
       capMode = this.config.capability?.(capName).mode ?? "once";
     }
-    const env = keyEnv ?? (anonymous ? await this.freeEnvName(requestedEnv) : requestedEnv);
+    const env = keyEnv ?? wagEnv ?? (anonymous ? await this.freeEnvName(requestedEnv) : requestedEnv);
     // The standing capabilities the session would like, ticked for it on the approval page. They grant nothing here.
     const wanted = capName === null ? this.standingList(body?.capabilities) : [];
     const id = `cg-${randomHex(10)}`;
@@ -505,7 +531,7 @@ export class Issuer {
     // The profile: the one asked for, else the one this environment was approved for, else the manifest itself. An
     // environment approved for one profile that asks for another waits for a new approval.
     const profile = capName !== null ? CAP_PREFIX + capName
-      : asked ?? enrolled?.profile ?? keyRow?.profile ?? (!anonymous && tokenGrant && !tokenGrant.profile.startsWith(CAP_PREFIX) ? tokenGrant.profile : "") ?? "";
+      : asked ?? enrolled?.profile ?? keyRow?.profile ?? wagRow?.profile ?? (!anonymous && tokenGrant && !tokenGrant.profile.startsWith(CAP_PREFIX) ? tokenGrant.profile : "") ?? "";
     const manifest = this.manifest(profile);
     const hash = await manifestHash(manifest, profile);
     const now = this.now();
@@ -514,6 +540,7 @@ export class Issuer {
     const claimHash = await sha256b64(claim);
     const from = (request.headers.get("cf-connecting-ip") ?? "").slice(0, 80);
     const requested = env !== requestedEnv ? requestedEnv : null;
+    const account = this.accountOf(body?.account, wag);
     const done = async () => ({ grant: this.requesterView(await this.row(id)), claim });
     await this.lapse();
 
@@ -547,6 +574,18 @@ export class Issuer {
          SELECT ?, ?, ?, ?, 'approved', 0, ?, ?, ?, ?, ?, 'presented', 'env-key', k.approved_by, ?, k.renew_until, k.profile
          FROM env_keys k WHERE k.env = ? AND k.key_hash = ? AND k.manifest_hash = ? AND k.profile = ? AND k.renew_until > ? AND ${liveLimit}`
       ).bind(id, env, requested, note, hash, claimHash, code, from, now, now, env, await sha256b64(presentedKey), hash, profile, now, env, now, this.maxLiveGrants).run();
+      if (meta.changes === 1) return done();
+      await tooManyLive();
+    }
+    // An agent with a workload authorization grant: like the environment key, inside the approved window, same
+    // manifest. Its platform vouches for who it is; the owner's approval of that environment is what grants.
+    if (wagEnv && capName === null) {
+      const { meta } = await this.db.prepare(
+        `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
+           env_key, renewed_from, approved_by, approved_at, renew_until, profile, account)
+         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, 'wag', 'wag', k.approved_by, ?, k.renew_until, k.profile, ?
+         FROM env_keys k WHERE k.env = ? AND k.manifest_hash = ? AND k.profile = ? AND k.renew_until > ? AND ${liveLimit}`
+      ).bind(id, env, note, hash, claimHash, code, from, now, now, account, env, hash, profile, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
       await tooManyLive();
     }
@@ -603,7 +642,7 @@ export class Issuer {
     await this.db.prepare(
       `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account)
        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, keyEnv && capName === null ? "presented" : null, profile, enrolled ? 1 : 0,
+    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv ? "wag" : null, profile, enrolled ? 1 : 0,
       wanted.length ? JSON.stringify(wanted) : null, why, account).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
@@ -611,7 +650,8 @@ export class Issuer {
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from, why, account, ...this.capabilityNotice(capName), items: this.noticeItems(profile),
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
-        : enrolled ? ENROLLED_REASON : keyEnv ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
+        : enrolled ? ENROLLED_REASON : keyEnv || wagRow ? "its approval window is over or the manifest changed"
+        : wagEnv ? `it is a new agent, vouched for by ${wag!.registration} with a workload authorization grant` : "its grant cannot be renewed without a new approval"
     }, this.config.approveUrl ?? null, this.fetchImpl);
     // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
     if (this.config.push && !notified.startsWith("not_sent")) {
@@ -619,7 +659,7 @@ export class Issuer {
       if (pushed === "sent" && notified !== "sent") notified = "pushed";
     }
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
-    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, enrolled: Boolean(enrolled), profile, notified }));
+    console.log(JSON.stringify({ event: "grant_requested", grant: id, env, anonymous, enrolled: Boolean(enrolled), wag: wag?.registration ?? null, profile, notified }));
     return done();
   }
 
@@ -957,9 +997,14 @@ export class Issuer {
   }
 
   // The environment a request proves (mcp.ts): its key, or a live grant token of it. Null for anyone else.
-  async caller(request: Request): Promise<{ env: string; via: "env-key" | "grant-token"; profile: string } | null> {
+  async caller(request: Request): Promise<{ env: string; via: "env-key" | "grant-token" | "wag"; profile: string } | null> {
     const key = await this.envForKey(request.headers.get("x-cloud-env-key") ?? "");
     if (key) return { env: key.env, via: "env-key", profile: key.profile };
+    const agent = await this.wagCaller(request);
+    if (agent) {
+      const row = await this.db.prepare("SELECT profile FROM env_keys WHERE env = ?").bind(agent.env).first<{ profile: string }>();
+      return { env: agent.env, via: "wag", profile: row?.profile ?? "" };
+    }
     const grant = await this.grantFor(grantToken(request));
     if (grant) return { env: grant.env, via: "grant-token", profile: grant.profile.startsWith(CAP_PREFIX) ? "" : grant.profile };
     return null;
@@ -969,7 +1014,7 @@ export class Issuer {
   // renews without the owner, its standing capabilities, its live grants and what of it waits. No secret, no check code.
   async environment(request: Request) {
     const caller = await this.caller(request);
-    if (!caller) throw new HttpError(401, "environment_unknown", "Send this environment's key (x-cloud-env-key) or a live grant token of it");
+    if (!caller) throw new HttpError(401, "environment_unknown", "Send this environment's key (x-cloud-env-key), a live grant token of it, or a WAG access token");
     await this.lapse();
     const now = this.now();
     const key = await this.db.prepare("SELECT renew_until, manifest_hash, profile, approved_at FROM env_keys WHERE env = ?")
@@ -1108,11 +1153,13 @@ export class Issuer {
     const renewUntil = now + manifest.renewDays * DAY;
     // The environment key: kept when the request came with the current one, otherwise a new one, shown once here.
     const existing = await this.db.prepare("SELECT key_hash FROM env_keys WHERE env = ?").bind(row.env).first<{ key_hash: string }>();
-    const envKey = row.env_key === "presented" && existing ? null : `cek_${randomB64(32)}`;
-    const keyHash = envKey ? await sha256b64(envKey) : existing!.key_hash;
+    // An agent with a workload authorization grant proves itself with its platform's grant: it gets no key (one that
+    // nobody holds is stored, so the environment has its approval window like any other).
+    const envKey = (row.env_key === "presented" || row.env_key === "wag") && existing ? null : row.env_key === "wag" ? null : `cek_${randomB64(32)}`;
+    const keyHash = envKey ? await sha256b64(envKey) : existing?.key_hash ?? await sha256b64(randomB64(32));
     const [updated] = await this.db.batch([
       this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ? WHERE id = ? AND status = 'pending'")
-        .bind(by, now, renewUntil, envKey ? "issued" : "presented", row.id),
+        .bind(by, now, renewUntil, envKey ? "issued" : row.env_key === "wag" ? "wag" : "presented", row.id),
       this.db.prepare(
         `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at, profile)
          SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
@@ -1452,6 +1499,7 @@ export class Issuer {
     await this.lapse();
     await this.db.prepare("DELETE FROM challenges WHERE expires_at <= ?").bind(this.now()).run();
     await this.db.prepare("DELETE FROM alerts WHERE sent_at <= ?").bind(this.now() - 7 * DAY).run();
+    await this.db.prepare("DELETE FROM wag_assertions WHERE expires_at <= ?").bind(this.now()).run();
     const cf = await this.deleteMinted("status = 'revoked' OR expires_at <= ?", [this.now()]);
     const ts = await this.deleteTailscaleKeys("status = 'revoked' AND expires_at > ?", [this.now()]);
     await this.reconcile();

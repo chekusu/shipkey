@@ -26,6 +26,8 @@
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
 //   POST {base}/mcp                             a remote MCP server: ask, explain, wait, check; never a credential (mcp.ts)
+//   POST {base}/oauth/token                     a workload authorization grant -> an access token naming the agent (wag.ts)
+//   GET  /.well-known/oauth-authorization-server{base}, /.well-known/oauth-protected-resource{base}[/mcp]   (wag.ts)
 
 import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
@@ -46,6 +48,7 @@ import { registerPage } from "./register";
 import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
 import { parseApprovers } from "./webauthn";
+import { parseWagIssuers, type WagRegistration, WagError, WagServer } from "./wag";
 
 export interface Env {
   DB: D1Database;
@@ -95,6 +98,8 @@ export interface Env {
   NOTIFY_LOCALE?: string;                 // "zh" for notices in Chinese (default English)
   NOTIFY_ASSETS_URL?: string;             // where the mails' icons are served (default https://shipkey.dev/brand/mail)
   NOTIFY_EMAIL_TOKEN?: string;            // secret: may send email for NOTIFY_FROM's domain
+  WAG_ISSUERS?: unknown;                  // the agent platforms whose workload authorization grants are accepted (wag.ts)
+  MCP_AUTH?: string;                      // "required": /mcp answers 401 to a request that proves no identity (default optional)
   [binding: string]: unknown;
 }
 
@@ -242,9 +247,32 @@ export async function ciFor(env: Env): Promise<Ci> {
   });
 }
 
+function wagRegistrations(env: Env): WagRegistration[] {
+  try {
+    return parseWagIssuers(env.WAG_ISSUERS);
+  } catch (err) {
+    console.error(`issuer: ${(err as Error).message}`);
+    throw new HttpError(503, "wag_issuers_invalid", "WAG_ISSUERS is misconfigured");
+  }
+}
+
+// The authorization server's issuer identifier: where this issuer's API is, {origin}{base}.
+function apiUrl(env: Env): string {
+  return `${env.RP_ORIGIN || `https://${env.RP_ID}`}${String(env.BASE_PATH || "").replace(/\/$/, "")}`;
+}
+
+export function wagFor(env: Env): WagServer | null {
+  const registrations = wagRegistrations(env);
+  if (!registrations.length) return null;
+  return new WagServer({ db: env.DB, registrations, issuer: apiUrl(env), secret: env.GRANT_SIGNING_KEY || null });
+}
+
 export async function issuerFor(env: Env): Promise<Issuer> {
   const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
+  let wagOn = false;
+  try { wagOn = parseWagIssuers(env.WAG_ISSUERS).length > 0; } catch { /* refused at the token endpoint */ }
   return new Issuer({
+    wag: wagOn && env.GRANT_SIGNING_KEY ? { secret: env.GRANT_SIGNING_KEY, api: apiUrl(env), mcp: `${apiUrl(env)}/mcp` } : null,
     db: env.DB,
     manifest: (profile) => profileManifest(env.GRANT_MANIFEST, profile),
     profiles: () => profileNames(env.GRANT_MANIFEST),
@@ -339,6 +367,7 @@ function decode(segment: string): string {
 }
 
 function wellKnown(pathname: string, base: string, env: Env): Response {
+  if (pathname.startsWith("/.well-known/oauth-")) return oauthWellKnown(pathname, base, env);
   let apps: string[];
   let paths: string[];
   try {
@@ -349,6 +378,25 @@ function wellKnown(pathname: string, base: string, env: Env): Response {
     console.error(`issuer: ${(err as Error).message}`);
     return json(503, { error: "app_configuration_invalid" });
   }
+  return appWellKnown(pathname, base, env, apps, paths);
+}
+
+function oauthWellKnown(pathname: string, base: string, env: Env): Response {
+  const oauth = pathname.match(/^\/\.well-known\/(oauth-authorization-server|oauth-protected-resource)(\/.*)?$/);
+  if (oauth) {
+    // RFC 8414 and RFC 9728 put the path of the issuer or resource after the well-known name.
+    const wag = wagFor(env);
+    const rest = oauth[2] ?? "";
+    const cache = { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" };
+    if (!wag) return json(404, { error: "not_found" });
+    if (oauth[1] === "oauth-authorization-server" && rest === base) return json(200, wag.metadata(), cache);
+    if (oauth[1] === "oauth-protected-resource" && rest === base) return json(200, wag.resourceMetadata("api"), cache);
+    if (oauth[1] === "oauth-protected-resource" && rest === `${base}/mcp`) return json(200, wag.resourceMetadata("mcp"), cache);
+  }
+  return json(404, { error: "not_found" });
+}
+
+function appWellKnown(pathname: string, base: string, env: Env, apps: string[], paths: string[]): Response {
   if (pathname === "/.well-known/apple-app-site-association") {
     if (!apps.length) return json(404, { error: "not_found" });
     return json(200, appSiteAssociation(apps, paths), { "cache-control": "public, max-age=300" });
@@ -419,10 +467,41 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     return json(404, { error: "not_found" });
   }
+  if (path === "/oauth/token") {
+    if (method !== "POST") return json(405, { error: "method_not_allowed" }, { allow: "POST" });
+    if (await limited(env, request, "oauth")) return json(429, { error: "slow_down", error_description: "Too many token requests" }, { "retry-after": "10" });
+    const wag = wagFor(env);
+    if (!wag) return json(400, { error: "unsupported_grant_type", error_description: "This issuer accepts no workload authorization grants (WAG_ISSUERS is empty)" });
+    const text = await request.text();
+    if (text.length > MAX_BODY) return json(413, { error: "invalid_request", error_description: "Request body is too large" });
+    try {
+      return json(200, await wag.token(new URLSearchParams(text)), { pragma: "no-cache" });
+    } catch (err) {
+      if (!(err instanceof WagError)) throw err;
+      // Who must act (WAG 7): the description says the owner or the platform. Logged, since Claude never shows it.
+      console.log(JSON.stringify({ event: "wag_refused", error: err.code, reason: err.message }));
+      return json(err.status, { error: err.code, error_description: err.message }, err.status === 503 ? { "retry-after": "30" } : {});
+    }
+  }
+
   const issuer = await issuerFor(env);
 
   if (path === "/mcp") {
     if (method === "POST" && await limited(env, request, "mcp")) return json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Rate limited" } });
+    // An agent with a workload authorization grant sends its access token; a stale one is answered 401, so its
+    // platform exchanges a new grant. With MCP_AUTH=required, a request that proves nothing is sent to the
+    // authorization server's metadata (MCP authorization) instead of being served as a stranger.
+    const challenge = `Bearer resource_metadata="${new URL(request.url).origin}/.well-known/oauth-protected-resource${base}/mcp"`;
+    if (method === "POST") {
+      try {
+        await issuer.wagCaller(request);
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "invalid_token") return json(401, { error: "invalid_token" }, { "www-authenticate": `${challenge}, error="invalid_token"` });
+        throw err;
+      }
+      const proves = request.headers.get("authorization") || request.headers.get("x-cloud-env-key") || request.headers.get("x-cloud-grant-token") || request.headers.get("x-cloud-wag-token");
+      if (env.MCP_AUTH === "required" && !proves && wagFor(env)) return json(401, { error: "unauthorized" }, { "www-authenticate": challenge });
+    }
     let apps: string[] = [];
     try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
     let deployApprovals = false;
@@ -566,7 +645,9 @@ export default {
     try {
       return await route(request, env);
     } catch (err) {
-      if (err instanceof HttpError) return json(err.status, { error: err.code, message: err.message });
+      if (err instanceof HttpError) {
+        return json(err.status, { error: err.code, message: err.message }, err.code === "invalid_token" ? { "www-authenticate": 'Bearer error="invalid_token"' } : {});
+      }
       console.error(`issuer: ${(err as Error).stack || err}`);
       return json(500, { error: "internal_error" });
     }
