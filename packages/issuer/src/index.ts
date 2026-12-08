@@ -35,7 +35,7 @@ import { Devices } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
-import { handleMcp } from "./mcp";
+import { handleMcp, mcpRequest } from "./mcp";
 import type { D1Database } from "./db";
 import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
 import { capabilityInfo, capabilityNames, profileManifest, profileNames } from "./manifest";
@@ -496,7 +496,7 @@ async function route(request: Request, env: Env): Promise<Response> {
       let proven = false;
       try {
         // The identity itself, not just a header: an unknown key or a dead grant token proves nothing.
-        proven = Boolean(await issuer.caller(request));
+        proven = Boolean(await issuer.caller(mcpRequest(new Request(request.url, { headers: request.headers }))));
       } catch (err) {
         if (err instanceof HttpError && err.code === "invalid_token") return json(401, { error: "invalid_token" }, { "www-authenticate": `${challenge}, error="invalid_token"` });
         throw err;

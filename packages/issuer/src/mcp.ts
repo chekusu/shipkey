@@ -322,7 +322,11 @@ async function callTool(ctx: McpContext, request: Request, name: string, input: 
 }
 
 export function handleMcp(request: Request, ctx: McpContext, read: (request: Request) => Promise<any>): Promise<Response> {
-  // Codex plugins can send a secret only as a bearer token: an environment key there is taken for x-cloud-env-key.
+  return serveMcp(mcpRequest(request), { origin: ctx.origin, instructions: INSTRUCTIONS, call: (req, name, input) => callTool(ctx, req, name, input) }, read);
+}
+
+// Codex plugins can send a secret only as a bearer token: an environment key there is taken for x-cloud-env-key.
+export function mcpRequest(request: Request): Request {
   const bearer = (request.headers.get("authorization") ?? "").match(/^Bearer (cek_[A-Za-z0-9_-]{20,})$/)?.[1];
   if (bearer && !request.headers.get("x-cloud-env-key")) {
     const headers = new Headers(request.headers);
@@ -330,5 +334,5 @@ export function handleMcp(request: Request, ctx: McpContext, read: (request: Req
     headers.delete("authorization");
     request = new Request(request, { headers });
   }
-  return serveMcp(request, { origin: ctx.origin, instructions: INSTRUCTIONS, call: (req, name, input) => callTool(ctx, req, name, input) }, read);
+  return request;
 }
