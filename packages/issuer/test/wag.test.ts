@@ -251,7 +251,19 @@ describe("an agent's identity", () => {
     expect(stale.status).toBe(401);
     expect(stale.headers.get("www-authenticate")).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/cloud/mcp"`);
 
+    // The documented header works through the tools too (forwarded to the request they make).
+    const viaHeader = await rpc({ "x-cloud-wag-token": access });
+    expect(viaHeader.data.result.structuredContent.env).toBe(asked.data.result.structuredContent.env);
+
     expect((await rpc({})).status).toBe(200);
+    // A header that proves nothing is no identity.
+    expect((await rpc({ authorization: "Bearer garbage" }, { MCP_AUTH: "required" })).status).toBe(401);
+    expect((await rpc({ "x-cloud-env-key": "cek_unknown_unknown_unknown" }, { MCP_AUTH: "required" })).status).toBe(401);
+    expect((await rpc({ authorization: `Bearer ${access}` }, { MCP_AUTH: "required" })).status).toBe(200);
+    // An approved environment's key as a bearer token (Codex plugins) still proves it.
+    const asked2 = await call("POST", "/cloud/grants", { body: { env: "codex-cloud" } });
+    const done = await approve(asked2.data.id, asked2.data.code);
+    expect((await rpc({ authorization: `Bearer ${done.data.envKeyValue}` }, { MCP_AUTH: "required" })).status).toBe(200);
     const required = await rpc({}, { MCP_AUTH: "required" });
     expect(required.status).toBe(401);
     expect(required.headers.get("www-authenticate")).toContain("resource_metadata=");
