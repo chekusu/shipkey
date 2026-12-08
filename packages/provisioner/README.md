@@ -58,6 +58,12 @@ POST /provision/requests
    TestFlight upload on every merge on. A missing route or token waits. `repo` is `owner/name` on GitHub, or the
    repository's URL on Chekusu's Forgejo (`https://git.chekusu.com/chekusu/app`, or `forgejo:chekusu/app`): Hayabuild
    already reaches that server with its own bot, so no one connects it or pastes a token, and the plan needs no other step.
+5. Sign-in with Chekusu accounts: the app is registered with the unified Clerk instance (its bundle ID under the team's
+   App ID prefix, the `hayabuild.teamId` or `APPLE_TEAM_ID`) and `<bundleId>://callback` is allowlisted for SSO.
+   Without both, Clerk's iOS SDK cannot sign in. Clerk has that only in its Platform API, which this Worker holds no key
+   for, so it is the asker's step, like the app record: the approval page and mail show it as part of the plan, and
+   `GET /requests/<id>` names it in `apple.clerk` (`bundleId`, `appIdPrefix`, `redirectUrl`, `how`). The asker does it
+   with the Clerk connector (`create_ios_application`, `create_redirect_url`) right after the approval.
 
 Every step looks first and only adds what is missing. What waits is tried again on every cron run (30 minutes) for
 14 days; the owner gets a mail when it is done or gives up. The block is part of the approved plan (and of the passkey

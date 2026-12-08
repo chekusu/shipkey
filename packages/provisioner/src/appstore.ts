@@ -86,6 +86,14 @@ export interface AscKey { keyId: string; issuerId: string; privateKey: string }
 export interface Hayabuild { api: string; token: string; userId: string; ascKey: string }
 
 export type StepResult = "added" | "present" | "waiting" | "skipped" | `error: ${string}`;
+// Native sign-in with Chekusu accounts (the unified Clerk instance) needs the app registered there: its bundle ID under
+// the team's App ID prefix, and <bundleId>://callback allowlisted for SSO. Clerk has that only in its Platform API, which
+// this Worker holds no key for, so the approved plan names it and the asker does it with the Clerk connector
+// (create_ios_application, create_redirect_url), the same way it creates the App Store record.
+export interface ClerkNative { bundleId: string; appIdPrefix: string | null; redirectUrl: string }
+export const clerkNative = (spec: AppleSpec, teamId?: string): ClerkNative =>
+  ({ bundleId: spec.bundleId, appIdPrefix: spec.hayabuild?.teamId ?? teamId ?? null, redirectUrl: `${spec.bundleId}://callback` });
+
 export interface Steps { bundleId: StepResult; app: StepResult; group: StepResult; testers: StepResult; hayabuild: StepResult }
 export interface RunResult { state: "done" | "waiting"; steps: Steps; appId: string | null }
 
