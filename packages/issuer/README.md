@@ -75,6 +75,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /app/unpair` | Signed by a paired device: forget it. |
 | `GET /.well-known/shipkey.json` | At the domain's root: what this deployment is (name, relying party, origin, where the API is), for an app that pairs with it. |
 | `GET /healthz` | Says the issuer is up. |
+| `POST /oauth/token` | A [workload authorization grant](#workload-authorization-grant) (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `assertion`, `resource`) → an access token naming the agent, for 5 minutes. |
+| `GET /.well-known/oauth-authorization-server{base}`, `GET /.well-known/oauth-protected-resource{base}[/mcp]` | At the domain's root, with `WAG_ISSUERS` set: the authorization server's metadata (RFC 8414, with the WAG grant profile) and the API's and MCP server's (RFC 9728). |
 | `POST /mcp` | A remote MCP server (Streamable HTTP, stateless): the agent's requests as tools. It never hands out a credential ("MCP" below). |
 
 ## Configuration
@@ -106,6 +108,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `APNS_KEY` (secret) or `APNS_KEY_SEALED`, `APNS_KEY_ID` | Optional. Apple's push key (`.p8`), as a Worker secret or sealed ("Sealed settings" below), and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `PROVISIONER_URL` | Optional. Where this deployment's [provisioner](../provisioner) answers, e.g. `https://issuer.example.com/provision`. `/.well-known/shipkey.json` names it, and a paired app reads the vault connection and key plans there (it takes the address only on the issuer's own origin). |
+| `WAG_ISSUERS` | Optional. The agent platforms whose workload authorization grants are accepted ("Workload Authorization Grant" below). Unset: none, and the OAuth endpoints answer 404. |
+| `MCP_AUTH` | `required`: `/mcp` answers a request that proves no identity with `401` and a `WWW-Authenticate` pointing at the metadata, so an MCP client starts MCP authorization. Default: such a request is served as a stranger. |
 | `APPROVE_URL`, `BASE_PATH`, `ANONYMOUS_TTL_MINUTES`, `RATE_LIMITER`, `CLOUDFLARE_API`, `TAILSCALE_API` | Optional. |
 | `<SERVICE>__<KEY>` | Secrets: the values grants read, e.g. `WORKSPACE__SHARED_TEST_TOKEN` for `read.keys.workspace`. |
 
@@ -409,6 +413,69 @@ What it leaves out is the point:
 Requests from hosted clients (ChatGPT, say) come from their provider's addresses, so the per-IP limits (`RATE_LIMITER`,
 the strangers' queue) are shared by everyone who uses the issuer through that provider. That is fine for one person's
 deployment; a shared one should ask for enrolment codes.
+
+## Workload Authorization Grant
+
+Agent platforms give each agent a short-lived identity of its own: a JWT signed by the platform, the
+[Workload Authorization Grant](https://datatracker.ietf.org/doc/draft-carleton-workload-authz-grant/) (WAG). Claude
+Managed Agents and Claude Tag issue them. The issuer accepts one in place of an environment key or an enrolment code:
+**the grant says who the agent is; the owner's passkey still decides what it gets.**
+
+```
+agent (its platform)                         issuer                                owner
+  POST /oauth/token  assertion=<WAG> ──────▶ checks it, once → access_token (5 min, no refresh token)
+  POST /grants  Authorization: Bearer … ───▶ environment wag-<registration>-<hash of sub>
+                                             first time: waits, mailed with the agent's nickname ──▶ passkey
+                                             inside the approved window: approved by itself
+```
+
+- **Trust is per platform, made once.** `WAG_ISSUERS` lists the Workload Identity Providers you trust. No agent is
+  registered: a new agent of a trusted platform is accepted on its first grant (up to `maxAgents`), as a new
+  environment that waits for your passkey like any known environment's request (mailed, not in the strangers' queue).
+- **What an agent gets is what you approve.** The access token holds no credential and approves nothing; it only says
+  which agent asks. Each agent is an environment of its own, approved, renewed, given capabilities and revoked like
+  any other. A fresh grant renews it inside the approved window the way the environment key does (no key is handed
+  out for it); after the window, a manifest change or a revocation, it waits for the owner again.
+- **Where the access token works.** `Authorization: Bearer skwa1.…` (or `x-cloud-wag-token`) on the API (`/grants`,
+  `/grants/<id>/…`) when the token was asked for `resource={base}`, and on `/mcp` when it was asked for
+  `resource={base}/mcp`. A grant token then goes in `x-cloud-grant-token`, since a platform's proxy may own the
+  `Authorization` header. An expired or wrong token answers `401` with `WWW-Authenticate: Bearer error="invalid_token"`,
+  so the platform exchanges a new grant.
+- **Checks on every grant** (WAG 6.1, and Anthropic's notes for Managed Agents and Claude Tag): `typ`; the registration
+  by `iss` exactly (and the registration's claim, for an issuer that serves many organizations); the signature only
+  under that issuer's keys, read from the `jwks_uri` of `<iss>/.well-known/openid-configuration` (whose `issuer` must be
+  `iss`) and re-read for an unknown `kid`; `alg` the key's own (ES256, EdDSA or RS256; never `none` or HMAC); `aud` this
+  issuer (`{origin}{base}`, or the token endpoint) and nothing else; `nbf`/`exp` with a minute of skew and at most an
+  hour of lifetime; the registration's `subjects`; and each `jti` once. `nickname` is shown, never trusted. Errors are
+  OAuth errors whose `error_description` says whether the owner or the platform must act (WAG 7).
+
+```jsonc
+"WAG_ISSUERS": [
+  // Claude Managed Agents: one issuer per customer organization (Console → your organization's issuer URL).
+  { "name": "ma", "issuer": "https://identity.anthropic.com/issuers/iss_…" },
+  // Claude Tag: one issuer for every organization, so pin yours by its tenant claim, and preferably its agents.
+  { "name": "tag", "issuer": "https://identity.anthropic.com/agents", "claim": { "name": "tenant", "value": "org_…" },
+    "subjects": ["wimse://identity.anthropic.com/org/org_…/agent/*"], "typ": ["oauth-wag+jwt", "JWT"] }
+]
+```
+
+| Field | |
+|---|---|
+| `name` | 1-20 of `a-z0-9-`: part of its agents' environment names. |
+| `issuer` | `iss`, matched exactly. |
+| `claim` | `{"name", "value"}`: a claim the grant must carry with this value. Required when two registrations share an issuer. |
+| `subjects` | Optional: the agents (`sub`) allowed; a trailing `*` matches a prefix. Default every agent of the issuer (and claim). |
+| `typ` | The `typ` headers accepted, default `["oauth-wag+jwt"]`. Claude Tag's identity tokens are based on WAG but are not all typed as one. |
+| `jwksUri` | Optional: the keys' URL, instead of the issuer's discovery document. |
+| `maxAgents` | The most agents (distinct `sub`) this registration brings, default 100. |
+
+To point Managed Agents at the issuer's MCP server, add `{base}/mcp` as an MCP server with a workload authorization
+grant credential: it finds the token endpoint through `/.well-known/oauth-protected-resource{base}/mcp`. For Claude Tag,
+connect `{origin}{base}/oauth/token` as an authorization server (Issuer URL `{origin}{base}`, Resource `{origin}{base}`)
+and allow the issuer's host. Credentials still reach an agent only through a grant it collects after the passkey.
+
+Shipkey does not issue WAGs itself: a WAG is the platform's statement about its own agent, presented to someone else's
+authorization server; the issuer's tokens (gateway tokens, JWTs) are access tokens for the services you run.
 
 ## A native app
 
