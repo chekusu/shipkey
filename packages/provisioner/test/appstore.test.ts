@@ -156,6 +156,8 @@ describe("App Store setup", () => {
       hayabuild: { id: "acme-app-ios", repo: "acme/app", teamId: "FKSR2JD63B" } });
     expect(mails()[0].body.text).toContain("com.acme.app");
     expect(mails()[0].body.text).toContain("acme-app-ios");
+    // The approver sees the Clerk registration the asker will do once approved.
+    expect(mails()[0].body.text).toContain("com.acme.app (FKSR2JD63B) + com.acme.app://callback");
 
     const done = await decide("approve", { code: asked.data.code });
     expect(done.status).toBe(200);
@@ -165,8 +167,10 @@ describe("App Store setup", () => {
     expect(asc.bundleIds).toEqual(["com.acme.app"]);
     expect(done.data.request.appleSetup).toMatchObject({
       state: "waiting", steps: { bundleId: "added", app: "waiting", group: "waiting", hayabuild: "waiting" },
-      appRecord: { url: "https://appstoreconnect.apple.com/apps", bundleId: "com.acme.app", name: "Acme", sku: "com.acme.app", locale: "en-US" }
+      appRecord: { url: "https://appstoreconnect.apple.com/apps", bundleId: "com.acme.app", name: "Acme", sku: "com.acme.app", locale: "en-US" },
+      clerk: { bundleId: "com.acme.app", appIdPrefix: "FKSR2JD63B", redirectUrl: "com.acme.app://callback" }
     });
+    expect(done.data.request.appleSetup.clerk.how).toContain("create_ios_application");
     // The first run does not mail: the asker usually creates the app record within minutes.
     expect(mails()).toHaveLength(1);
     expect(calls.some((c) => c.url.startsWith("https://haya.test"))).toBe(false);
@@ -192,7 +196,10 @@ describe("App Store setup", () => {
     const n = calls.length;
     expect((await retry(done.data.request.id)).data.apple.state).toBe("done");
     expect(calls.length).toBe(n);
-    expect((await call("GET", `/requests/${done.data.request.id}`)).data.apple.state).toBe("done");
+    const finished = (await call("GET", `/requests/${done.data.request.id}`)).data.apple;
+    expect(finished.state).toBe("done");
+    // Still named when the App Store part is done: the Clerk part is the asker's.
+    expect(finished.clerk).toMatchObject({ bundleId: "com.acme.app", redirectUrl: "com.acme.app://callback" });
     // Nothing stored holds the App Store Connect key.
     expect(JSON.stringify(db.sqlite.query("SELECT * FROM apple_setups").all())).not.toContain("PRIVATE");
     expect(JSON.stringify(db.sqlite.query("SELECT * FROM audit").all())).not.toContain("PRIVATE");

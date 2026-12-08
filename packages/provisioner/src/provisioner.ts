@@ -14,7 +14,7 @@ import { publishRevoked, type RevokedPublisher } from "../../issuer/src/revoked-
 import { type Approver, type AssertionCredential, AssertionError, clientDataOf, verifyAssertion } from "../../issuer/src/webauthn";
 import { verifyGrantToken } from "../../gateway/src/token";
 import {
-  type AppleSpec, AppleSpecError, appleCanonical, AppStoreConnect, ASC_NEW_APP_URL, type AscKey, type Hayabuild, parseAppleSpec, runAppleSetup, type Steps
+  type AppleSpec, AppleSpecError, appleCanonical, AppStoreConnect, ASC_NEW_APP_URL, type AscKey, clerkNative, type Hayabuild, parseAppleSpec, runAppleSetup, type Steps
 } from "./appstore";
 import { backendCanonical, type BackendSpec, BackendSpecError, parseBackendSpec } from "./backend";
 import {
@@ -241,7 +241,10 @@ export class Provisioner {
       updatedAt: iso(setup.updated_at), nextAt: setup.state === "waiting" ? iso(setup.next_at) : null, until: iso(setup.until_at),
       // What the asker can do while the app record is missing: create it (Apple has no API; see the README), then retry.
       appRecord: setup.state === "waiting" && JSON.parse(setup.steps).app === "waiting"
-        ? { url: ASC_NEW_APP_URL, bundleId: setup.bundle_id, name: apple?.name, sku: apple?.sku, locale: apple?.locale } : undefined
+        ? { url: ASC_NEW_APP_URL, bundleId: setup.bundle_id, name: apple?.name, sku: apple?.sku, locale: apple?.locale } : undefined,
+      // What the asker does once approved, with the Clerk connector (see clerkNative): skipping it leaves the app unable
+      // to sign in.
+      clerk: apple ? { ...clerkNative(apple, this.config.appleTeamId), how: CLERK_HOW } : undefined
     };
   }
 
@@ -930,7 +933,7 @@ export class Provisioner {
           ? (zh ? "14 天里一直没完成，已停止重试。下面是每一步的结果。" : "It did not finish in 14 days and stopped retrying. Each step is below.")
           : (zh ? "有的步骤还在等，每 30 分钟重试一次。" : "Some steps are waiting; they are tried again every 30 minutes.");
     const rows: [string, string][] = [
-      [zh ? "产品" : "Product", row.product], ...appleRows(apple, zh),
+      [zh ? "产品" : "Product", row.product], ...appleRows(apple, zh, this.config.appleTeamId),
       ...(needsApp ? [["SKU", apple.sku], [zh ? "主要语言" : "Primary language", apple.locale]] as [string, string][] : []),
       ...(Object.keys(STEP_LABEL) as (keyof Steps)[]).map((k) => [STEP_LABEL[k][zh ? 1 : 0], stepText(steps[k], zh)] as [string, string]),
       [zh ? "申请编号" : "Request", row.id]
@@ -1011,7 +1014,7 @@ export class Provisioner {
               : `${row.requested_by} 申请让产品 ${row.product} 用自己的品牌和域名发账户邮件。`,
       rows: [
         ["产品", plan.product], ...(plan.providers.length ? [["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")], ["有效期", `${plan.days} 天`]] as [string, string][] : []),
-        ...appleRows(plan.apple, true), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ...emailRows(plan.email ?? null, true), ["备注", row.note], ["申请编号", row.id]
+        ...appleRows(plan.apple, true, this.config.appleTeamId), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ...emailRows(plan.email ?? null, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -1033,7 +1036,7 @@ export class Provisioner {
               : `${row.requested_by} asks to let ${row.product} send its account mail as its own brand from its own domain.`,
       rows: [
         ["Product", plan.product], ...(plan.providers.length ? [["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")], ["Valid for", `${plan.days} days`]] as [string, string][] : []),
-        ...appleRows(plan.apple, false), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ...emailRows(plan.email ?? null, false), ["Note", row.note], ["Request", row.id]
+        ...appleRows(plan.apple, false, this.config.appleTeamId), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ...emailRows(plan.email ?? null, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,
@@ -1062,13 +1065,17 @@ export class Provisioner {
 }
 
 // Rows of the request mail and the setup mail that describe the App Store part.
-function appleRows(apple: AppleSpec | null, zh: boolean): [string, string][] {
+const CLERK_HOW = "Clerk connector on the unified instance (production): create_ios_application(bundle_id, app_id_prefix), then create_redirect_url(redirectUrl); list_native_applications and list_redirect_urls first, and skip what is there";
+
+function appleRows(apple: AppleSpec | null, zh: boolean, teamId?: string): [string, string][] {
   if (!apple) return [];
+  const clerk = clerkNative(apple, teamId);
   const rows: [string, string][] = [
     [zh ? "iOS App" : "iOS app", `${apple.name} · ${apple.bundleId}`],
     [zh ? "TestFlight 组" : "TestFlight group", `${apple.group}${zh ? "（内部，全部构建）" : " (internal, all builds)"}`]
   ];
   if (apple.hayabuild) rows.push([zh ? "Hayabuild" : "Hayabuild", `${apple.hayabuild.id} ← ${apple.hayabuild.repo} (${apple.hayabuild.scheme})${zh ? "，每次合并发 TestFlight" : ", TestFlight on every merge"}`]);
+  rows.push([zh ? "Clerk 原生登录" : "Clerk native sign-in", `${clerk.bundleId}${clerk.appIdPrefix ? ` (${clerk.appIdPrefix})` : ""} + ${clerk.redirectUrl}${zh ? "，登记到统一账号实例" : " on the unified accounts instance"}`]);
   return rows;
 }
 
