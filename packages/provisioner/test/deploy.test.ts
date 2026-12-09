@@ -63,8 +63,10 @@ beforeEach(() => {
       const mine = secrets.get(sec[1]) ?? new Map();
       secrets.set(sec[1], mine);
       if (method === "GET") return ok([...mine.keys()].map((name) => ({ name, type: "secret_text" })));
+      const added = !mine.has(body.name);
       mine.set(body.name, body.text);
-      return ok({ name: body.name });
+      // As Cloudflare does: 201 for a new secret.
+      return new Response(JSON.stringify({ success: true, errors: [], messages: [], result: { name: body.name } }), { status: added ? 201 : 200 });
     }
     if (path === "/zones" && method === "GET") {
       const id = zones[u.searchParams.get("name") ?? ""];
