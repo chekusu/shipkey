@@ -5,8 +5,10 @@
 //      existing Worker is never changed);
 //   2. adds the secrets the plan names that the Worker does not have yet, each a fresh random value that no one sees
 //      (wrangler deploy keeps a Worker's secrets, so CI never needs to know them);
-//   3. looks up the zones the Workers' routes and custom domains are on;
-//   4. signs the list of every approved deploy (the Workers' ids, the zones' ids) with this provisioner's key and
+//   3. creates the D1 databases and R2 buckets the plan names, for production and (with "-stage") for stage, that do
+//      not exist yet (an existing one is never changed);
+//   4. looks up the zones the Workers' routes and custom domains are on;
+//   5. signs the list of every approved deploy (the Workers' ids, the zones' ids) with this provisioner's key and
 //      writes it into DEPLOY_RULES_STORE, a KV namespace the issuer reads. The issuer turns each entry into a CI rule
 //      for a Hayabuild job token of that repository, branch and check (packages/issuer/src/provisioned.ts): a
 //      Cloudflare token for those Workers and zones (and D1, which Cloudflare grants only for the whole account),
@@ -27,6 +29,8 @@ export interface DeploySpec {
   zones: string[];         // zones the Workers' routes and custom domains are on
   d1: boolean;             // the deploy applies D1 migrations: D1 Write, which Cloudflare gives for the whole account only
   secrets: string[];       // secrets each Worker gets once, as a random value no one sees
+  databases?: string[];    // D1 databases to create: each name for production, <name>-stage for stage (absent: none)
+  buckets?: string[];      // R2 buckets to create, named the same way (absent: none)
 }
 
 export interface DeployStoreWriter {
@@ -47,6 +51,7 @@ export type DeploySteps = Record<string, string>;
 export interface DeployResolved {
   workers: Record<string, string>;
   zones: Record<string, string>;
+  databases?: Record<string, string>;   // D1 database name -> id, for wrangler.jsonc
 }
 
 // One CI rule as the issuer reads it: the issuer decides everything else (passkey approval, isolation, permissions).
@@ -71,6 +76,8 @@ export const DEPLOY_CHECKS = { production: { ref: "refs/heads/main", check: "dep
 const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+// D1 and R2 names, with room for "-stage" (R2 bucket names have 3-63 characters).
+const STORE_NAME = /^[a-z0-9][a-z0-9-]{1,55}[a-z0-9]$/;
 const PATH_PART = /^[A-Za-z0-9_.-]{1,100}$/;
 // The servers Hayabuild builds from, and the source id its job tokens put before owner/name there. GitHub has none.
 export const DEFAULT_DEPLOY_SOURCES: Record<string, string> = { "https://github.com": "", "https://git.chekusu.com": "forgejo" };
@@ -103,14 +110,36 @@ export function parseDeploySpec(raw: unknown, worker: string, opts: { sources?: 
   const secrets = [...new Set((Array.isArray(r.secrets) ? r.secrets : []).map(String))].sort();
   if (secrets.length > 10 || secrets.some((s) => !SECRET_NAME.test(s))) throw new DeploySpecError("deploy.secrets: up to 10 secret names (A-Z, 0-9, _)");
   if (secrets.some((s) => s.endsWith("GATEWAY_TOKEN"))) throw new DeploySpecError("deploy.secrets: the gateway token is written by the plan itself, not generated");
+  const names = (field: "databases" | "buckets") => {
+    const list = [...new Set((Array.isArray(r[field]) ? r[field] as unknown[] : []).map(String))].sort();
+    if (r[field] !== undefined && !Array.isArray(r[field])) throw new DeploySpecError(`deploy.${field}: a list of names`);
+    if (list.length > 4 || list.some((n) => !STORE_NAME.test(n) || n.endsWith("-stage"))) {
+      throw new DeploySpecError(`deploy.${field}: up to 4 names of 3-57 a-z, 0-9 and -, without -stage (stage gets <name>-stage)`);
+    }
+    return list;
+  };
+  const databases = names("databases");
+  const buckets = names("buckets");
+  // A deploy that creates a database also applies its migrations.
+  const d1 = r.d1 === true || databases.length > 0;
   return {
-    repo: `${gitServer}/${path}`, repository: source ? `${source}:${path}` : path, gitServer, production, stage, zones, d1: r.d1 === true, secrets
+    repo: `${gitServer}/${path}`, repository: source ? `${source}:${path}` : path, gitServer, production, stage, zones, d1, secrets,
+    ...(databases.length ? { databases } : {}), ...(buckets.length ? { buckets } : {})
   };
 }
 
-// The form the plan hash covers.
+// The form the plan hash covers. databases and buckets only when there are any, so earlier plans hash as before.
 export const deployCanonical = (d: DeploySpec) =>
-  JSON.stringify({ repo: d.repo, repository: d.repository, gitServer: d.gitServer, production: d.production, stage: d.stage, zones: d.zones, d1: d.d1, secrets: d.secrets });
+  JSON.stringify({
+    repo: d.repo, repository: d.repository, gitServer: d.gitServer, production: d.production, stage: d.stage, zones: d.zones, d1: d.d1, secrets: d.secrets,
+    ...(d.databases?.length ? { databases: d.databases } : {}), ...(d.buckets?.length ? { buckets: d.buckets } : {})
+  });
+
+// The D1 databases and R2 buckets of a plan by their final names: production's as named, stage's with "-stage".
+export const deployStores = (d: DeploySpec) => {
+  const both = (names: string[]) => names.flatMap((n) => [n, ...(d.stage ? [`${n}-stage`] : [])]);
+  return { databases: both(d.databases ?? []), buckets: both(d.buckets ?? []) };
+};
 
 export const deployWorkers = (d: DeploySpec) => [{ worker: d.production, ...DEPLOY_CHECKS.production }, ...(d.stage ? [{ worker: d.stage, ...DEPLOY_CHECKS.stage }] : [])];
 
@@ -162,6 +191,36 @@ async function putSecret(f: typeof fetch, cf: DeployCloudflare, worker: string, 
   if (r.status < 200 || r.status > 299 || r.data?.success === false) throw failure(`adding ${name} to ${worker}`, r);
 }
 
+// D1 databases by name -> id (uuid).
+async function databaseIds(f: typeof fetch, cf: DeployCloudflare): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (let page = 1; page <= 20; page++) {
+    const r = await call(f, cf, "GET", `/accounts/${cf.accountId}/d1/database?per_page=100&page=${page}`);
+    if (r.status !== 200 || !Array.isArray(r.data?.result)) throw failure("listing D1 databases", r);
+    for (const db of r.data.result) if (db?.name && db?.uuid) out.set(String(db.name), String(db.uuid));
+    if (r.data.result.length < 100) break;
+  }
+  return out;
+}
+
+async function createDatabase(f: typeof fetch, cf: DeployCloudflare, name: string): Promise<string> {
+  const r = await call(f, cf, "POST", `/accounts/${cf.accountId}/d1/database`, JSON.stringify({ name, primary_location_hint: "apac" }), "application/json");
+  if (r.status < 200 || r.status > 299 || r.data?.success === false || !r.data?.result?.uuid) throw failure(`creating D1 ${name}`, r);
+  return String(r.data.result.uuid);
+}
+
+async function bucketExists(f: typeof fetch, cf: DeployCloudflare, name: string): Promise<boolean> {
+  const r = await call(f, cf, "GET", `/accounts/${cf.accountId}/r2/buckets/${encodeURIComponent(name)}`);
+  if (r.status === 200) return true;
+  if (r.status === 404) return false;
+  throw failure(`looking up R2 ${name}`, r);
+}
+
+async function createBucket(f: typeof fetch, cf: DeployCloudflare, name: string): Promise<void> {
+  const r = await call(f, cf, "POST", `/accounts/${cf.accountId}/r2/buckets`, JSON.stringify({ name, locationHint: "apac" }), "application/json");
+  if (r.status < 200 || r.status > 299 || r.data?.success === false) throw failure(`creating R2 ${name}`, r);
+}
+
 async function zoneId(f: typeof fetch, cf: DeployCloudflare, name: string): Promise<string | null> {
   const r = await call(f, cf, "GET", `/zones?name=${encodeURIComponent(name)}&account.id=${encodeURIComponent(cf.accountId)}`);
   if (r.status !== 200 || !Array.isArray(r.data?.result)) throw failure(`looking up ${name}`, r);
@@ -200,6 +259,32 @@ export async function runDeploySetup(f: typeof fetch, cf: DeployCloudflare, spec
       steps[`${worker}:secrets`] = missing.length ? `added ${missing.length}` : "present";
     } catch (err) {
       steps[`${worker}:secrets`] = `error: ${(err as Error).message}`;
+    }
+  }
+  const stores = deployStores(spec);
+  if (stores.databases.length) {
+    try {
+      const ids = await databaseIds(f, cf);
+      resolved.databases = { ...(resolved.databases ?? {}) };
+      for (const name of stores.databases) {
+        try {
+          if (ids.has(name)) { resolved.databases[name] = ids.get(name)!; steps[`d1:${name}`] = "present"; continue; }
+          resolved.databases[name] = await createDatabase(f, cf, name);
+          steps[`d1:${name}`] = "created";
+        } catch (err) {
+          steps[`d1:${name}`] = `error: ${(err as Error).message}`;
+        }
+      }
+    } catch (err) {
+      for (const name of stores.databases) steps[`d1:${name}`] = `error: ${(err as Error).message}`;
+    }
+  }
+  for (const name of stores.buckets) {
+    try {
+      if (await bucketExists(f, cf, name)) steps[`r2:${name}`] = "present";
+      else { await createBucket(f, cf, name); steps[`r2:${name}`] = "created"; }
+    } catch (err) {
+      steps[`r2:${name}`] = `error: ${(err as Error).message}`;
     }
   }
   if (spec.zones.length) {
@@ -252,6 +337,9 @@ export function deployRows(d: DeploySpec | null, zh: boolean): [string, string][
     ...(d.d1 ? [zh ? "D1（整个账户，Cloudflare 只能这样给）" : "D1 (the whole account: Cloudflare grants it no narrower)"] : []),
     zh ? "每次部署都要你的 passkey 批准" : "each deploy waits for your passkey"
   ].join(zh ? "；" : "; ")]);
+  const stores = deployStores(d);
+  if (stores.databases.length) rows.push([zh ? "建 D1 数据库" : "Creates D1 databases", zh ? `${stores.databases.join("、")}（已有的不动）` : `${stores.databases.join(", ")} (existing ones stay)`]);
+  if (stores.buckets.length) rows.push([zh ? "建 R2 桶" : "Creates R2 buckets", zh ? `${stores.buckets.join("、")}（已有的不动）` : `${stores.buckets.join(", ")} (existing ones stay)`]);
   if (d.secrets.length) rows.push([zh ? "生成的 secret" : "Generated secrets", zh ? `${d.secrets.join("、")}（随机值，谁都看不到）` : `${d.secrets.join(", ")} (random values no one sees)`]);
   return rows;
 }

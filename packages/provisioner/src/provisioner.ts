@@ -234,7 +234,8 @@ export class Provisioner {
     if (!run) return null;
     const resolved = JSON.parse(run.resolved) as DeployResolved;
     return {
-      state: run.state, steps: JSON.parse(run.steps) as DeploySteps, workers: resolved.workers, attempts: run.attempts, updatedAt: iso(run.updated_at),
+      state: run.state, steps: JSON.parse(run.steps) as DeploySteps, workers: resolved.workers,
+      ...(resolved.databases && Object.keys(resolved.databases).length ? { databases: resolved.databases } : {}), attempts: run.attempts, updatedAt: iso(run.updated_at),
       nextAt: run.state === "waiting" ? iso(run.next_at) : null, until: iso(run.until_at)
     };
   }
@@ -362,6 +363,15 @@ export class Provisioner {
       try { domain = domainSpec(ask, check, this.config.domainMaxTotal ?? null); } catch (err) {
         if (err instanceof DomainSpecError) throw new HttpError(409, "domain_not_offered", err.message);
         throw err;
+      }
+    }
+    // The gateway token is written into the Worker right after the approval, and a token whose write fails is revoked.
+    // So a Worker that does not exist yet must come from this plan's deploy block (created before the write), or the
+    // asker deploys it first and asks for the token then.
+    const cf = this.config.cloudflare;
+    if (providers.length && cf && !(deploy && deployWorkers(deploy).some((w) => w.worker === worker))) {
+      if (await workerExists(this.f, cf, worker) === false) {
+        throw new HttpError(409, "worker_missing", `The Worker ${worker} does not exist yet, so its gateway token could not be written. Add a deploy block whose production (or stage) is ${worker}: it creates the Worker before the token. Or deploy the Worker first and ask for the token then.`);
       }
     }
     const now = this.now();
@@ -583,16 +593,16 @@ export class Provisioner {
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
     if (claim.meta.changes !== 1) throw new HttpError(409, "not_pending", "This request is no longer waiting");
-    // The backend part goes to the TYO runner first: it does not depend on anything below, and a failed token write must
-    // not keep an approved backend plan from running.
+    // The Workers, databases and buckets first (the setup never throws): a Worker the plan creates must exist before
+    // the TYO run puts the product's keys on it (backend workers) and before the gateway token is written into it.
+    const deployRun = plan.deploy ? await this.startDeploy(row) : null;
+    // Then the backend part goes to the TYO runner: a failed token write must not keep an approved backend plan from running.
     const backendRun = plan.backend ? await this.handOver(row, plan.backend, approval) : null;
     // The domain next, for the same reason; it charges the card, so it is sent once and only polled after that.
     const domainRun = plan.domain ? await this.startDomain(row, plan.domain) : null;
     // The brand email after the domain: when the same plan registers the domain, its zone may not exist yet, and the
     // setup waits for it.
     const emailRun = plan.email ? await this.startEmail(row, plan.email) : null;
-    // The Workers before the gateway token: a Worker the plan creates must exist before its secret can be written.
-    const deployRun = plan.deploy ? await this.startDeploy(row) : null;
     if (!plan.providers.length) {
       await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : "", plan.email ? `email ${plan.email.domain}` : "", plan.deploy ? `deploy ${plan.deploy.repository}` : ""].filter(Boolean).join("; "));
       const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
@@ -677,9 +687,23 @@ export class Provisioner {
     const { results } = await this.db.prepare(
       "SELECT b.*, r.* FROM backend_runs b JOIN requests r ON r.id = b.request_id WHERE b.state = 'approved' AND b.until_at > ? ORDER BY b.created_at LIMIT 20"
     ).bind(this.now()).all<BackendRow & RequestRow>();
+    // A plan whose backend puts keys on Workers this plan's deploy block creates waits until the deploy setup has them:
+    // the runner runs a plan once, so it must not get it while those Workers are still missing.
+    const ready: (BackendRow & RequestRow)[] = [];
+    for (const r of results) {
+      const plan = this.plan(r);
+      const created = plan.deploy ? deployWorkers(plan.deploy).map((w) => w.worker) : [];
+      const needed = (plan.backend?.workers ?? []).filter((w) => created.includes(w));
+      if (needed.length) {
+        const run = await this.deployOf(r.id);
+        const have = run ? (JSON.parse(run.resolved) as DeployResolved).workers : {};
+        if (!needed.every((w) => have[w])) continue;
+      }
+      ready.push(r);
+    }
     return {
       challenge: { prefix: "shipkey-provisioner:v1", action: "approve", rpId: this.config.rpId, origin: this.config.origin },
-      plans: results.map((r) => {
+      plans: ready.map((r) => {
         const plan = this.plan(r);
         return {
           id: r.id, product: plan.product, backend: r.backend, parts: planParts(plan), planHash: r.plan_hash, approval: JSON.parse(r.approval),
@@ -1247,6 +1271,7 @@ function backendRows(b: BackendSpec | null, zh: boolean): [string, string][] {
   if (b.containers) rows.push([zh ? "容器" : "Containers", zh ? "部署 token 另加 Workers Containers 和 Cloudchamber 写权限" : "the deploy token also gets Workers Containers and Cloudchamber write"]);
   if (b.copy.length) rows.push([zh ? "复制共享 key" : "Copies shared keys", b.copy.join(", ")]);
   if (b.generate.length) rows.push([zh ? "生成" : "Generates", b.generate.join(", ")]);
+  if (b.workers?.length) rows.push([zh ? "写进 Worker" : "Onto Workers", zh ? `${b.workers.join("、")}（上面这些 key 都写成 Worker 的 secret，已有的不动）` : `${b.workers.join(", ")} (every key above as a Worker secret; what a Worker has stays)`]);
   if (b.oauthRedirects.length) rows.push([zh ? "Clerk OAuth 应用" : "Clerk OAuth app", `${b.oauthName ?? b.product}: ${b.oauthRedirects.join(", ")}`]);
   if (b.sandbankCredit) rows.push([zh ? "Sandbank 租户" : "Sandbank tenant", `$${b.sandbankCredit}`]);
   if (b.stream) rows.push(["Cloudflare Stream", b.streamWorkers.join(", ") || (zh ? "只建 token" : "token only")]);
@@ -1275,6 +1300,19 @@ export function approvalLink(approveUrl: string, code: string): string {
 }
 
 // Writes a secret into an existing Worker (it creates nothing else). Redirects are never followed.
+// Whether the account has the Worker: false only when Cloudflare says it has not (404); null when the check failed.
+export async function workerExists(f: typeof fetch, cf: { api: string; accountId: string; token: string }, worker: string): Promise<boolean | null> {
+  try {
+    const res = await f(`${cf.api}/accounts/${cf.accountId}/workers/scripts/${encodeURIComponent(worker)}/settings`, {
+      headers: { authorization: `Bearer ${cf.token}` }, redirect: "manual", signal: AbortSignal.timeout(10_000)
+    });
+    if (res.status === 404) return false;
+    return res.ok ? true : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function putWorkerSecret(f: typeof fetch, cf: { api: string; accountId: string; token: string }, worker: string, name: string, value: string): Promise<void> {
   const res = await f(`${cf.api}/accounts/${cf.accountId}/workers/scripts/${encodeURIComponent(worker)}/secrets`, {
     method: "PUT",

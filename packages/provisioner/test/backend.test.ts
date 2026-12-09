@@ -21,6 +21,10 @@ describe("backend spec", () => {
   test("normalizes exactly as the TYO runner does", () => {
     const spec = parseBackendSpec(SHARED_INPUT, { product: "x", reason: "" })!;
     expect(backendCanonical(spec)).toBe(SHARED_CANONICAL);
+    // workers: in the canonical form only when given, last (chekusu/cloud.sandbank.dev scripts/tyo-shipkey-backend.test.mjs).
+    const withWorkers = parseBackendSpec({ ...SHARED_INPUT, workers: ["probe-api", "probe-api-stage", "probe-api"] }, { product: "x", reason: "" })!;
+    expect(backendCanonical(withWorkers)).toBe(SHARED_CANONICAL.replace(/}$/, ',"workers":["probe-api","probe-api-stage"]}'));
+    expect(() => parseBackendSpec({ ...SHARED_INPUT, workers: ["Bad_Name"] }, { product: "x", reason: "" })).toThrow(/workers/);
   });
 
   test("product and reason default to the request's", () => {

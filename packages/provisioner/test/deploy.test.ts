@@ -22,6 +22,9 @@ let zones: Record<string, string>;
 let calls: { method: string; path: string; body: any; auth: string | null }[];
 let store: Map<string, string>;
 let failSecrets: boolean;
+let databases: Map<string, string>;
+let buckets: Set<string>;
+let failCreate: boolean;
 
 const ok = (result: unknown) => new Response(JSON.stringify({ success: true, errors: [], messages: [], result }), { status: 200 });
 const bad = (status: number, message: string) => new Response(JSON.stringify({ success: false, errors: [{ code: 1, message }], result: null }), { status });
@@ -42,6 +45,9 @@ beforeEach(() => {
   scripts = new Map([["existing-app", "a".repeat(32)]]);
   secrets = new Map([["existing-app", new Map([["SESSION_SECRET", "kept"]])]]);
   zones = { "acme.app": "zone-acme" };
+  databases = new Map([["acme-assistant-stage", "d1-existing"]]);
+  buckets = new Set();
+  failCreate = false;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -52,6 +58,7 @@ beforeEach(() => {
     calls.push({ method, path, body, auth: new Headers(init?.headers).get("authorization") });
     if (path === "/accounts/acct/workers/scripts" && method === "GET") return ok([...scripts].map(([id, tag]) => ({ id, tag })));
     const script = path.match(/^\/accounts\/acct\/workers\/scripts\/([a-z0-9-]+)$/);
+    if (script && method === "PUT" && failCreate) return bad(500, "internal error");
     if (script && method === "PUT") {
       scripts.set(script[1], (scripts.size + 1).toString(16).padStart(32, "b"));
       return ok({ id: script[1] });
@@ -68,6 +75,17 @@ beforeEach(() => {
       // As Cloudflare does: 201 for a new secret.
       return new Response(JSON.stringify({ success: true, errors: [], messages: [], result: { name: body.name } }), { status: added ? 201 : 200 });
     }
+    const settings = path.match(/^\/accounts\/acct\/workers\/scripts\/([a-z0-9-]+)\/settings$/);
+    if (settings && method === "GET") return scripts.has(settings[1]) ? ok({ bindings: [] }) : bad(404, "This Worker does not exist on your account.");
+    if (path === "/accounts/acct/d1/database" && method === "GET") return ok([...databases].map(([name, uuid]) => ({ name, uuid })));
+    if (path === "/accounts/acct/d1/database" && method === "POST") {
+      const uuid = `d1-${databases.size + 1}`;
+      databases.set(body.name, uuid);
+      return ok({ name: body.name, uuid });
+    }
+    const bucket = path.match(/^\/accounts\/acct\/r2\/buckets\/([a-z0-9-]+)$/);
+    if (bucket && method === "GET") return buckets.has(bucket[1]) ? ok({ name: bucket[1] }) : bad(404, "The specified bucket does not exist.");
+    if (path === "/accounts/acct/r2/buckets" && method === "POST") { buckets.add(body.name); return ok({ name: body.name }); }
     if (path === "/zones" && method === "GET") {
       const id = zones[u.searchParams.get("name") ?? ""];
       return ok(id ? [{ id, name: u.searchParams.get("name") }] : []);
@@ -238,6 +256,74 @@ describe("deploy from Hayabuild", () => {
     expect((await storedRules()).doc.rules).toHaveLength(2);
     await worker.scheduled({}, env());
     expect((await storedRules()).doc.rules).toHaveLength(2);
+  });
+
+  test("creates the D1 databases and R2 buckets for production and stage, keeps those that exist, and shows the ids", async () => {
+    const asked = await call("POST", "/requests", { product: "acme", providers: ["deepseek"], deploy: { ...deploy, d1: false, databases: ["acme-assistant"], buckets: ["acme-media"] } }, await asker());
+    expect(asked.status).toBe(200);
+    // Naming a database means the deploy applies its migrations.
+    expect(asked.data.request.deploy).toMatchObject({ d1: true, databases: ["acme-assistant"], buckets: ["acme-media"] });
+    const mail = calls.find((c) => c.path.endsWith("/email/sending/send"))!.body.text;
+    expect(mail).toContain("acme-assistant、acme-assistant-stage");
+    expect(mail).toContain("acme-media、acme-media-stage");
+    const done = await approve(asked.data.code);
+    expect(done.data.request.deployRun).toMatchObject({
+      state: "done",
+      steps: { "d1:acme-assistant": "created", "d1:acme-assistant-stage": "present", "r2:acme-media": "created", "r2:acme-media-stage": "created" },
+      databases: { "acme-assistant": "d1-2", "acme-assistant-stage": "d1-existing" }
+    });
+    expect([...buckets].sort()).toEqual(["acme-media", "acme-media-stage"]);
+    expect(calls.find((c) => c.method === "POST" && c.path.endsWith("/d1/database"))!.body).toEqual({ name: "acme-assistant", primary_location_hint: "apac" });
+    // Nothing more on the cron: everything is there.
+    const posts = calls.filter((c) => c.method === "POST").length;
+    await call("POST", `/requests/${asked.data.request.id}/retry`, undefined, await asker());
+    expect(calls.filter((c) => c.method === "POST" && /\/(d1\/database|r2\/buckets)$/.test(c.path)).length).toBe(3);
+    expect(posts).toBeGreaterThan(0);
+  });
+
+  test("databases and buckets only enter the plan hash when there are any", () => {
+    const plain = parseDeploySpec(deploy, "acme")!;
+    expect(deployCanonical(plain)).not.toContain("databases");
+    expect(() => parseDeploySpec({ ...deploy, buckets: ["acme-media-stage"] }, "acme")).toThrow(DeploySpecError);
+    expect(() => parseDeploySpec({ ...deploy, databases: ["A"] }, "acme")).toThrow(DeploySpecError);
+  });
+
+  test("a gateway token for a Worker that does not exist is refused at asking, unless the deploy block creates it", async () => {
+    const missing = await call("POST", "/requests", { product: "acme", providers: ["deepseek"] }, await asker());
+    expect(missing.status).toBe(409);
+    expect(missing.data.error).toBe("worker_missing");
+    expect((await call("POST", "/requests", { product: "acme", providers: ["deepseek"], deploy }, await asker())).status).toBe(200);
+    expect((await call("POST", "/requests", { product: "existing-app", providers: ["deepseek"] }, await asker())).status).toBe(200);
+  });
+
+  test("the Workers exist before the TYO runner is handed the backend plan", async () => {
+    const asked = await call("POST", "/requests", {
+      product: "acme", note: "launch", deploy, backend: { copy: ["FAL_KEY"], workers: ["acme", "acme-stage"] }
+    }, await asker(), { BACKEND_RUNNER_TOKEN_SHA256: "x" });
+    expect(asked.status).toBe(200);
+    expect(asked.data.request.backend.workers).toEqual(["acme", "acme-stage"]);
+    const mail = calls.find((c) => c.path.endsWith("/email/sending/send"))!.body.text;
+    expect(mail).toContain("写进 Worker");
+    const done = await approve(asked.data.code, { BACKEND_RUNNER_TOKEN_SHA256: "x" });
+    expect(done.data.request.status).toBe("approved");
+    expect(done.data.request.deployRun.steps).toMatchObject({ acme: "created", "acme-stage": "created" });
+    expect(done.data.request.backendRun.state).toBe("approved");
+  });
+
+  test("the runner is not handed a backend plan while the Workers it puts keys on are still missing", async () => {
+    const runnerToken = "runner-secret";
+    const hash = b64urlEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(runnerToken))));
+    const over = { BACKEND_RUNNER_TOKEN_SHA256: hash };
+    failCreate = true;
+    const asked = await call("POST", "/requests", { product: "acme", note: "launch", deploy, backend: { copy: ["FAL_KEY"], workers: ["acme", "acme-stage"] } }, await asker(), over);
+    const done = await approve(asked.data.code, over);
+    expect(done.data.request.deployRun.state).toBe("waiting");
+    const pulled = async () => (await call("GET", "/backend/approved", undefined, { authorization: `Bearer ${runnerToken}` }, over)).data.plans.map((p: any) => p.id);
+    expect(await pulled()).toEqual([]);
+    // The cron creates them; then the runner gets the plan.
+    failCreate = false;
+    await call("POST", `/requests/${asked.data.request.id}/retry`, undefined, await asker(), over);
+    expect(await pulled()).toEqual([asked.data.request.id]);
   });
 
   test("the latest approval per Worker wins in the store", async () => {
