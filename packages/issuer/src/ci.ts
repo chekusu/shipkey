@@ -1,4 +1,4 @@
-// CI credentials from GitHub Actions OIDC, with no stored secret in the repository.
+// CI credentials from GitHub Actions OIDC (or a Hayabuild job's identity token), with no stored secret in the repository.
 //
 //   POST {base}/ci/token   Authorization: Bearer <GitHub OIDC token>
 //       -> a short-lived Cloudflare API token with the matching rule's policies (e.g. deploy this repository's Worker)
@@ -9,6 +9,13 @@
 // exact workflow file, for push or workflow_dispatch runs; pull requests never get anything. Rules are configuration
 // (CI_RULES), so adding one is a reviewed change. Nothing returns a secret's value; minted tokens expire within an hour
 // and the sweep deletes them.
+//
+// A rule with "source": "hayabuild" matches a Hayabuild job token instead (oidc.ts verifyHayabuildToken), for a
+// repository Hayabuild builds from another git server (a Forgejo): by its issuer (the Hayabuild API, the only issuers
+// trusted are those a rule names), repository (`<source>:owner/name`), git server, ref, event "push" (a push webhook or
+// Hayabuild's poll of the branch; never a job a person or agent started), the hayabuild.json check and the runner's
+// isolation (vm, slot-user or none: on "none" other jobs of the machine could use the job's request token, so a rule
+// that allows it should also ask for an approval).
 //
 // A rule is only as strong as the branch it names: whoever can change the workflow file on that ref decides what runs
 // with the token. So a deploy token is scoped to the Workers it deploys (scope "worker"), never to every Worker of the
@@ -23,13 +30,18 @@ import { HttpError } from "./grants";
 import type { ApprovalRow, Deploys } from "./deploys";
 import { type CloudflareIssuer, deleteCloudflareToken, mintCloudflareToken } from "./minters";
 import { type Mailer, sendAlert } from "./notify";
-import { type GithubClaims, OidcError, verifyGithubToken } from "./oidc";
+import { GITHUB_ISSUER, type GithubClaims, issuerOf, OidcError, verifyGithubToken, verifyHayabuildToken } from "./oidc";
 import type { CloudflarePolicy } from "./manifest";
 
 export interface CiRule {
   name: string;
-  repository: string;        // owner/name, for logs and a sanity check
-  repositoryId: string;      // GitHub's numeric id: what actually matches
+  source: "github" | "hayabuild"; // whose token the run shows (default github)
+  repository: string;        // owner/name, for logs and a sanity check; `<source>:owner/name` for a Hayabuild rule
+  repositoryId: string;      // GitHub's numeric id: what actually matches ("" for a Hayabuild rule)
+  issuer: string;            // the token's iss: GitHub Actions, or the Hayabuild API (default https://api.haya.build)
+  gitServer: string | null;  // Hayabuild: the git server the repository is on (git_server claim)
+  check: string | null;      // Hayabuild: the hayabuild.json check (check claim)
+  isolation: string[];       // Hayabuild: runner_isolation values allowed (default vm, slot-user)
   ref: string;               // e.g. refs/heads/main
   workflow: string;          // e.g. .github/workflows/deploy.yml
   events: string[];          // default push, workflow_dispatch
@@ -75,8 +87,13 @@ export function parseCiRules(value: unknown): CiRule[] {
     const name = str(raw?.name, "name", /^[a-z0-9][a-z0-9-]{0,62}$/);
     if (names.has(name)) throw new Error(`${where}: duplicate name ${name}`);
     names.add(name);
-    const events = Array.isArray(raw.events) && raw.events.length ? raw.events.map(String) : ["push", "workflow_dispatch"];
+    const source = raw.source === undefined ? "github" : raw.source;
+    if (source !== "github" && source !== "hayabuild") throw new Error(`${where}.source must be "github" or "hayabuild"`);
+    const hayabuild = source === "hayabuild";
+    const events = Array.isArray(raw.events) && raw.events.length ? raw.events.map(String) : hayabuild ? ["push"] : ["push", "workflow_dispatch"];
     if (events.some((e: string) => NEVER.has(e))) throw new Error(`${where}: pull request events never get credentials`);
+    // A Hayabuild job is "push" only when a push started it; "manual" is anyone who can start a job on any ref.
+    if (hayabuild && events.some((e: string) => e !== "push")) throw new Error(`${where}: a Hayabuild rule takes push events only`);
     const minutes = Number(raw.minutes ?? 30);
     if (!(minutes >= 5 && minutes <= 60)) throw new Error(`${where}.minutes must be 5-60`);
     const cloudflare: CiPolicy[] = (raw.cloudflare ?? []).map((p: any, j: number) => {
@@ -104,6 +121,12 @@ export function parseCiRules(value: unknown): CiRule[] {
       return { scope, permissions, ...(p.bucket ? { bucket: p.bucket } : {}), ...(p.resources ? { resources: p.resources } : {}) };
     });
     if (raw.protectedRef !== undefined && typeof raw.protectedRef !== "boolean") throw new Error(`${where}.protectedRef must be true or false`);
+    if (hayabuild && (raw.protectedRef !== undefined || raw.environment !== undefined || raw.workflow !== undefined || raw.repositoryId !== undefined)) {
+      throw new Error(`${where}: a Hayabuild rule has no workflow, repositoryId, protectedRef or environment (it names a check)`);
+    }
+    const isolation: string[] = hayabuild ? (Array.isArray(raw.isolation) && raw.isolation.length ? raw.isolation.map(String) : ["vm", "slot-user"]) : [];
+    if (isolation.some((v) => !["vm", "slot-user", "none"].includes(v))) throw new Error(`${where}.isolation: vm, slot-user or none`);
+    if (hayabuild && isolation.includes("none") && raw.approval !== "passkey") throw new Error(`${where}: isolation "none" needs "approval": "passkey"`);
     if (raw.environment !== undefined && (typeof raw.environment !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,254}$/.test(raw.environment))) {
       throw new Error(`${where}.environment is malformed`);
     }
@@ -112,12 +135,20 @@ export function parseCiRules(value: unknown): CiRule[] {
     if (raw.approval !== undefined && raw.approval !== "passkey") throw new Error(`${where}.approval must be "passkey"`);
     // Signatures are not gated: a rule that asks for an approval and only signs would look guarded and not be.
     if (raw.approval === "passkey" && (!cloudflare.length || sign.length)) throw new Error(`${where}: approval covers a Cloudflare token only; give signing a rule of its own`);
+    const check = hayabuild ? str(raw.check, "check", /^[A-Za-z0-9._-]{1,40}$/) : null;
     return {
       name,
-      repository: str(raw.repository, "repository", /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
-      repositoryId: String(str(String(raw.repositoryId ?? ""), "repositoryId", /^\d+$/)),
+      source,
+      repository: hayabuild
+        ? str(raw.repository, "repository", /^([a-z][a-z0-9-]{0,30}:)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+        : str(raw.repository, "repository", /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+      repositoryId: hayabuild ? "" : String(str(String(raw.repositoryId ?? ""), "repositoryId", /^\d+$/)),
+      issuer: hayabuild ? str(raw.issuer ?? "https://api.haya.build", "issuer", /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/) : GITHUB_ISSUER,
+      gitServer: hayabuild ? str(raw.gitServer, "gitServer", /^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[A-Za-z0-9._~-]+)*$/) : null,
+      check,
+      isolation,
       ref: str(raw.ref, "ref", /^refs\/(heads|tags)\/.+$/),
-      workflow: str(raw.workflow, "workflow", /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/),
+      workflow: hayabuild ? `hayabuild.json#${check}` : str(raw.workflow, "workflow", /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/),
       events,
       minutes,
       cloudflare,
@@ -132,6 +163,15 @@ export function parseCiRules(value: unknown): CiRule[] {
 export function matchRule(rules: CiRule[], c: GithubClaims): CiRule | null {
   if (NEVER.has(c.event_name)) return null;
   return rules.find((rule) => {
+    if (rule.issuer !== c.iss) return false;
+    if (rule.source === "hayabuild") {
+      return rule.repository === c.repository
+        && rule.gitServer === c.git_server
+        && rule.ref === c.ref
+        && rule.events.includes(c.event_name)
+        && rule.check === c.check
+        && rule.isolation.includes(String(c.runner_isolation));
+    }
     const workflowRef = `${c.repository}/${rule.workflow}@${rule.ref}`;
     return rule.repositoryId === c.repository_id
       && rule.repository.toLowerCase() === c.repository.toLowerCase()
@@ -178,7 +218,13 @@ export class Ci {
     if (!this.config.audience) throw new HttpError(503, "ci_audience_not_configured", "The issuer has no OIDC audience");
     let claims: GithubClaims;
     try {
-      claims = await verifyGithubToken(mayRequest(request), this.config.audience, { now: this.now(), fetchImpl: this.config.fetchImpl });
+      const token = mayRequest(request);
+      const iss = issuerOf(token);
+      // A Hayabuild issuer is trusted only when a rule names it; anything else goes to GitHub's check.
+      const hayabuild = [...new Set(this.config.rules.filter((rule) => rule.source === "hayabuild").map((rule) => rule.issuer))];
+      claims = iss && iss !== GITHUB_ISSUER && hayabuild.includes(iss)
+        ? await verifyHayabuildToken(token, this.config.audience, hayabuild, { now: this.now(), fetchImpl: this.config.fetchImpl })
+        : await verifyGithubToken(token, this.config.audience, { now: this.now(), fetchImpl: this.config.fetchImpl });
     } catch (err) {
       if (err instanceof OidcError) throw new HttpError(401, "oidc_token_invalid", err.message);
       throw err;

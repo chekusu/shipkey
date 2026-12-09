@@ -170,7 +170,7 @@ $("more-ic").append(icon("chevron"));
 function render() {
   const d = current;
   if (d.permissions && d.permissions.length) permissions = d.permissions;
-  const repo = GH.test(d.repository) ? "https://github.com/" + d.repository : null;
+  const repo = typeof d.repoUrl === "string" && /^https:\\/\\//.test(d.repoUrl) ? d.repoUrl : GH.test(d.repository) ? "https://github.com/" + d.repository : null;
   // Who asks: a deploy rule, not an agent. Its name, and the repository it deploys.
   const who = $("who"); who.replaceChildren();
   const text = el("div", "who-text");

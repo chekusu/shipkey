@@ -84,12 +84,16 @@ export function deployChallenge(action: DeployAction, row: Pick<ApprovalRow, "id
 
 const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Date(ms).toISOString() : null);
 
-export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> | null, assets?: string) {
+export function deployNotice(row: ApprovalRow, link: string | null, locale: "en" | "zh" = "en", rule?: Pick<CiRule, "cloudflare"> & Partial<Pick<CiRule, "source" | "gitServer">> | null, assets?: string) {
   const zh = locale === "zh";
   // The deploy token's permissions, as the app shows them; the repository first.
-  const items: PermissionItem[] = [{ icon: "github", label: "GitHub", sub: "Actions" }, ...cloudflareItems(rule?.cloudflare ?? [])];
+  const hayabuild = rule?.source === "hayabuild";
+  const items: PermissionItem[] = [hayabuild ? { icon: "package", label: "Hayabuild", sub: row.workflow } : { icon: "github", label: "GitHub", sub: "Actions" }, ...cloudflareItems(rule?.cloudflare ?? [])];
   const who = { avatar: "package", name: row.repository, detail: `${row.ref.replace("refs/heads/", "")} · ${row.sha.slice(0, 7)}` };
-  const commit = `https://github.com/${row.repository}/commit/${row.sha}`;
+  // A Hayabuild rule's repository is `<source>:owner/name` on its git server (Forgejo's commit URL is the same shape).
+  const commit = hayabuild && rule?.gitServer
+    ? `${rule.gitServer}/${row.repository.replace(/^[a-z][a-z0-9-]*:/, "")}/commit/${row.sha}`
+    : `https://github.com/${row.repository}/commit/${row.sha}`;
   const parts: MailParts = zh ? {
     preheader: `${row.repository} 的一次部署在等你批准（规则 ${row.rule}）。`,
     eyebrow: "部署审批",
@@ -98,7 +102,7 @@ export function deployNotice(row: ApprovalRow, link: string | null, locale: "en"
     who,
     items,
     itemsLabel: "批准后这次运行拿到",
-    intro: "一次 GitHub Actions 运行想拿这条规则的部署 token。先看这次提交改了什么，没问题再用 passkey 批准；你不批准就不会发 token。",
+    intro: (hayabuild ? "一次 Hayabuild 任务" : "一次 GitHub Actions 运行") + "想拿这条规则的部署 token。先看这次提交改了什么，没问题再用 passkey 批准；你不批准就不会发 token。",
     rows: [["规则", row.rule, "capability"], ["仓库", row.repository, "repo"], ["分支", row.ref, "ref"], ["提交", row.sha, "commit"], ["提交链接", commit, "link"], ["workflow", row.workflow, "workflow"], ["触发人", row.actor, "actor"], ["运行", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     outro: "不是你在等的部署？打开链接拒绝它：这次提交之后就再也拿不到 token。什么都不做的话，申请 24 小时后失效。",
@@ -111,7 +115,7 @@ export function deployNotice(row: ApprovalRow, link: string | null, locale: "en"
     who,
     items,
     itemsLabel: "What this run gets once you approve",
-    intro: "A GitHub Actions run asks for this rule's deploy token. Look at what the commit changes, then approve it with your passkey; no token is handed out until you do.",
+    intro: (hayabuild ? "A Hayabuild job" : "A GitHub Actions run") + " asks for this rule's deploy token. Look at what the commit changes, then approve it with your passkey; no token is handed out until you do.",
     rows: [["Rule", row.rule, "capability"], ["Repository", row.repository, "repo"], ["Ref", row.ref, "ref"], ["Commit", row.sha, "commit"], ["Commit link", commit, "link"], ["Workflow", row.workflow, "workflow"], ["Actor", row.actor, "actor"], ["Run", row.run_id, "run"]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     outro: "Not a deploy you expect? Open the link and reject it: this commit then never gets a token. Left alone, the ask lapses in 24 hours.",
@@ -245,6 +249,8 @@ export class Deploys {
       rule: row.rule,
       ruleCurrent: current,
       repository: row.repository,
+      // Where the commit links go: GitHub, or the git server a Hayabuild rule names (from the rule, never the job).
+      repoUrl: rule?.source === "hayabuild" && rule.gitServer ? `${rule.gitServer}/${row.repository.replace(/^[a-z][a-z0-9-]*:/, "")}` : null,
       ref: row.ref,
       sha: row.sha,
       previousSha: previous?.sha ?? null,
