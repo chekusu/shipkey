@@ -146,7 +146,7 @@ async function createPlaceholder(f: typeof fetch, cf: DeployCloudflare, worker: 
   form.append("metadata", new Blob([JSON.stringify({ main_module: "index.js", compatibility_date: "2026-12-01" })], { type: "application/json" }));
   form.append("index.js", new Blob([PLACEHOLDER], { type: "application/javascript+module" }), "index.js");
   const r = await call(f, cf, "PUT", `/accounts/${cf.accountId}/workers/scripts/${encodeURIComponent(worker)}`, form);
-  if (r.status !== 200 || r.data?.success === false) throw failure(`creating ${worker}`, r);
+  if (r.status < 200 || r.status > 299 || r.data?.success === false) throw failure(`creating ${worker}`, r);
 }
 
 async function secretNames(f: typeof fetch, cf: DeployCloudflare, worker: string): Promise<Set<string>> {
@@ -158,7 +158,8 @@ async function secretNames(f: typeof fetch, cf: DeployCloudflare, worker: string
 async function putSecret(f: typeof fetch, cf: DeployCloudflare, worker: string, name: string, value: string): Promise<void> {
   const r = await call(f, cf, "PUT", `/accounts/${cf.accountId}/workers/scripts/${encodeURIComponent(worker)}/secrets`,
     JSON.stringify({ name, text: value, type: "secret_text" }), "application/json");
-  if (r.status !== 200 || r.data?.success === false) throw failure(`adding ${name} to ${worker}`, r);
+  // Cloudflare answers 201 for a secret it adds and 200 for one it replaces.
+  if (r.status < 200 || r.status > 299 || r.data?.success === false) throw failure(`adding ${name} to ${worker}`, r);
 }
 
 async function zoneId(f: typeof fetch, cf: DeployCloudflare, name: string): Promise<string | null> {
