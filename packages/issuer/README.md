@@ -576,6 +576,35 @@ the workflow deploys:
   Worker or anything else an approval is meant to guard.
 - Other scopes are `account`, `zones`, `r2-bucket` (as in the manifest) and `custom` (the API token `resources` as they are).
 
+### Hayabuild jobs
+
+A repository that Hayabuild builds from another git server (a Forgejo) has no GitHub Actions run. Its deploy job
+sends the job's identity token instead (`hayabuild-id-token <ISSUER_URL>` on a Hayabuild runner: an EdDSA JWT, keys
+at `<iss>/.well-known/jwks`) to the same `POST /ci/token`, and a rule with `"source": "hayabuild"` matches it:
+
+```jsonc
+{
+  "name": "acme-app-deploy",
+  "source": "hayabuild",
+  "issuer": "https://api.haya.build",        // default; only issuers some rule names are trusted
+  "repository": "forgejo:acme/app",          // Hayabuild's id: <source>:owner/name off GitHub
+  "gitServer": "https://git.acme.dev",       // the git_server claim
+  "ref": "refs/heads/main",
+  "check": "deploy",                         // the hayabuild.json check that runs the deploy
+  "isolation": ["vm", "slot-user"],          // default: the runner_isolation values taken
+  "minutes": 30,
+  "cloudflare": [{ "scope": "worker", "workers": ["<id>"], "permissions": ["Individual Workers Editor"] }]
+  // "approval": "passkey"                   // required when isolation lists "none"
+}
+```
+
+- Only `event: push` matches: Hayabuild says push only for a job a push webhook (or its own poll of the branch)
+  started, with the ref and the check of hayabuild.json at that commit. A job a person or an agent started, or a
+  retry, says `manual` and gets nothing. A Hayabuild rule has no `workflow`, `repositoryId`, `protectedRef` or `environment`.
+- `isolation`: on a runner that says `none`, jobs share one Unix user, so another job of the machine could read this
+  job's request token and ask for its identity token. A rule that takes `none` must ask for a passkey approval.
+- Approval mails and the approval page link the commit on `gitServer`.
+
 ### Deploy approvals
 
 `"approval": "passkey"` on a rule makes its token wait for the owner: a CI rule trusts a branch, and where agents push

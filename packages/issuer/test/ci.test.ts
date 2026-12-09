@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:te
 import { parseCiRules, signedMessage } from "../src/ci";
 import { b64urlDecode, b64urlEncode } from "../src/crypto";
 import worker, { type Env } from "../src/index";
-import { GITHUB_ISSUER, resetJwksCache } from "../src/oidc";
+import { GITHUB_ISSUER, resetHayabuildJwksCache, resetJwksCache } from "../src/oidc";
 import { ed25519Pkcs8, type Passkey, passkey, sqliteD1 } from "./helpers";
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -20,6 +20,9 @@ const RULES = [{
 }];
 
 let rsa: CryptoKeyPair;
+let hb: CryptoKeyPair;
+let hbJwk: JsonWebKey;
+const HB = "https://api.haya.test";
 let other: CryptoKeyPair;
 let signing: { pem: string; x: string };
 let approver: Passkey;
@@ -35,6 +38,8 @@ beforeAll(async () => {
   rsa = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
   other = (await crypto.subtle.generateKey(params, true, ["sign", "verify"])) as CryptoKeyPair;
   signing = await ed25519Pkcs8();
+  hb = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  hbJwk = await crypto.subtle.exportKey("jwk", hb.publicKey);
   approver = await passkey("ES256", "keys.test", AUD);
   stranger = await passkey("ES256", "keys.test", AUD);
 });
@@ -45,6 +50,7 @@ beforeEach(async () => {
   now = realNow();
   Date.now = () => now;
   resetJwksCache();
+  resetHayabuildJwksCache();
   const jwk = await crypto.subtle.exportKey("jwk", rsa.publicKey);
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
@@ -53,6 +59,7 @@ beforeEach(async () => {
     try { body = JSON.parse(String(init.body)); } catch { /* none */ }
     calls.push({ method, url, body });
     const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }));
+    if (url === `${HB}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: hbJwk.x, kid: "hb1", alg: "EdDSA", use: "sig" }] }));
     if (url === `${GITHUB_ISSUER}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ ...jwk, kid: "gh1", alg: "RS256", use: "sig" }] }));
     if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-we", name: "Individual Workers Editor" }, { id: "pg-ws", name: "Workers Scripts Write" }]);
     if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") return ok({ id: "ci-token-1", value: "ci-value-1" });
@@ -384,5 +391,101 @@ describe("deploy approvals", () => {
     // Deployed tree against asked tree (two dots), not from their merge base.
     expect(html).toContain('d.previousSha + ".." + d.sha');
     expect(html).toContain("function permissionGroups(");
+  });
+});
+
+describe("Hayabuild jobs", () => {
+  const SHA = "c".repeat(40);
+  const REPO = "forgejo:acme/app";
+  const rule = (over: Record<string, unknown> = {}) => ({
+    name: "app-stage", source: "hayabuild", issuer: HB, repository: REPO, gitServer: "https://git.acme.test",
+    ref: "refs/heads/stage", check: "deploy", minutes: 30,
+    cloudflare: [{ scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] }], ...over
+  });
+  const hbEnv = (...rules: Record<string, unknown>[]): Partial<Env> => ({
+    CI_RULES: JSON.stringify(rules.length ? rules : [rule()]),
+    APPROVERS: JSON.stringify([{ id: approver.id, name: "owner", publicKey: approver.publicKey }]),
+    NOTIFY_EMAIL_TOKEN: "mail-token", NOTIFY_FROM: "keys@keys.test", NOTIFY_TO: "owner@keys.test"
+  });
+  let n = 0;
+  async function job(over: Record<string, unknown> = {}, opts: { key?: CryptoKey; alg?: string } = {}) {
+    const part = (v: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(v)));
+    const head = part({ alg: opts.alg ?? "EdDSA", typ: "JWT", kid: "hb1" });
+    const body = part({
+      iss: HB, sub: `repo:${REPO}:ref:refs/heads/stage`, aud: AUD, iat: Math.floor(now / 1000), nbf: Math.floor(now / 1000) - 5, exp: Math.floor(now / 1000) + 300,
+      jti: `hb-${++n}`, repository: REPO, repository_owner: "forgejo:acme", owner: "forgejo:acme", ref: "refs/heads/stage", sha: SHA, event: "push",
+      job_id: `job_${n}`, git_server: "https://git.acme.test", check: "deploy", runner_isolation: "slot-user", ...over
+    });
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, opts.key ?? hb.privateKey, new TextEncoder().encode(`${head}.${body}`)));
+    return `${head}.${body}.${b64urlEncode(sig)}`;
+  }
+  const minted = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/tokens"));
+
+  test("a push job of the rule's check, repository, server and ref on an isolated runner gets the token", async () => {
+    const res = await call("/ci/token", await job(), undefined, hbEnv());
+    expect(res.status).toBe(200);
+    expect(res.data).toMatchObject({ rule: "app-stage", cloudflareToken: "ci-value-1" });
+    expect(minted()[0].body.name).toBe("ci app-stage job_1");
+    expect(db.sqlite.query("SELECT rule, repository, run_id FROM ci_tokens").all()).toEqual([{ rule: "app-stage", repository: REPO, run_id: "job_1" }]);
+  });
+
+  test("anything else is refused", async () => {
+    const other = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const cases: [string, number][] = [
+      // Started by a person or an agent (any ref they like), or a pull request.
+      [await job({ event: "manual" }), 403],
+      [await job({ event: "pull_request", ref: "refs/pull/1/merge" }), 403],
+      [await job({ ref: "refs/heads/feature" }), 403],
+      [await job({ check: "test" }), 403],
+      [await job({ repository: "forgejo:acme/other" }), 403],
+      [await job({ git_server: "https://git.evil.test" }), 403],
+      [await job({ runner_isolation: "none" }), 403],
+      [await job({ runner_isolation: undefined }), 403],
+      [await job({ aud: "https://elsewhere.test" }), 401],
+      [await job({ exp: Math.floor(now / 1000) - 1 }), 401],
+      [await job({}, { key: other.privateKey }), 401],
+      // An issuer no rule names is GitHub's to judge (and it is not GitHub).
+      [await job({ iss: "https://evil.test" }), 401],
+    ];
+    for (const [token, status] of cases) {
+      db.sqlite.run("DELETE FROM ci_tokens");
+      expect((await call("/ci/token", token, undefined, hbEnv())).status).toBe(status);
+    }
+    expect(minted()).toHaveLength(0);
+    // A GitHub rule never matches a Hayabuild token, nor the other way round.
+    const gh = await call("/ci/token", await oidc(), undefined, hbEnv());
+    expect(gh.status).toBe(403);
+  });
+
+  test("rules: push only; no workflow; isolation none only with a passkey approval", () => {
+    expect(() => parseCiRules([rule({ events: ["push", "manual"] })])).toThrow(/push events only/);
+    expect(() => parseCiRules([rule({ workflow: ".github/workflows/x.yml" })])).toThrow(/no workflow/);
+    expect(() => parseCiRules([rule({ check: undefined })])).toThrow(/check/);
+    expect(() => parseCiRules([rule({ isolation: ["none"] })])).toThrow(/approval/);
+    expect(() => parseCiRules([rule({ isolation: ["root"] })])).toThrow(/isolation/);
+    expect(parseCiRules([rule({ isolation: ["none", "slot-user"], approval: "passkey" })])[0]).toMatchObject({ source: "hayabuild", isolation: ["none", "slot-user"], workflow: "hayabuild.json#deploy", repositoryId: "" });
+    expect(parseCiRules([rule({ issuer: undefined })])[0].issuer).toBe("https://api.haya.build");
+  });
+
+  test("production on any runner waits for the owner's passkey, with the commit on its own git server", async () => {
+    const prod = rule({ name: "app-prod", ref: "refs/heads/main", isolation: ["vm", "slot-user", "none"], approval: "passkey" });
+    const over = hbEnv(rule(), prod);
+    const first = await call("/ci/token", await job({ ref: "refs/heads/main", runner_isolation: "none" }), undefined, over);
+    expect(first.status).toBe(202);
+    expect(first.data).toMatchObject({ status: "approval_pending", rule: "app-prod", sha: SHA });
+    const mail = calls.filter((c) => c.url.endsWith("/email/sending/send"));
+    expect(mail).toHaveLength(1);
+    expect(mail[0].body.text).toContain(`https://git.acme.test/acme/app/commit/${SHA}`);
+    const view = await call(`/ci/approvals/${first.data.approval}`, null, {}, over);
+    expect(view.data).toMatchObject({ repository: REPO, repoUrl: "https://git.acme.test/acme/app", workflow: "hayabuild.json#deploy" });
+    const options = await call(`/ci/approvals/${first.data.approval}/approve/options`, null, {}, over);
+    expect((await call(`/ci/approvals/${first.data.approval}/approve`, null, { credential: await approver.sign(options.data.publicKey.challenge) }, over)).status).toBe(200);
+    const token = await call("/ci/token", await job({ ref: "refs/heads/main", runner_isolation: "none" }), undefined, over);
+    expect(token.status).toBe(200);
+    expect(token.data).toMatchObject({ rule: "app-prod", cloudflareToken: "ci-value-1" });
+    // Stage needs no approval, but still an isolated runner.
+    db.sqlite.run("DELETE FROM ci_tokens");
+    expect((await call("/ci/token", await job(), undefined, over)).status).toBe(200);
+    expect((await call("/ci/token", await job({ runner_isolation: "none" }), undefined, over)).status).toBe(403);
   });
 });
