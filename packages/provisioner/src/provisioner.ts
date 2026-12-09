@@ -25,6 +25,10 @@ import {
   brandEntry, type BrandStoreWriter, emailCanonical, type EmailCloudflare, type EmailSpec, EmailSpecError, type EmailSteps, ensureSending, parseEmailSpec,
   signBrands
 } from "./brands";
+import {
+  type DeployCloudflare, deployCanonical, deployEntries, type DeployResolved, deployRows, type DeploySpec, DeploySpecError, type DeploySteps,
+  type DeployStoreWriter, deployWorkers, parseDeploySpec, runDeploySetup, signDeployRules
+} from "./deploy";
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -76,6 +80,13 @@ export interface ProvisionerConfig {
   brandStore?: BrandStoreWriter | null;
   brandStoreKey?: string;
   emailBlockedDomains?: string[];
+  // The deploy part (src/deploy.ts): a token that may create Workers, write their secrets and read zones (default: the
+  // cloudflare token above), the KV namespace the issuer reads the signed deploy rules from, and the git servers
+  // Hayabuild deploys are offered for (server URL -> the source id Hayabuild's job tokens use).
+  deployCloudflare?: DeployCloudflare | null;
+  deployStore?: DeployStoreWriter | null;
+  deployStoreKey?: string;
+  deploySources?: Record<string, string>;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -97,6 +108,8 @@ const DOMAIN_POLL_MS = 3 * 86_400_000;
 const DOMAIN_REFRESH_MS = 20_000;
 const EMAIL_RETRY_MS = 30 * 60_000;
 const EMAIL_GIVE_UP_MS = 14 * 86_400_000;
+const DEPLOY_RETRY_MS = 30 * 60_000;
+const DEPLOY_GIVE_UP_MS = 14 * 86_400_000;
 
 export function requestCode(): string {
   let chars = "";
@@ -124,6 +137,7 @@ export interface Plan {
   backend?: BackendSpec | null;
   domain?: DomainSpec | null;
   email?: EmailSpec | null;
+  deploy?: DeploySpec | null;
 }
 
 // What the hash covers, in order. A plan without an apple or a backend block hashes exactly as before they existed, so
@@ -132,12 +146,14 @@ export interface Plan {
 // With a domain block both slots are always there (null when absent) and the domain's canonical form comes last, so
 // the backend stays at the same index and plans without a domain hash as before. An email block works the same way:
 // the apple, backend and domain slots are always there with it (null when absent) and its canonical form comes last.
+// A deploy block likewise comes after an email slot (null when absent).
 export const planParts = (plan: Plan): unknown[] => [
   plan.product, plan.worker, plan.secretName, [...plan.providers].sort(), plan.days, plan.audience,
-  ...(plan.apple || plan.backend || plan.domain || plan.email ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
-  ...(plan.backend || plan.domain || plan.email ? [plan.backend ? backendCanonical(plan.backend) : null] : []),
-  ...(plan.domain || plan.email ? [plan.domain ? domainCanonical(plan.domain) : null] : []),
-  ...(plan.email ? [emailCanonical(plan.email)] : [])
+  ...(plan.apple || plan.backend || plan.domain || plan.email || plan.deploy ? [plan.apple ? appleCanonical(plan.apple) : null] : []),
+  ...(plan.backend || plan.domain || plan.email || plan.deploy ? [plan.backend ? backendCanonical(plan.backend) : null] : []),
+  ...(plan.domain || plan.email || plan.deploy ? [plan.domain ? domainCanonical(plan.domain) : null] : []),
+  ...(plan.email || plan.deploy ? [plan.email ? emailCanonical(plan.email) : null] : []),
+  ...(plan.deploy ? [deployCanonical(plan.deploy)] : [])
 ];
 export const planHash = (plan: Plan) => sha256b64(JSON.stringify(planParts(plan)));
 
@@ -151,7 +167,12 @@ interface RequestRow {
   id: string; code: string; product: string; worker: string; secret_name: string; providers: string; days: number;
   audience: string | null; plan_hash: string; note: string; requested_by: string; status: string; created_at: number; expires_at: number;
   decided_at: number | null; decided_by: string | null; token_gid: string | null; error: string | null; apple?: string | null; backend?: string | null;
-  domain?: string | null; email?: string | null;
+  domain?: string | null; email?: string | null; deploy?: string | null;
+}
+
+interface DeployRow {
+  request_id: string; product: string; state: string; steps: string; resolved: string; attempts: number; created_at: number; updated_at: number;
+  next_at: number; until_at: number; mailed: string | null;
 }
 
 interface EmailRow {
@@ -189,7 +210,8 @@ export class Provisioner {
     return {
       product: row.product, worker: row.worker, secretName: row.secret_name, providers: JSON.parse(row.providers), days: row.days,
       audience: row.audience ?? null, apple: row.apple ? JSON.parse(row.apple) : null, backend: row.backend ? JSON.parse(row.backend) : null,
-      domain: row.domain ? JSON.parse(row.domain) : null, email: row.email ? JSON.parse(row.email) : null
+      domain: row.domain ? JSON.parse(row.domain) : null, email: row.email ? JSON.parse(row.email) : null,
+      deploy: row.deploy ? JSON.parse(row.deploy) : null
     };
   }
 
@@ -200,8 +222,25 @@ export class Provisioner {
       providers: plan.providers, days: plan.days, audience: plan.audience, note: row.note, requestedBy: row.requested_by,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), decidedAt: iso(row.decided_at), decidedBy: row.decided_by,
       token: row.token_gid, error: row.error, apple: plan.apple, backend: plan.backend ?? null, domain: plan.domain ?? null,
-      email: plan.email ?? null
+      email: plan.email ?? null, deploy: plan.deploy ?? null
     };
+  }
+
+  private async deployOf(id: string) {
+    return this.db.prepare("SELECT * FROM deploy_setups WHERE request_id = ?").bind(id).first<DeployRow>();
+  }
+
+  private deployView(run: DeployRow | null) {
+    if (!run) return null;
+    const resolved = JSON.parse(run.resolved) as DeployResolved;
+    return {
+      state: run.state, steps: JSON.parse(run.steps) as DeploySteps, workers: resolved.workers, attempts: run.attempts, updatedAt: iso(run.updated_at),
+      nextAt: run.state === "waiting" ? iso(run.next_at) : null, until: iso(run.until_at)
+    };
+  }
+
+  private get deployCloudflare(): DeployCloudflare | null {
+    return this.config.deployCloudflare ?? this.config.cloudflare ?? null;
   }
 
   private async emailOf(id: string) {
@@ -267,7 +306,7 @@ export class Provisioner {
     return asker;
   }
 
-  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown; domain?: unknown; email?: unknown }) {
+  async create(request: Request, body: { product?: unknown; worker?: unknown; secretName?: unknown; providers?: unknown; days?: unknown; note?: unknown; apple?: unknown; backend?: unknown; domain?: unknown; email?: unknown; deploy?: unknown }) {
     const asker = await this.asker(request);
     const product = String(body?.product ?? "");
     const worker = String(body?.worker ?? product);
@@ -300,7 +339,15 @@ export class Provisioner {
       throw err;
     }
     if (email && !this.config.brandStore) throw new HttpError(503, "email_not_configured", "This provisioner has no brand store (BRAND_STORE)");
-    if (!providers.length && !apple && !backend && !ask && !email) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple, backend, domain or email block)");
+    let deploy: DeploySpec | null;
+    try { deploy = parseDeploySpec(body?.deploy, worker, { sources: this.config.deploySources, protectedWorkers: this.config.protectedWorkers }); } catch (err) {
+      if (err instanceof DeploySpecError) throw new HttpError(400, "bad_deploy", err.message);
+      throw err;
+    }
+    if (deploy && (!this.config.deployStore || !this.deployCloudflare || !this.config.signingKey)) {
+      throw new HttpError(503, "deploy_not_configured", "This provisioner cannot set up Hayabuild deploys (DEPLOY_RULES_STORE, a Cloudflare token and the signing key)");
+    }
+    if (!providers.length && !apple && !backend && !ask && !email && !deploy) throw new HttpError(400, "no_providers", "providers: the gateway routes the product needs (or an apple, backend, domain, email or deploy block)");
     const unknown = providers.filter((p) => !this.config.providers.includes(p));
     if (unknown.length) throw new HttpError(400, "provider_not_offered", `Not offered: ${unknown.join(", ")}`);
     const days = Number(body?.days ?? this.config.maxDays);
@@ -318,18 +365,19 @@ export class Provisioner {
       }
     }
     const now = this.now();
-    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend, domain, email };
+    const plan: Plan = { product, worker, secretName, providers, days, audience: this.config.audience ?? null, apple, backend, domain, email, deploy };
     const row: RequestRow = {
       id: `pr-${randomHex(10)}`, code: requestCode(), product, worker, secret_name: secretName, providers: JSON.stringify(providers), days,
       audience: plan.audience, plan_hash: await planHash(plan), note, requested_by: asker.env, status: "pending", created_at: now, expires_at: now + PENDING_MS,
       decided_at: null, decided_by: null, token_gid: null, error: null, apple: apple ? JSON.stringify(apple) : null,
-      backend: backend ? backendCanonical(backend) : null, domain: domain ? domainCanonical(domain) : null, email: email ? emailCanonical(email) : null
+      backend: backend ? backendCanonical(backend) : null, domain: domain ? domainCanonical(domain) : null, email: email ? emailCanonical(email) : null,
+      deploy: deploy ? deployCanonical(deploy) : null
     };
     await this.db.prepare(
-      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend, domain, email)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`
-    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend, row.domain, row.email).run();
-    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}${domain ? ` domain ${domain.name} ${domain.total} ${domain.currency}` : ""}${email ? ` email ${email.domain}` : ""}`);
+      `INSERT INTO requests (id, code, product, worker, secret_name, providers, days, audience, plan_hash, note, requested_by, status, created_at, expires_at, apple, backend, domain, email, deploy)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(row.id, row.code, product, worker, secretName, row.providers, days, plan.audience, row.plan_hash, note, asker.env, now, row.expires_at, row.apple, row.backend, row.domain, row.email, row.deploy).run();
+    await this.audit("request", row.id, product, `env:${asker.env}`, `${worker} ${secretName} ${providers.join(",")} ${days}d${apple ? ` apple ${apple.bundleId}` : ""}${backend ? ` backend ${backend.product}` : ""}${domain ? ` domain ${domain.name} ${domain.total} ${domain.currency}` : ""}${email ? ` email ${email.domain}` : ""}${deploy ? ` deploy ${deployWorkers(deploy).map((w) => w.worker).join(",")}` : ""}`);
     const notified = await this.notify(row);
     console.log(JSON.stringify({ event: "provision_requested", request: row.id, product, worker, by: asker.env, notified }));
     return { request: this.view(row), code: row.code, approveUrl: approvalLink(this.config.approveUrl, row.code), notified };
@@ -344,7 +392,8 @@ export class Provisioner {
       id: row.id, status: row.status, token: row.token_gid, error: row.error, apple: this.setupView(await this.setupOf(row.id), this.plan(row).apple),
       backend: this.backendView(await this.backendOf(row.id)),
       domain: this.domainView(await this.refreshDomain(await this.domainOf(row.id), DOMAIN_REFRESH_MS)),
-      email: this.emailView(await this.emailOf(row.id))
+      email: this.emailView(await this.emailOf(row.id)),
+      deploy: this.deployView(await this.deployOf(row.id))
     };
   }
 
@@ -355,13 +404,15 @@ export class Provisioner {
     if (!REQUEST_ID.test(id)) throw new HttpError(404, "not_found", "No such request");
     const setup = await this.setupOf(id);
     const emailRun = await this.emailOf(id);
+    const deployRun = await this.deployOf(id);
     const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(id).first<RequestRow>();
-    if ((!setup && !emailRun) || !row) throw new HttpError(404, "not_found", "This request has no App Store or email setup");
+    if ((!setup && !emailRun && !deployRun) || !row) throw new HttpError(404, "not_found", "This request has no App Store, email or deploy setup");
     const apple = this.plan(row).apple;
     const email = emailRun ? this.emailView(emailRun.state === "waiting" ? await this.runEmail(emailRun) : emailRun) : null;
-    if (!setup) return { id, apple: null, email };
-    if (setup.state !== "waiting") return { id, apple: this.setupView(setup, apple), email };
-    return { id, apple: this.setupView(await this.runSetup(setup), apple), email };
+    const deploy = deployRun ? this.deployView(deployRun.state === "waiting" ? await this.runDeploy(deployRun) : deployRun) : null;
+    if (!setup) return { id, apple: null, email, deploy };
+    if (setup.state !== "waiting") return { id, apple: this.setupView(setup, apple), email, deploy };
+    return { id, apple: this.setupView(await this.runSetup(setup), apple), email, deploy };
   }
 
   private async byCode(code: unknown): Promise<RequestRow> {
@@ -383,7 +434,8 @@ export class Provisioner {
     const row = await this.byCode(body?.code);
     return {
       request: { ...this.view(row), appleSetup: this.setupView(await this.setupOf(row.id), this.plan(row).apple), backendRun: this.backendView(await this.backendOf(row.id)),
-        domainRun: this.domainView(await this.domainOf(row.id)), emailRun: this.emailView(await this.emailOf(row.id)) }
+        domainRun: this.domainView(await this.domainOf(row.id)), emailRun: this.emailView(await this.emailOf(row.id)),
+        deployRun: this.deployView(await this.deployOf(row.id)) }
     };
   }
 
@@ -493,6 +545,7 @@ export class Provisioner {
   private async checkPlan(row: RequestRow) {
     const plan = this.plan(row);
     if (this.config.protectedWorkers.includes(plan.worker)) throw new HttpError(403, "worker_protected", "That Worker is not provisioned here");
+    if (plan.deploy && deployWorkers(plan.deploy).some((w) => this.config.protectedWorkers.includes(w.worker))) throw new HttpError(403, "worker_protected", "That Worker is not provisioned here");
     const gone = plan.providers.filter((p) => !this.config.providers.includes(p));
     if (gone.length) throw new HttpError(409, "provider_not_offered", `No longer offered: ${gone.join(", ")}`);
     if (plan.days > this.config.maxDays) throw new HttpError(409, "bad_days", `days: 1-${this.config.maxDays}`);
@@ -525,6 +578,7 @@ export class Provisioner {
     if (plan.backend && !this.config.backendRunnerTokenHash) throw new HttpError(503, "backend_not_configured", "This provisioner has no TYO runner for backend plans");
     if (plan.domain && !this.config.registrar) throw new HttpError(503, "domain_not_configured", "This provisioner cannot register domains");
     if (plan.email && !this.config.brandStore) throw new HttpError(503, "email_not_configured", "This provisioner has no brand store (BRAND_STORE)");
+    if (plan.deploy && (!this.config.deployStore || !this.deployCloudflare || !key)) throw new HttpError(503, "deploy_not_configured", "This provisioner cannot set up Hayabuild deploys");
     const now = this.now();
     const claim = await this.db.prepare("UPDATE requests SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending' AND expires_at > ?")
       .bind(now, approver, row.id, now).run();
@@ -537,12 +591,14 @@ export class Provisioner {
     // The brand email after the domain: when the same plan registers the domain, its zone may not exist yet, and the
     // setup waits for it.
     const emailRun = plan.email ? await this.startEmail(row, plan.email) : null;
+    // The Workers before the gateway token: a Worker the plan creates must exist before its secret can be written.
+    const deployRun = plan.deploy ? await this.startDeploy(row) : null;
     if (!plan.providers.length) {
-      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : "", plan.email ? `email ${plan.email.domain}` : ""].filter(Boolean).join("; "));
+      await this.audit("approve", row.id, plan.product, approver, [plan.apple ? `apple ${plan.apple.bundleId}` : "", plan.backend ? `backend ${plan.backend.product}` : "", plan.domain ? `domain ${plan.domain.name}` : "", plan.email ? `email ${plan.email.domain}` : "", plan.deploy ? `deploy ${plan.deploy.repository}` : ""].filter(Boolean).join("; "));
       const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
       return {
         ...this.view({ ...row, status: "approved", decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-        backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun)
+        backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun), deployRun: this.deployView(deployRun)
       };
     }
     const gid = `pg-${randomHex(10)}`;
@@ -566,7 +622,7 @@ export class Provisioner {
       await this.publishRevoked();
       await this.audit("write_failed", row.id, plan.product, approver, message);
       console.error(`provision ${row.id}: ${message}`);
-      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun) };
+      return { ...this.view({ ...row, status: "failed", error: message, token_gid: gid, decided_at: now, decided_by: approver }), backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun), deployRun: this.deployView(deployRun) };
     }
     const replaced = await this.db.prepare(
       "UPDATE tokens SET revoked_at = ?, revoked_by = ? WHERE worker = ? AND secret_name = ? AND gid != ? AND revoked_at IS NULL RETURNING gid"
@@ -581,7 +637,7 @@ export class Provisioner {
     const setup = plan.apple ? await this.startSetup(row, plan.apple) : null;
     return {
       ...this.view({ ...row, status: "approved", token_gid: gid, decided_at: now, decided_by: approver }), appleSetup: this.setupView(setup, plan.apple),
-      backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun)
+      backendRun: this.backendView(backendRun), domainRun: this.domainView(domainRun), emailRun: this.emailView(emailRun), deployRun: this.deployView(deployRun)
     };
   }
 
@@ -761,6 +817,69 @@ export class Provisioner {
     return next;
   }
 
+  // The deploy steps of an approved plan: recorded, then run once now; the cron runs what is still waiting.
+  private async startDeploy(row: RequestRow): Promise<DeployRow> {
+    const now = this.now();
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO deploy_setups (request_id, product, state, steps, resolved, created_at, updated_at, next_at, until_at)
+       VALUES (?, ?, 'waiting', '{}', '{"workers":{},"zones":{}}', ?, ?, ?, ?)`
+    ).bind(row.id, row.product, now, now, now, now + DEPLOY_GIVE_UP_MS).run();
+    return this.runDeploy((await this.deployOf(row.id))!);
+  }
+
+  private async runDeploy(run: DeployRow): Promise<DeployRow> {
+    const row = await this.db.prepare("SELECT * FROM requests WHERE id = ?").bind(run.request_id).first<RequestRow>();
+    const deploy = row ? this.plan(row).deploy : null;
+    const cf = this.deployCloudflare;
+    if (!row || !deploy || !cf) return run;
+    const { steps, resolved, done } = await runDeploySetup(this.f, cf, deploy, JSON.parse(run.resolved) as DeployResolved);
+    const now = this.now();
+    // The rules are written whatever is still waiting: a Worker that is ready can deploy while a zone is not found yet.
+    const published = await this.publishDeployRules(run.request_id, resolved);
+    if (published !== true) steps.rules = `error: ${published}`;
+    else steps.rules = deployEntries(run.request_id, row.product, deploy, resolved).length ? "published" : "waiting";
+    const ok = done && published === true;
+    const state = ok ? "done" : now >= run.until_at ? "failed" : "waiting";
+    const next: DeployRow = {
+      ...run, state, steps: JSON.stringify(steps), resolved: JSON.stringify(resolved), attempts: run.attempts + 1, updated_at: now, next_at: now + DEPLOY_RETRY_MS
+    };
+    await this.db.prepare("UPDATE deploy_setups SET state = ?, steps = ?, resolved = ?, attempts = ?, updated_at = ?, next_at = ? WHERE request_id = ?")
+      .bind(next.state, next.steps, next.resolved, next.attempts, next.updated_at, next.next_at, run.request_id).run();
+    if (next.state !== run.state || next.steps !== run.steps) {
+      await this.audit(`deploy_${next.state}`, run.request_id, run.product, null, next.steps);
+      console.log(JSON.stringify({ event: "deploy_setup", request: run.request_id, product: run.product, state: next.state, steps }));
+    }
+    return next;
+  }
+
+  // Signs the deploy rules of every approved plan into the store the issuer reads. `pending` is the outcome of a setup
+  // that has not been saved yet. true, or why it could not.
+  async publishDeployRules(pendingId?: string, pending?: DeployResolved): Promise<true | string> {
+    const store = this.config.deployStore;
+    const key = this.config.signingKey;
+    if (!store) return "no deploy rule store (DEPLOY_RULES_STORE)";
+    if (!key) return "no signing key";
+    const { results } = await this.db.prepare(
+      "SELECT r.id, r.product, r.deploy, d.resolved FROM deploy_setups d JOIN requests r ON r.id = d.request_id WHERE r.status = 'approved' AND r.deploy IS NOT NULL ORDER BY d.created_at"
+    ).all<{ id: string; product: string; deploy: string; resolved: string }>();
+    // A Worker asked for again (another repository, say): the latest approval wins.
+    const byName = new Map<string, ReturnType<typeof deployEntries>[number]>();
+    for (const r of results) {
+      const resolved = r.id === pendingId && pending ? pending : JSON.parse(r.resolved) as DeployResolved;
+      for (const entry of deployEntries(r.id, r.product, JSON.parse(r.deploy) as DeploySpec, resolved)) {
+        byName.delete(entry.name);
+        byName.set(entry.name, entry);
+      }
+    }
+    try {
+      await store.put(this.config.deployStoreKey || "deploy-rules", await signDeployRules(key, [...byName.values()], this.now()));
+      return true;
+    } catch (err) {
+      console.error(`deploy rules: the store could not be written: ${(err as Error).message}`);
+      return `the deploy rule store could not be written: ${(err as Error).message.slice(0, 120)}`;
+    }
+  }
+
   // Signs every approved brand into the store the mail sender reads. true, or why it could not.
   async publishBrands(): Promise<true | string> {
     const store = this.config.brandStore;
@@ -862,6 +981,15 @@ export class Provisioner {
     const { results: emails } = await this.db.prepare("SELECT * FROM email_setups WHERE state = 'waiting' AND next_at <= ? ORDER BY next_at LIMIT 10").bind(now).all<EmailRow>();
     for (const run of emails) {
       try { await this.runEmail(run); } catch (err) { console.error(`email setup ${run.request_id}: ${(err as Error).message}`); }
+    }
+    const { results: deploys } = await this.db.prepare("SELECT * FROM deploy_setups WHERE state = 'waiting' AND next_at <= ? ORDER BY next_at LIMIT 10").bind(now).all<DeployRow>();
+    for (const run of deploys) {
+      try { await this.runDeploy(run); } catch (err) { console.error(`deploy setup ${run.request_id}: ${(err as Error).message}`); }
+    }
+    // Rewritten on every run: the issuer does not rely on a list that has not been renewed for a day.
+    if (this.config.deployStore) {
+      const any = await this.db.prepare("SELECT 1 AS x FROM deploy_setups LIMIT 1").first<{ x: number }>();
+      if (any) await this.publishDeployRules();
     }
     // A lost write is made good: the store always holds every approved brand.
     if (this.config.brandStore && !emails.length) {
@@ -1011,10 +1139,12 @@ export class Provisioner {
             ? `${row.requested_by} 申请为产品 ${row.product} 在 Cloudflare 注册域名 ${plan.domain.name}。批准后立即从账户默认的付款方式扣款，不能退款。`
             : plan.backend
               ? `${row.requested_by} 申请为产品 ${row.product} 准备 TYO 后端。`
+              : plan.deploy && !plan.email
+              ? `${row.requested_by} 申请让产品 ${row.product} 从 Hayabuild 部署：建好下面的 Worker，每次部署要你用 passkey 批准。`
               : `${row.requested_by} 申请让产品 ${row.product} 用自己的品牌和域名发账户邮件。`,
       rows: [
         ["产品", plan.product], ...(plan.providers.length ? [["写入", `${plan.worker} → ${plan.secretName}`], ["服务商", plan.providers.join(", ")], ["有效期", `${plan.days} 天`]] as [string, string][] : []),
-        ...appleRows(plan.apple, true, this.config.appleTeamId), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ...emailRows(plan.email ?? null, true), ["备注", row.note], ["申请编号", row.id]
+        ...appleRows(plan.apple, true, this.config.appleTeamId), ...backendRows(plan.backend ?? null, true), ...domainRows(plan.domain ?? null, true), ...emailRows(plan.email ?? null, true), ...deployRows(plan.deploy ?? null, true), ["备注", row.note], ["申请编号", row.id]
       ],
       button: { href: link, label: "查看并批准" },
       code: row.code,
@@ -1033,10 +1163,12 @@ export class Provisioner {
             ? `${row.requested_by} asks to register ${plan.domain.name} with Cloudflare for the product ${row.product}. Approving charges the account's default payment method at once; it cannot be refunded.`
             : plan.backend
               ? `${row.requested_by} asks to set up the TYO backend of ${row.product}.`
+              : plan.deploy && !plan.email
+              ? `${row.requested_by} asks to let ${row.product} deploy from Hayabuild: the Workers below are set up, and each deploy waits for your passkey.`
               : `${row.requested_by} asks to let ${row.product} send its account mail as its own brand from its own domain.`,
       rows: [
         ["Product", plan.product], ...(plan.providers.length ? [["Writes into", `${plan.worker} → ${plan.secretName}`], ["Providers", plan.providers.join(", ")], ["Valid for", `${plan.days} days`]] as [string, string][] : []),
-        ...appleRows(plan.apple, false, this.config.appleTeamId), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ...emailRows(plan.email ?? null, false), ["Note", row.note], ["Request", row.id]
+        ...appleRows(plan.apple, false, this.config.appleTeamId), ...backendRows(plan.backend ?? null, false), ...domainRows(plan.domain ?? null, false), ...emailRows(plan.email ?? null, false), ...deployRows(plan.deploy ?? null, false), ["Note", row.note], ["Request", row.id]
       ],
       button: { href: link, label: "Review and approve" },
       code: row.code,

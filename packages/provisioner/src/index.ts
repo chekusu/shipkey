@@ -7,7 +7,7 @@
 //   GET  {base}/revoked               {"revoked": [...]}: revoked product tokens that have not expired
 //   POST {base}/requests              an approved environment asks for a product token (Bearer: its gateway token)
 //   GET  {base}/requests/<id>         status (and the App Store setup, the TYO run, the domain and the brand email, when the plan has them)
-//   POST {base}/requests/<id>/retry   the asker runs the App Store and brand-email steps again now (Bearer: its gateway token)
+//   POST {base}/requests/<id>/retry   the asker runs the App Store, brand-email and deploy steps again now (Bearer: its gateway token)
 //   POST {base}/approvals/find        {code} -> the request and its plan
 //   POST {base}/actions/options       {action, code | token} -> passkey options
 //   POST {base}/actions/act           {action, code | token, credential}
@@ -25,6 +25,7 @@ import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
 import { PoolKeeper, type PoolStoreWriter } from "./pools";
 import type { BrandStoreWriter } from "./brands";
+import { DEFAULT_DEPLOY_SOURCES, type DeployStoreWriter } from "./deploy";
 import { parseGatewayKeys, Vault } from "./vault";
 
 export interface Env {
@@ -72,6 +73,11 @@ export interface Env {
   BRAND_STORE_KEY?: string;              // default "brands"
   CLOUDFLARE_EMAIL_TOKEN?: string;       // secret: Email Sending Edit, DNS Edit and Zone Read on the product zones; nothing else needs it
   EMAIL_BLOCKED_DOMAINS?: unknown;       // domains (and their subdomains) a product brand may never send from
+  // The deploy part (src/deploy.ts), optional.
+  DEPLOY_RULES_STORE?: DeployStoreWriter; // KV binding: the namespace the issuer reads the signed Hayabuild deploy rules from
+  DEPLOY_RULES_STORE_KEY?: string;       // default "deploy-rules"
+  CLOUDFLARE_DEPLOY_TOKEN?: string;      // secret: may create Workers, write their secrets and read zones; default CLOUDFLARE_PROVISION_TOKEN
+  DEPLOY_GIT_SOURCES?: unknown;          // {"<server URL>": "<Hayabuild source id>"}: servers deploys are offered for (default github.com, git.chekusu.com)
   // Password manager to gateway (src/vault.ts), optional.
   ISSUER_DB?: D1Database;                // the issuer's database: paired devices are read from it, nothing is written
   GATEWAY_WORKER?: string;               // the Worker whose secrets the vault is copied into
@@ -117,6 +123,13 @@ async function limited(env: Env, request: Request, bucket: string): Promise<bool
 }
 
 let keyCache: { text: string; key: SigningKey } | null = null;
+function deploySources(value: unknown): Record<string, string> {
+  let v = value;
+  if (typeof v === "string") { try { v = v.trim() ? JSON.parse(v) : null; } catch { v = null; } }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return DEFAULT_DEPLOY_SOURCES;
+  return Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([url, id]) => /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(url) && /^[a-z0-9-]{0,31}$/.test(String(id))).map(([url, id]) => [url, String(id)]));
+}
+
 async function signingKey(text: string | undefined): Promise<SigningKey | null> {
   if (!text) return null;
   if (keyCache?.text !== text) keyCache = { text, key: await importSigningKey(text) };
@@ -180,6 +193,12 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
     brandStore: env.BRAND_STORE && typeof env.BRAND_STORE.put === "function" ? env.BRAND_STORE : null,
     brandStoreKey: env.BRAND_STORE_KEY || "brands",
     emailBlockedDomains: list(env.EMAIL_BLOCKED_DOMAINS),
+    deployStore: env.DEPLOY_RULES_STORE && typeof env.DEPLOY_RULES_STORE.put === "function" ? env.DEPLOY_RULES_STORE : null,
+    deployStoreKey: env.DEPLOY_RULES_STORE_KEY || "deploy-rules",
+    deployCloudflare: env.CLOUDFLARE_DEPLOY_TOKEN && env.CLOUDFLARE_ACCOUNT_ID
+      ? { api: env.CLOUDFLARE_API || "https://api.cloudflare.com/client/v4", accountId: env.CLOUDFLARE_ACCOUNT_ID, token: env.CLOUDFLARE_DEPLOY_TOKEN }
+      : null,
+    deploySources: deploySources(env.DEPLOY_GIT_SOURCES),
     hayabuild: env.HAYABUILD_API && env.HAYABUILD_OPERATOR_TOKEN && env.HAYABUILD_USER_ID
       ? { api: env.HAYABUILD_API, token: env.HAYABUILD_OPERATOR_TOKEN, userId: env.HAYABUILD_USER_ID, ascKey: env.HAYABUILD_ASC_KEY || "chekusu" }
       : null,

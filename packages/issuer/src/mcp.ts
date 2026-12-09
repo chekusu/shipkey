@@ -24,7 +24,7 @@ export { type Answer, RpcError, serveMcp } from "./mcp-transport";
 
 export interface McpContext {
   issuer: Issuer;
-  deploys: () => Deploys;
+  deploys: () => Deploys | Promise<Deploys>;
   manifest: unknown;                 // GRANT_MANIFEST
   name: string;                      // RP_NAME
   origin: string;                    // the approval page's origin
@@ -266,7 +266,7 @@ async function addReason(ctx: McpContext, input: Record<string, any>): Promise<A
 async function checkDeploy(ctx: McpContext, input: Record<string, any>): Promise<Answer> {
   const id = String(input.link ?? "").match(/ca-[0-9a-f]{24}/)?.[0];
   if (!id) throw new HttpError(400, "deploy_id_required", "Give the deploy approval's link or its ca-... id");
-  const view = await ctx.deploys().view(id);
+  const view = await (await ctx.deploys()).view(id);
   const link = `${ctx.origin}${ctx.base}/deploy#${id}`;
   const summary = view.status === "pending"
     ? `The deploy of ${view.repository}@${String(view.sha).slice(0, 7)} waits for the person's passkey: give them ${link}. Then wait; never look for another way to deploy.`
