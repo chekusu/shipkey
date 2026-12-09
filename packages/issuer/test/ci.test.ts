@@ -3,6 +3,7 @@ import { parseCiRules, signedMessage } from "../src/ci";
 import { b64urlDecode, b64urlEncode } from "../src/crypto";
 import worker, { type Env } from "../src/index";
 import { GITHUB_ISSUER, resetHayabuildJwksCache, resetJwksCache } from "../src/oidc";
+import { DEPLOY_SIGNING_CONTEXT, provisionedRule, resetProvisionedCache } from "../src/provisioned";
 import { ed25519Pkcs8, type Passkey, passkey, sqliteD1 } from "./helpers";
 
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -51,6 +52,7 @@ beforeEach(async () => {
   Date.now = () => now;
   resetJwksCache();
   resetHayabuildJwksCache();
+  resetProvisionedCache();
   const jwk = await crypto.subtle.exportKey("jwk", rsa.publicKey);
   globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
@@ -61,7 +63,7 @@ beforeEach(async () => {
     const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result }));
     if (url === `${HB}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: hbJwk.x, kid: "hb1", alg: "EdDSA", use: "sig" }] }));
     if (url === `${GITHUB_ISSUER}/.well-known/jwks`) return new Response(JSON.stringify({ keys: [{ ...jwk, kid: "gh1", alg: "RS256", use: "sig" }] }));
-    if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-we", name: "Individual Workers Editor" }, { id: "pg-ws", name: "Workers Scripts Write" }]);
+    if (url.endsWith("/tokens/permission_groups")) return ok([{ id: "pg-we", name: "Individual Workers Editor" }, { id: "pg-ws", name: "Workers Scripts Write" }, { id: "pg-rw", name: "Workers Routes Write" }, { id: "pg-zr", name: "Zone Read" }, { id: "pg-d1", name: "D1 Write" }]);
     if (url.endsWith(`/accounts/${ACCOUNT}/tokens`) && method === "POST") return ok({ id: "ci-token-1", value: "ci-value-1" });
     if (url.includes("/tokens/ci-token-1") && method === "DELETE") return ok({});
     if (url.endsWith("/email/sending/send")) return ok({});
@@ -487,5 +489,100 @@ describe("Hayabuild jobs", () => {
     db.sqlite.run("DELETE FROM ci_tokens");
     expect((await call("/ci/token", await job(), undefined, over)).status).toBe(200);
     expect((await call("/ci/token", await job({ runner_isolation: "none" }), undefined, over)).status).toBe(403);
+  });
+});
+
+describe("deploy rules the provisioner signed", () => {
+  const SHA = "d".repeat(40);
+  const REPO = "forgejo:acme/app";
+  const ZONE = "aa3d92ef59d2e10961d94d275288e371";
+  let prov: CryptoKeyPair;
+  let provX: string;
+  let store: Map<string, string>;
+  beforeAll(async () => {
+    prov = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    provX = b64urlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", prov.publicKey)));
+  });
+  beforeEach(() => { store = new Map(); });
+  const entry = (over: Record<string, unknown> = {}) => ({
+    name: "p-app", request: "pr-00000000000000000000", product: "app", repository: REPO, gitServer: "https://git.acme.test", ref: "refs/heads/main",
+    check: "deploy", worker: "app", workerId: WORKER, zones: [ZONE], d1: true, ...over
+  });
+  async function sign(rules: unknown[], key = prov.privateKey) {
+    const doc = b64urlEncode(new TextEncoder().encode(JSON.stringify({ v: 1, at: now, rules })));
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(`${DEPLOY_SIGNING_CONTEXT}${doc}`)));
+    store.set("deploy-rules", JSON.stringify({ doc, sig: b64urlEncode(sig) }));
+  }
+  const pEnv = (over: Partial<Env> = {}): Partial<Env> => ({
+    CI_RULES: "[]", DEPLOY_RULES_STORE: { get: async (k: string) => store.get(k) ?? null }, DEPLOY_RULES_KEYS: provX, DEPLOY_RULES_ISSUER: HB,
+    APPROVERS: JSON.stringify([{ id: approver.id, name: "owner", publicKey: approver.publicKey }]),
+    NOTIFY_EMAIL_TOKEN: "mail-token", NOTIFY_FROM: "keys@keys.test", NOTIFY_TO: "owner@keys.test", ...over
+  });
+  let n = 0;
+  async function job(over: Record<string, unknown> = {}) {
+    const part = (v: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(v)));
+    const head = part({ alg: "EdDSA", typ: "JWT", kid: "hb1" });
+    const body = part({
+      iss: HB, sub: `repo:${REPO}:ref:refs/heads/main`, aud: AUD, iat: Math.floor(now / 1000), nbf: Math.floor(now / 1000) - 5, exp: Math.floor(now / 1000) + 300,
+      jti: `pj-${++n}`, repository: REPO, ref: "refs/heads/main", sha: SHA, event: "push", job_id: `job_p${n}`, git_server: "https://git.acme.test",
+      check: "deploy", runner_isolation: "none", ...over
+    });
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, hb.privateKey, new TextEncoder().encode(`${head}.${body}`)));
+    return `${head}.${body}.${b64urlEncode(sig)}`;
+  }
+  const minted = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/tokens"));
+
+  test("an entry becomes a Hayabuild rule that always waits for the passkey, scoped to its Worker, zones and D1", () => {
+    expect(provisionedRule(entry(), HB)).toMatchObject({
+      name: "p-app", source: "hayabuild", issuer: HB, repository: REPO, gitServer: "https://git.acme.test", ref: "refs/heads/main", check: "deploy",
+      events: ["push"], isolation: ["vm", "slot-user", "none"], approval: "passkey", minutes: 30,
+      cloudflare: [
+        { scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] },
+        { scope: "custom", permissions: ["Workers Routes Write", "Zone Read"], resources: { [`com.cloudflare.api.account.zone.${ZONE}`]: "*" } },
+        { scope: "account", permissions: ["D1 Write"] }
+      ]
+    });
+    expect(provisionedRule(entry({ d1: false, zones: [] }))!.cloudflare).toEqual([{ scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] }]);
+    // Nothing else can be asked for.
+    for (const bad of [{ name: "app" }, { workerId: "app" }, { zones: ["*"] }, { ref: "refs/heads/feature" }, { check: "" }, { repository: "x" }]) {
+      expect(provisionedRule(entry(bad))).toBeNull();
+    }
+  });
+
+  test("a merge to main waits for the owner's passkey, then gets the token", async () => {
+    await sign([entry(), entry({ name: "p-app-stage", ref: "refs/heads/stage", check: "deploy-stage", worker: "app-stage" })]);
+    const first = await call("/ci/token", await job(), undefined, pEnv());
+    expect(first.status).toBe(202);
+    expect(first.data).toMatchObject({ status: "approval_pending", rule: "p-app", sha: SHA });
+    const options = await call(`/ci/approvals/${first.data.approval}/approve/options`, null, {}, pEnv());
+    expect((await call(`/ci/approvals/${first.data.approval}/approve`, null, { credential: await approver.sign(options.data.publicKey.challenge) }, pEnv())).status).toBe(200);
+    const token = await call("/ci/token", await job(), undefined, pEnv());
+    expect(token.status).toBe(200);
+    expect(token.data.rule).toBe("p-app");
+    const resources = minted()[0].body.policies.map((p: any) => p.resources);
+    expect(resources[0]).toEqual({ [`com.cloudflare.api.account.${ACCOUNT}`]: { [`com.cloudflare.edge.worker.script.${WORKER}`]: "*" } });
+    expect(resources[1]).toEqual({ [`com.cloudflare.api.account.zone.${ZONE}`]: "*" });
+    // Stage: its own rule, also approved per commit.
+    const stage = await call("/ci/token", await job({ ref: "refs/heads/stage", check: "deploy-stage" }), undefined, pEnv());
+    expect(stage.status).toBe(202);
+    expect(stage.data.rule).toBe("p-app-stage");
+  });
+
+  test("an unsigned list, another key's, or none at all gives nothing; CI_RULES wins a name", async () => {
+    const other = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    await sign([entry()], other.privateKey);
+    // No rule names the Hayabuild issuer then, so its token is not trusted at all.
+    expect((await call("/ci/token", await job(), undefined, pEnv())).status).toBe(401);
+    resetProvisionedCache();
+    await sign([entry()]);
+    expect((await call("/ci/token", await job(), undefined, pEnv({ DEPLOY_RULES_KEYS: undefined }))).status).toBe(401);
+    resetProvisionedCache();
+    expect((await call("/ci/token", await job(), undefined, pEnv({ DEPLOY_RULES_STORE: undefined }))).status).toBe(401);
+    resetProvisionedCache();
+    // A configured rule of the same name (here: for another check) replaces the provisioned one.
+    const configured = [{ name: "p-app", source: "hayabuild", issuer: HB, repository: REPO, gitServer: "https://git.acme.test", ref: "refs/heads/main", check: "other",
+      approval: "passkey", isolation: ["none"], cloudflare: [{ scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] }] }];
+    expect((await call("/ci/token", await job(), undefined, pEnv({ CI_RULES: JSON.stringify(configured) }))).status).toBe(403);
+    expect(minted()).toHaveLength(0);
   });
 });

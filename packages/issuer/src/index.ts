@@ -31,6 +31,7 @@
 
 import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
+import { type DeployRuleStore, mergeRules, provisionedRules } from "./provisioned";
 import { Devices } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
@@ -76,6 +77,10 @@ export interface Env {
   REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
   REVOCATION_STORE_KEY?: string;           // the key they are written under; default "revoked"
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
+  DEPLOY_RULES_STORE?: unknown;            // optional KV binding: the provisioner's signed Hayabuild deploy rules (provisioned.ts)
+  DEPLOY_RULES_STORE_KEY?: string;         // default "deploy-rules"
+  DEPLOY_RULES_KEYS?: unknown;             // the provisioner's public keys (raw Ed25519, base64url) those rules must be signed with
+  DEPLOY_RULES_ISSUER?: string;            // the Hayabuild API whose job tokens they take; default https://api.haya.build
   DEPLOY_APPROVE_URL?: string;             // where deploys are approved; default ISSUER_URL + /deploy
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   APPLE_APP_IDS?: unknown;                 // "<team id>.<bundle id>" of the apps that may approve here (app.ts); default none
@@ -172,13 +177,20 @@ function alertKinds(env: Env): readonly string[] | undefined {
   return list(env.ALERT_EVENTS).filter((kind) => (ALERT_KINDS as readonly string[]).includes(kind));
 }
 
-function ciRules(env: Env): CiRule[] {
+function configuredRules(env: Env): CiRule[] {
   try {
     return parseCiRules(env.CI_RULES);
   } catch (err) {
     console.error(`issuer: ${(err as Error).message}`);
     throw new HttpError(503, "ci_rules_invalid", "CI rules are misconfigured");
   }
+}
+
+// CI_RULES and the deploy rules the provisioner signed (provisioned.ts).
+async function ciRules(env: Env): Promise<CiRule[]> {
+  const configured = configuredRules(env);
+  const provisioned = await provisionedRules(env.DEPLOY_RULES_STORE as DeployRuleStore | undefined, env.DEPLOY_RULES_STORE_KEY || "deploy-rules", list(env.DEPLOY_RULES_KEYS), { issuer: env.DEPLOY_RULES_ISSUER || undefined });
+  return mergeRules(configured, provisioned);
 }
 
 const opened = new Map<string, Promise<string | null>>();
@@ -219,7 +231,8 @@ export async function devicesFor(env: Env): Promise<Devices> {
 }
 
 // Where a deploy is approved: DEPLOY_APPROVE_URL, or the issuer's own /deploy page.
-export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
+export async function deploysFor(env: Env, given?: CiRule[]): Promise<Deploys> {
+  const rules = given ?? await ciRules(env);
   const issuer = String(env.ISSUER_URL || "").replace(/\/$/, "");
   return new Deploys({
     db: env.DB,
@@ -234,11 +247,11 @@ export function deploysFor(env: Env, rules: CiRule[] = ciRules(env)): Deploys {
 }
 
 export async function ciFor(env: Env): Promise<Ci> {
-  const rules = ciRules(env);
+  const rules = await ciRules(env);
   return new Ci({
     db: env.DB,
     rules,
-    deploys: rules.some((rule) => rule.approval) ? deploysFor(env, rules) : null,
+    deploys: rules.some((rule) => rule.approval) ? await deploysFor(env, rules) : null,
     audience: env.CI_AUDIENCE || String(env.ISSUER_URL || "").replace(/\/$/, ""),
     cloudflare: cloudflareIssuer(env),
     signingKey: await signingKey(env.CI_SIGNING_KEY || env.GRANT_SIGNING_KEY),
@@ -404,7 +417,8 @@ function appWellKnown(pathname: string, base: string, env: Env, apps: string[], 
   if (pathname === "/.well-known/shipkey.json") {
     const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
     let deployApprovals = false;
-    try { deployApprovals = parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
+    // Provisioned deploy rules (provisioned.ts) always ask for an approval.
+    try { deployApprovals = list(env.DEPLOY_RULES_KEYS).length > 0 || parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
     const info: DeploymentInfo = {
       version: 1,
       name: env.RP_NAME || "shipkey issuer",
@@ -506,7 +520,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     let apps: string[] = [];
     try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
     let deployApprovals = false;
-    try { deployApprovals = parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
+    // Provisioned deploy rules (provisioned.ts) always ask for an approval.
+    try { deployApprovals = list(env.DEPLOY_RULES_KEYS).length > 0 || parseCiRules(env.CI_RULES).some((rule) => rule.approval === "passkey"); } catch { /* reported where the rules are used */ }
     return handleMcp(request, {
       issuer,
       deploys: () => deploysFor(env),
@@ -577,7 +592,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   const approval = path.match(/^\/ci\/approvals\/([^/]+)(?:\/(approve|reject)(\/options)?)?$/);
   if (approval && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
-    const deploys = deploysFor(env);
+    const deploys = await deploysFor(env);
     const id = decode(approval[1]);
     // What the page shows carries what the token may do as icon tiles.
     const shown = (view: Awaited<ReturnType<typeof deploys.view>>) => ({ ...view, permissions: cloudflareGroups(view.cloudflare) });
@@ -661,7 +676,7 @@ export default {
     const pending: Record<string, string[]> = await issuer.sweep();
     try {
       pending.ciTokensPending = await (await ciFor(env)).sweep();
-      await deploysFor(env).sweep();
+      await (await deploysFor(env)).sweep();
     } catch (err) {
       console.error(`issuer: CI sweep skipped: ${(err as Error).message}`);
     }

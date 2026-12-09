@@ -25,6 +25,9 @@ export const TEXT = {
     explain_domain: "It also registers the domain above with Cloudflare Registrar. Approving charges the account's default payment method at once and cannot be refunded; if the price has gone up by then, nothing is bought.",
     explain_backend: "It also hands this exact backend plan to the TYO server, which checks your passkey signature itself and runs tyo-new-product-keys once: the Cloudflare deploy token, the key-store services, the Clerk OAuth application and the runner group above.",
     b_approved: "waiting for TYO", b_provisioned: "done", b_failed: "failed", b_refused: "refused by TYO",
+    k_deploy: "Deploys from Hayabuild", k_deploy_prod: "Production", k_deploy_stage: "Stage", k_deploy_access: "Deploy access", k_deploy_secrets: "Generated secrets", k_deploy_run: "Deploy setup",
+    deploy_prod: "check \"deploy\" on main", deploy_stage: "check \"deploy-stage\" on stage", deploy_workers_only: "these Workers only", deploy_routes: "routes on", deploy_d1: "D1 (the whole account: Cloudflare grants it no narrower)", deploy_passkey: "each deploy waits for your passkey", deploy_random: "random values no one sees",
+    explain_deploy: "It also creates the Workers that do not exist yet (a placeholder until the first deploy), gives them the secrets above as random values no one sees, and lets Hayabuild deploy them from the repository: each deploy asks for your passkey first.",
     k_email: "Brand email", k_email_icon: "Mail icon", k_email_ids: "Recognised by", k_email_run: "Email setup",
     explain_email: "It also registers the brand with the mail sender, so the product's account mail (sign-in codes, new-device notices) carries its own name, colour and logo.", explain_email_sending: "It also onboards the domain for Cloudflare Email Sending (adding only the DNS records it lacks), so that mail comes from the product's own domain.", k_email_accent: "Brand colour", shared_address: "shared address",
     pool_eyebrow: "key pool change", k_pool_change: "Change", k_pool_provider: "Provider", k_pool_origin: "Environment", k_pool_member: "Member",
@@ -52,6 +55,9 @@ export const TEXT = {
     explain_domain: "同时在 Cloudflare Registrar 注册上面这个域名。批准后立即从账户默认的付款方式扣款，不能退款；如果那时价格涨了，就什么都不买。",
     explain_backend: "同时把这份后端计划交给 TYO 服务器：它自己核对你的 passkey 签名，然后执行一次 tyo-new-product-keys，建上面列的 Cloudflare 部署 token、key store 服务、Clerk OAuth 应用和 runner 组。",
     b_approved: "等 TYO 执行", b_provisioned: "完成", b_failed: "失败", b_refused: "TYO 拒绝执行",
+    k_deploy: "从 Hayabuild 部署", k_deploy_prod: "生产", k_deploy_stage: "预发", k_deploy_access: "部署权限", k_deploy_secrets: "生成的 secret", k_deploy_run: "部署准备",
+    deploy_prod: "main 上的 deploy 检查", deploy_stage: "stage 上的 deploy-stage 检查", deploy_workers_only: "只这些 Worker", deploy_routes: "路由：", deploy_d1: "D1（整个账户，Cloudflare 只能这样给）", deploy_passkey: "每次部署都要你的 passkey 批准", deploy_random: "随机值，谁都看不到",
+    explain_deploy: "同时建好还不存在的 Worker（第一次部署前是占位），把上面的 secret 以谁都看不到的随机值写进去，并允许 Hayabuild 从这个仓库部署它们：每次部署先要你的 passkey 批准。",
     k_email: "品牌邮件", k_email_icon: "邮件图标", k_email_ids: "识别", k_email_run: "邮件准备",
     explain_email: "同时把品牌登记给发信服务：产品的账户邮件（验证码、新设备提醒）用它自己的名字、颜色和图标。", explain_email_sending: "并给这个域名开通 Cloudflare 发信（只补缺的 DNS 记录），邮件从产品自己的域名发出。", k_email_accent: "品牌色", shared_address: "统一地址",
     pool_eyebrow: "key 池变更", k_pool_change: "变更", k_pool_provider: "服务商", k_pool_origin: "环境", k_pool_member: "成员",
@@ -184,6 +190,8 @@ function show(r) {
   const b = r.backend ? (typeof r.backend === "string" ? JSON.parse(r.backend) : r.backend) : null;
   const d = r.domain || null;
   const e = r.email || null;
+  const dp = r.deploy || null;
+  const deploySteps = r.deployRun && r.deployRun.steps ? Object.entries(r.deployRun.steps).map(([k, v]) => k + ": " + v) : null;
   const emailSteps = r.emailRun && r.emailRun.steps ? Object.entries(r.emailRun.steps).map(([k, v]) => k + ": " + (String(v).startsWith("error") ? v : t("s_" + v))) : null;
   const steps = r.appleSetup && r.appleSetup.steps ? Object.entries(r.appleSetup.steps).map(([k, v]) => k + ": " + (String(v).startsWith("error") ? v : t("s_" + v))) : null;
   const dl = $("details"); dl.replaceChildren();
@@ -211,6 +219,12 @@ function show(r) {
       [t("k_email_icon"), e && e.iconUrl ? el("span", "mono", e.iconUrl) : null],
       [t("k_email_ids"), e ? chips(e.domains.concat(e.clientIds)) : null],
       [t("k_email_run"), emailSteps ? chips(emailSteps) : null],
+      [t("k_deploy"), dp ? el("span", "mono", dp.repo) : null],
+      [t("k_deploy_prod"), dp ? el("span", "mono", dp.production + " · " + t("deploy_prod")) : null],
+      [t("k_deploy_stage"), dp && dp.stage ? el("span", "mono", dp.stage + " · " + t("deploy_stage")) : null],
+      [t("k_deploy_access"), dp ? [t("deploy_workers_only")].concat(dp.zones.length ? [t("deploy_routes") + " " + dp.zones.join(", ")] : [], dp.d1 ? [t("deploy_d1")] : [], [t("deploy_passkey")]).join("; ") : null],
+      [t("k_deploy_secrets"), dp && dp.secrets.length ? el("span", "mono", dp.secrets.join(", ") + " (" + t("deploy_random") + ")") : null],
+      [t("k_deploy_run"), deploySteps ? chips(deploySteps) : null],
       [t("k_backend_run"), r.backendRun ? t("b_" + r.backendRun.state) + (r.backendRun.message ? " · " + r.backendRun.message : "") : null],
       [t("k_asked_by"), r.requestedBy], [t("k_note"), r.note], [t("k_asked"), when(r.createdAt)], [t("k_token"), r.token ? el("span", "mono", r.token) : null], [t("k_error"), r.error]]) {
     if (v === null || v === undefined || v === "") continue;
@@ -219,7 +233,7 @@ function show(r) {
   }
   const pending = r.status === "pending";
   $("buttons").hidden = $("explain").hidden = !pending;
-  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : "", d ? t("explain_domain") : "", e ? t("explain_email") : "", e && e.sending ? t("explain_email_sending") : ""].filter(Boolean).join(" ");
+  $("explain").textContent = [tokenPart ? t("explain") : "", a ? t("explain_apple") : "", b ? t("explain_backend") : "", d ? t("explain_domain") : "", e ? t("explain_email") : "", e && e.sending ? t("explain_email_sending") : "", dp ? t("explain_deploy") : ""].filter(Boolean).join(" ");
   $("yes").disabled = $("no").disabled = false;
   $("lookup").hidden = true;
   $("request").hidden = false;

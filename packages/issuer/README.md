@@ -105,6 +105,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `MINT_ON_DEMAND` | `true`: the claim mints no Cloudflare token and no Tailscale key; the grant asks for them at `/grants/<id>/mint/<kind>` when it needs them. Only for clients that do. |
 | `REVOCATION_UPSTREAMS` | While moving from another issuer: its revocation list URLs. `/revoked` then lists theirs too (503 when one cannot be read), so the gateway reads one list. |
 | `REVOCATIONS`, `REVOCATION_STORE_KEY` | Optional Workers KV binding shared with the gateway, and the key this issuer writes under (default `revoked`). The revoked ids are written there on every revocation and every scheduled run, so the gateway can read them without reaching the issuer (the gateway's README, "Revocation"). A revocation whose write fails answers `storePending` and is written by the next run. |
+| `DEPLOY_RULES_STORE`, `DEPLOY_RULES_STORE_KEY`, `DEPLOY_RULES_KEYS`, `DEPLOY_RULES_ISSUER` | Optional: the KV binding the provisioner writes its signed Hayabuild deploy rules into, the key (default `deploy-rules`), the provisioner's public keys they must be signed with, and the Hayabuild API they take tokens from (default `https://api.haya.build`). "Provisioned deploy rules" below. |
 | `APNS_KEY` (secret) or `APNS_KEY_SEALED`, `APNS_KEY_ID` | Optional. Apple's push key (`.p8`), as a Worker secret or sealed ("Sealed settings" below), and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `PROVISIONER_URL` | Optional. Where this deployment's [provisioner](../provisioner) answers, e.g. `https://issuer.example.com/provision`. `/.well-known/shipkey.json` names it, and a paired app reads the vault connection and key plans there (it takes the address only on the issuer's own origin). |
@@ -604,6 +605,22 @@ at `<iss>/.well-known/jwks`) to the same `POST /ci/token`, and a rule with `"sou
 - `isolation`: on a runner that says `none`, jobs share one Unix user, so another job of the machine could read this
   job's request token and ask for its identity token. A rule that takes `none` must ask for a passkey approval.
 - Approval mails and the approval page link the commit on `gitServer`.
+
+### Provisioned deploy rules
+
+A product approved with a `deploy` block on the provisioner (its README, "Deploys from Hayabuild") gets its rules
+without a change to `CI_RULES`: the provisioner signs them into a KV namespace this Worker reads
+(`DEPLOY_RULES_STORE`, key `DEPLOY_RULES_STORE_KEY`, default `deploy-rules`), and only a list signed by a key in
+`DEPLOY_RULES_KEYS` (the provisioner's raw Ed25519 public key, from its `/jwks.json` `x`) counts. An entry names only
+what the approval resolved; the rule is fixed here (`src/provisioned.ts`), so a signed list cannot ask for more:
+
+- `"source": "hayabuild"`, issuer `DEPLOY_RULES_ISSUER` (default `https://api.haya.build`), the entry's repository,
+  server, ref (`refs/heads/main` or `refs/heads/stage` only) and check, push only;
+- `"approval": "passkey"` on every commit, on any runner (`isolation` vm, slot-user and none);
+- a 30-minute token: Individual Workers Editor on the entry's Worker id, Workers Routes Write and Zone Read on its
+  zones, and D1 Write (account-wide: Cloudflare offers nothing narrower) when the entry says `d1`.
+
+Its name starts with `p-`; a rule of `CI_RULES` with the same name wins. The list is read at most once a minute.
 
 ### Deploy approvals
 

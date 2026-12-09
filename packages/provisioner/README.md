@@ -158,6 +158,49 @@ gives up. `EMAIL_BLOCKED_DOMAINS` lists domains (and their subdomains) no brand 
 block is refused without `BRAND_STORE`. The plan hash covers the block's canonical form, after the apple, backend and
 domain slots; plans without one hash as before.
 
+## Deploys from Hayabuild (optional)
+
+A product whose code Hayabuild builds can deploy its Workers from there with no key in the repository or in Hayabuild:
+a merge to main deploys production, a push to `stage` deploys stage. A request may carry a `deploy` block for that:
+
+```
+POST /provision/requests
+{"product": "acme-app", "providers": ["deepseek"],
+ "deploy": {"repo": "https://git.chekusu.com/chekusu/acme-app", "production": "acme-app", "stage": "acme-app-stage",
+            "zones": ["acme.app"], "d1": true, "secrets": ["MEDIA_LINK_SECRET"]}}
+GET  /provision/requests/<id>   -> {..., "deploy": {"state": "waiting" | "done" | "failed", "workers": {"acme-app": "<id>", ...},
+                                                    "steps": {"acme-app": "created", "acme-app:secrets": "added 1", "zones": "found", "rules": "published"}}}
+```
+
+`repo` is the repository's https URL on a server in `DEPLOY_GIT_SOURCES` (default GitHub and `git.chekusu.com`, whose
+Hayabuild source id is `forgejo`: the job token's `repository` is then `forgejo:chekusu/acme-app`). `production`
+defaults to the request's `worker`, `stage` to `<production>-stage` (`null` for none); neither may be a protected
+Worker. `zones` are the zones the Workers' routes and custom domains are on, `d1` says the deploy applies D1
+migrations, and `secrets` (up to 10 names, never the gateway token) are generated once per Worker. After the approval,
+before the gateway token is written:
+
+1. each Worker that does not exist is created as a placeholder that answers 503 until its first deploy; an existing
+   Worker is left as it is;
+2. each named secret the Worker lacks gets 32 random bytes, written straight into the Worker and nowhere else
+   (`wrangler deploy` keeps a Worker's secrets, so CI never needs them; a secret a product already has elsewhere is
+   copied by whoever holds it, not by this);
+3. the zones' ids are looked up (a zone that is not in the account yet, say registered by the same plan, waits);
+4. every approved deploy (the latest approval per Worker) is signed with this provisioner's key and written into
+   `DEPLOY_RULES_STORE` under `DEPLOY_RULES_STORE_KEY` (default `deploy-rules`), in the pools' envelope:
+   `{"doc": base64url(JSON {v: 1, at, rules}), "sig": Ed25519("shipkey-deploy-rules:v1." + doc)}`. An entry names the
+   repository, its server, the branch and check (`refs/heads/main` + `deploy`, `refs/heads/stage` + `deploy-stage`),
+   the Worker's id, the zones' ids and `d1`. The issuer reads it (`DEPLOY_RULES_KEYS`, its README "Provisioned deploy
+   rules") and makes each entry a CI rule that always waits for the owner's passkey on each commit. It is written
+   again on every cron run.
+
+The steps use `CLOUDFLARE_DEPLOY_TOKEN` (Workers Scripts Write and Zone Read; default `CLOUDFLARE_PROVISION_TOKEN`).
+What fails or waits is tried again every 30 minutes for 14 days; `POST /requests/<id>/retry` runs it now. A request
+with a deploy block is refused without `DEPLOY_RULES_STORE`, a Cloudflare token or the signing key. The plan hash
+covers the block's canonical form, after the apple, backend, domain and email slots; plans without one hash as before.
+
+The repository's `hayabuild.json` then has the two checks, each running a script that asks the issuer for a token
+with `hayabuild-id-token <issuer>` and deploys with it (see the issuer's README).
+
 ## Password manager to gateway (optional)
 
 The owner's password manager is where provider keys live; the gateway Worker's secrets are a copy of it. The owner
@@ -317,6 +360,9 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `POOL_STORE`, `POOL_STORE_KEY` | KV binding the signed pools are written to (the gateway's `POOL_STORE`) and the key (default `pools`). Without it no pool change is taken. |
 | `POOL_PROVIDERS` | The gateway routes a pool may be for (default `PROVIDERS`). |
 | `POOL_SECRETS` | Gateway secrets a member may name besides those in `GATEWAY_KEYS`. |
+| `DEPLOY_RULES_STORE`, `DEPLOY_RULES_STORE_KEY` | KV binding the signed deploy rules are written to (the issuer's `DEPLOY_RULES_STORE`) and the key (default `deploy-rules`). Without it `deploy` requests are refused. |
+| `CLOUDFLARE_DEPLOY_TOKEN` | Optional secret: Workers Scripts Write and Zone Read, for the deploy steps (default `CLOUDFLARE_PROVISION_TOKEN`). |
+| `DEPLOY_GIT_SOURCES` | `{"<server URL>": "<Hayabuild source id>"}`: the servers deploys are offered for (default `{"https://github.com": "", "https://git.chekusu.com": "forgejo"}`). |
 | `KEY_AGENT_TOKEN_SHA256` | sha256 (base64url) of the key agent's token. Without it no agent plan is taken. |
 
 ## Deploy
