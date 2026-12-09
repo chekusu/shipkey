@@ -24,6 +24,7 @@ let store: Map<string, string>;
 let failSecrets: boolean;
 let databases: Map<string, string>;
 let buckets: Set<string>;
+let failCreate: boolean;
 
 const ok = (result: unknown) => new Response(JSON.stringify({ success: true, errors: [], messages: [], result }), { status: 200 });
 const bad = (status: number, message: string) => new Response(JSON.stringify({ success: false, errors: [{ code: 1, message }], result: null }), { status });
@@ -46,6 +47,7 @@ beforeEach(() => {
   zones = { "acme.app": "zone-acme" };
   databases = new Map([["acme-assistant-stage", "d1-existing"]]);
   buckets = new Set();
+  failCreate = false;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -56,6 +58,7 @@ beforeEach(() => {
     calls.push({ method, path, body, auth: new Headers(init?.headers).get("authorization") });
     if (path === "/accounts/acct/workers/scripts" && method === "GET") return ok([...scripts].map(([id, tag]) => ({ id, tag })));
     const script = path.match(/^\/accounts\/acct\/workers\/scripts\/([a-z0-9-]+)$/);
+    if (script && method === "PUT" && failCreate) return bad(500, "internal error");
     if (script && method === "PUT") {
       scripts.set(script[1], (scripts.size + 1).toString(16).padStart(32, "b"));
       return ok({ id: script[1] });
@@ -305,6 +308,22 @@ describe("deploy from Hayabuild", () => {
     expect(done.data.request.status).toBe("approved");
     expect(done.data.request.deployRun.steps).toMatchObject({ acme: "created", "acme-stage": "created" });
     expect(done.data.request.backendRun.state).toBe("approved");
+  });
+
+  test("the runner is not handed a backend plan while the Workers it puts keys on are still missing", async () => {
+    const runnerToken = "runner-secret";
+    const hash = b64urlEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(runnerToken))));
+    const over = { BACKEND_RUNNER_TOKEN_SHA256: hash };
+    failCreate = true;
+    const asked = await call("POST", "/requests", { product: "acme", note: "launch", deploy, backend: { copy: ["FAL_KEY"], workers: ["acme", "acme-stage"] } }, await asker(), over);
+    const done = await approve(asked.data.code, over);
+    expect(done.data.request.deployRun.state).toBe("waiting");
+    const pulled = async () => (await call("GET", "/backend/approved", undefined, { authorization: `Bearer ${runnerToken}` }, over)).data.plans.map((p: any) => p.id);
+    expect(await pulled()).toEqual([]);
+    // The cron creates them; then the runner gets the plan.
+    failCreate = false;
+    await call("POST", `/requests/${asked.data.request.id}/retry`, undefined, await asker(), over);
+    expect(await pulled()).toEqual([asked.data.request.id]);
   });
 
   test("the latest approval per Worker wins in the store", async () => {

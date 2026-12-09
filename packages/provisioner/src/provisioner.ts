@@ -687,9 +687,23 @@ export class Provisioner {
     const { results } = await this.db.prepare(
       "SELECT b.*, r.* FROM backend_runs b JOIN requests r ON r.id = b.request_id WHERE b.state = 'approved' AND b.until_at > ? ORDER BY b.created_at LIMIT 20"
     ).bind(this.now()).all<BackendRow & RequestRow>();
+    // A plan whose backend puts keys on Workers this plan's deploy block creates waits until the deploy setup has them:
+    // the runner runs a plan once, so it must not get it while those Workers are still missing.
+    const ready: (BackendRow & RequestRow)[] = [];
+    for (const r of results) {
+      const plan = this.plan(r);
+      const created = plan.deploy ? deployWorkers(plan.deploy).map((w) => w.worker) : [];
+      const needed = (plan.backend?.workers ?? []).filter((w) => created.includes(w));
+      if (needed.length) {
+        const run = await this.deployOf(r.id);
+        const have = run ? (JSON.parse(run.resolved) as DeployResolved).workers : {};
+        if (!needed.every((w) => have[w])) continue;
+      }
+      ready.push(r);
+    }
     return {
       challenge: { prefix: "shipkey-provisioner:v1", action: "approve", rpId: this.config.rpId, origin: this.config.origin },
-      plans: results.map((r) => {
+      plans: ready.map((r) => {
         const plan = this.plan(r);
         return {
           id: r.id, product: plan.product, backend: r.backend, parts: planParts(plan), planHash: r.plan_hash, approval: JSON.parse(r.approval),
