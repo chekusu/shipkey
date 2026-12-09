@@ -25,13 +25,14 @@ export interface BackendSpec {
   stream: boolean;
   streamWorkers: string[];
   reason: string;
+  workers?: string[];
 }
 
 export class BackendSpecError extends Error {}
 
 export const MAX_SANDBANK_CREDIT_USD = 100;
 const FIELDS = ["product", "repo", "zones", "containers", "stage", "runner", "sandbankCredit", "copy", "generate",
-  "oauthRedirects", "oauthName", "stream", "streamWorkers", "reason"];
+  "oauthRedirects", "oauthName", "stream", "streamWorkers", "reason", "workers"];
 const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const COPY = /^[A-Z][A-Z0-9_]{0,63}(=[a-z0-9][a-z0-9.-]{0,63})?$/;
 const NEVER_COPIED = new Set(["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
@@ -88,6 +89,10 @@ export function normalizeBackendSpec(input: Record<string, unknown>): BackendSpe
   const stream = bool(input.stream, "stream");
   const streamWorkers = list(input.streamWorkers, "streamWorkers", 10, (name) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(name));
   if (streamWorkers.length && !stream) fail("streamWorkers needs stream: true");
+  // The product's Workers that get every key the TYO run stores (copied, generated, OAuth, Sandbank) as secrets: a
+  // product deployed from Hayabuild never reads the key store. Only in the canonical form when given, so plans without
+  // it hash as before.
+  const workers = list(input.workers, "workers", 4, (name) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(name));
   return {
     product,
     repo,
@@ -103,7 +108,8 @@ export function normalizeBackendSpec(input: Record<string, unknown>): BackendSpe
     oauthName,
     stream,
     streamWorkers,
-    reason
+    reason,
+    ...(workers.length ? { workers } : {})
   };
 }
 

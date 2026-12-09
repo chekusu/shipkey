@@ -33,6 +33,8 @@ GET  /provision/requests/<id>   -> {"status": "pending" | "approved" | "rejected
 ```
 
 `worker` defaults to `product`, `secretName` to `GATEWAY_TOKEN`, `days` to `MAX_DAYS`. A request lapses after 24 hours.
+The token is written into the Worker right after the approval, and one whose write fails is revoked, so a request for a
+Worker that does not exist yet is refused (`409 worker_missing`) unless its `deploy` block creates that Worker first.
 
 ## An iOS app (optional)
 
@@ -91,7 +93,12 @@ assertion and hands the plan to the TYO runner, which pulls `GET /backend/approv
 Each plan comes with the parts its hash covers, the nonce and the assertion, so the runner rebuilds the passkey
 challenge and checks the owner's signature against its own pinned copy of the passkey before it runs anything: neither
 this Worker nor whoever controls it can start a run, and a plan is handed out for 7 days at most and run once.
-`GET /requests/<id>` shows the outcome under `backend`. With a `backend` block the plan hash gets an apple slot
+`GET /requests/<id>` shows the outcome under `backend`.
+
+A product deployed from Hayabuild never reads the key store, so `workers` (up to 4 Worker names) has the TYO run put
+every key `deploy.<product>` holds (copied, generated, the OAuth client, the Sandbank token; never the Cloudflare
+token) on those Workers as secrets; a secret a Worker already has stays. With a `deploy` block in the same plan its
+Workers are created before the plan is handed over. `workers` is in the canonical form only when given. With a `backend` block the plan hash gets an apple slot
 (`null` without an apple block) and then the backend's canonical form; plans without one hash as before.
 
 ## A domain (optional)
@@ -167,25 +174,32 @@ a merge to main deploys production, a push to `stage` deploys stage. A request m
 POST /provision/requests
 {"product": "acme-app", "providers": ["deepseek"],
  "deploy": {"repo": "https://git.chekusu.com/chekusu/acme-app", "production": "acme-app", "stage": "acme-app-stage",
-            "zones": ["acme.app"], "d1": true, "secrets": ["MEDIA_LINK_SECRET"]}}
+            "zones": ["acme.app"], "d1": true, "secrets": ["MEDIA_LINK_SECRET"],
+            "databases": ["acme-assistant"], "buckets": ["acme-media"]}}
 GET  /provision/requests/<id>   -> {..., "deploy": {"state": "waiting" | "done" | "failed", "workers": {"acme-app": "<id>", ...},
-                                                    "steps": {"acme-app": "created", "acme-app:secrets": "added 1", "zones": "found", "rules": "published"}}}
+                                                    "databases": {"acme-assistant": "<uuid>", "acme-assistant-stage": "<uuid>"},
+                                                    "steps": {"acme-app": "created", "acme-app:secrets": "added 1", "d1:acme-assistant": "created",
+                                                              "r2:acme-media": "created", "zones": "found", "rules": "published"}}}
 ```
 
 `repo` is the repository's https URL on a server in `DEPLOY_GIT_SOURCES` (default GitHub and `git.chekusu.com`, whose
 Hayabuild source id is `forgejo`: the job token's `repository` is then `forgejo:chekusu/acme-app`). `production`
 defaults to the request's `worker`, `stage` to `<production>-stage` (`null` for none); neither may be a protected
 Worker. `zones` are the zones the Workers' routes and custom domains are on, `d1` says the deploy applies D1
-migrations, and `secrets` (up to 10 names, never the gateway token) are generated once per Worker. After the approval,
-before the gateway token is written:
+migrations, and `secrets` (up to 10 names, never the gateway token) are generated once per Worker. `databases` and
+`buckets` (up to 4 names each) are the D1 databases and R2 buckets the Workers bind: each name is production's, and
+stage gets `<name>-stage`; naming a database sets `d1`. After the approval, before the gateway token is written and
+before the backend plan is handed to the TYO runner:
 
 1. each Worker that does not exist is created as a placeholder that answers 503 until its first deploy; an existing
    Worker is left as it is;
 2. each named secret the Worker lacks gets 32 random bytes, written straight into the Worker and nowhere else
    (`wrangler deploy` keeps a Worker's secrets, so CI never needs them; a secret a product already has elsewhere is
    copied by whoever holds it, not by this);
-3. the zones' ids are looked up (a zone that is not in the account yet, say registered by the same plan, waits);
-4. every approved deploy (the latest approval per Worker) is signed with this provisioner's key and written into
+3. each D1 database and R2 bucket that does not exist is created (location hint `apac`); an existing one is left as it
+   is, and the status shows the databases' ids for `wrangler.jsonc`;
+4. the zones' ids are looked up (a zone that is not in the account yet, say registered by the same plan, waits);
+5. every approved deploy (the latest approval per Worker) is signed with this provisioner's key and written into
    `DEPLOY_RULES_STORE` under `DEPLOY_RULES_STORE_KEY` (default `deploy-rules`), in the pools' envelope:
    `{"doc": base64url(JSON {v: 1, at, rules}), "sig": Ed25519("shipkey-deploy-rules:v1." + doc)}`. An entry names the
    repository, its server, the branch and check (`refs/heads/main` + `deploy`, `refs/heads/stage` + `deploy-stage`),
@@ -193,7 +207,8 @@ before the gateway token is written:
    rules") and makes each entry a CI rule that always waits for the owner's passkey on each commit. It is written
    again on every cron run.
 
-The steps use `CLOUDFLARE_DEPLOY_TOKEN` (Workers Scripts Write and Zone Read; default `CLOUDFLARE_PROVISION_TOKEN`).
+The steps use `CLOUDFLARE_DEPLOY_TOKEN` (Workers Scripts Write and Zone Read, plus D1 Edit and Workers R2 Storage Edit
+for `databases` and `buckets`; default `CLOUDFLARE_PROVISION_TOKEN`).
 What fails or waits is tried again every 30 minutes for 14 days; `POST /requests/<id>/retry` runs it now. A request
 with a deploy block is refused without `DEPLOY_RULES_STORE`, a Cloudflare token or the signing key. The plan hash
 covers the block's canonical form, after the apple, backend, domain and email slots; plans without one hash as before.
