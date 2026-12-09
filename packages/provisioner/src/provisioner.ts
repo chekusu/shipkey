@@ -852,7 +852,8 @@ export class Provisioner {
     return next;
   }
 
-  // Signs the deploy rules of every approved plan into the store the issuer reads. `pending` is the outcome of a setup
+  // Signs the deploy rules of every approved plan into the store the issuer reads (also of a plan whose gateway token
+  // could not be written afterwards: its deploy part was approved and set up all the same). `pending` is the outcome of a setup
   // that has not been saved yet. true, or why it could not.
   async publishDeployRules(pendingId?: string, pending?: DeployResolved): Promise<true | string> {
     const store = this.config.deployStore;
@@ -860,7 +861,7 @@ export class Provisioner {
     if (!store) return "no deploy rule store (DEPLOY_RULES_STORE)";
     if (!key) return "no signing key";
     const { results } = await this.db.prepare(
-      "SELECT r.id, r.product, r.deploy, d.resolved FROM deploy_setups d JOIN requests r ON r.id = d.request_id WHERE r.status = 'approved' AND r.deploy IS NOT NULL ORDER BY d.created_at"
+      "SELECT r.id, r.product, r.deploy, d.resolved FROM deploy_setups d JOIN requests r ON r.id = d.request_id WHERE r.status IN ('approved', 'failed') AND r.decided_at IS NOT NULL AND r.deploy IS NOT NULL ORDER BY d.created_at"
     ).all<{ id: string; product: string; deploy: string; resolved: string }>();
     // A Worker asked for again (another repository, say): the latest approval wins.
     const byName = new Map<string, ReturnType<typeof deployEntries>[number]>();

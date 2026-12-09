@@ -135,6 +135,8 @@ describe("deploy spec", () => {
     bad({ repo: "https://github.com/chekusu/acme", secrets: ["GATEWAY_TOKEN"] });
     bad({ repo: "https://github.com/chekusu/acme", secrets: ["lower"] });
     bad({ repo: "https://github.com/chekusu/acme", d1: "yes" });
+    bad({ repo: "https://github.com/chekusu/acme", production: "a".repeat(62) });
+    expect(parseDeploySpec({ repo: "https://github.com/chekusu/acme", production: "a".repeat(61), stage: null }, "acme")!.production).toHaveLength(61);
   });
 
   test("the plan hash covers it in a slot of its own after the email slot", () => {
@@ -220,6 +222,20 @@ describe("deploy from Hayabuild", () => {
     expect((await call("POST", "/requests", { product: "acme", deploy: { ...deploy, stage: "shipkey-issuer" } }, await asker())).data.error).toBe("bad_deploy");
     expect((await call("POST", "/requests", { product: "acme", deploy: { ...deploy, repo: "https://gitlab.com/x/y" } }, await asker())).data.error).toBe("bad_deploy");
     expect((await call("POST", "/requests", { product: "acme", deploy: { ...deploy, repo: "https://gitlab.com/x/y" } }, await asker(), { DEPLOY_GIT_SOURCES: JSON.stringify({ "https://gitlab.com": "gitlab" }) })).status).toBe(200);
+  });
+
+  test("a gateway token write that fails keeps the deploy rules of the approved plan", async () => {
+    const realPut = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (typeof init?.body === "string" && init.body.includes("GATEWAY_TOKEN")) return bad(500, "write failed");
+      return realPut(input, init);
+    }) as typeof fetch;
+    const asked = await call("POST", "/requests", { product: "acme", providers: ["deepseek"], deploy }, await asker());
+    const done = await approve(asked.data.code);
+    expect(done.data.request.status).toBe("failed");
+    expect((await storedRules()).doc.rules).toHaveLength(2);
+    await worker.scheduled({}, env());
+    expect((await storedRules()).doc.rules).toHaveLength(2);
   });
 
   test("the latest approval per Worker wins in the store", async () => {

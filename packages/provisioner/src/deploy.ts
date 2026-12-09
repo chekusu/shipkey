@@ -67,7 +67,8 @@ export interface DeployRuleEntry {
 export const DEPLOY_SIGNING_CONTEXT = "shipkey-deploy-rules:v1.";
 export const DEPLOY_CHECKS = { production: { ref: "refs/heads/main", check: "deploy" }, stage: { ref: "refs/heads/stage", check: "deploy-stage" } } as const;
 
-const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+// At most 61 characters: the rule is named p-<worker>, and rule names have at most 63.
+const NAME = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const PATH_PART = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -91,9 +92,9 @@ export function parseDeploySpec(raw: unknown, worker: string, opts: { sources?: 
   const source = sources[gitServer];
   const path = `${parts[0]}/${parts[1]}`;
   const production = String(r.production ?? worker);
-  if (!NAME.test(production)) throw new DeploySpecError("deploy.production: a Worker name");
+  if (!NAME.test(production)) throw new DeploySpecError("deploy.production: a Worker name of at most 61 characters");
   const stage = r.stage === null || r.stage === false ? null : String(r.stage ?? `${production}-stage`);
-  if (stage !== null && (!NAME.test(stage) || stage === production)) throw new DeploySpecError("deploy.stage: a Worker name other than production's, or null");
+  if (stage !== null && (!NAME.test(stage) || stage === production)) throw new DeploySpecError("deploy.stage: a Worker name (at most 61 characters) other than production's, or null");
   const guarded = (opts.protectedWorkers ?? []).find((w) => w === production || w === stage);
   if (guarded) throw new DeploySpecError(`deploy: ${guarded} is not provisioned here`);
   const zones = [...new Set((Array.isArray(r.zones) ? r.zones : []).map((z) => String(z).trim().toLowerCase().replace(/\.$/, "")))].sort();
@@ -223,7 +224,7 @@ export function deployEntries(request: string, product: string, spec: DeploySpec
   const zones = spec.zones.map((z) => resolved.zones[z]).filter(Boolean);
   if (zones.length !== spec.zones.length) return [];
   return deployWorkers(spec).filter(({ worker }) => resolved.workers[worker]).map(({ worker, ref, check }) => ({
-    name: `p-${worker}`.slice(0, 63), request, product, repository: spec.repository, gitServer: spec.gitServer, ref, check, worker,
+    name: `p-${worker}`, request, product, repository: spec.repository, gitServer: spec.gitServer, ref, check, worker,
     workerId: resolved.workers[worker], zones, d1: spec.d1
   }));
 }
