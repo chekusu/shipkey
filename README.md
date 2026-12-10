@@ -47,7 +47,7 @@ shipkey gives them something else: **a token that lasts hours, from a gateway yo
 
 | | |
 |---|---|
-| 🛡️ **Gateway** | Two Cloudflare Workers in your own account. The agent uses a short-lived grant token as its API key; the gateway checks it at the edge and swaps in the real key, which only lives in the Worker's secrets. |
+| 🛡️ **Gateway** | Two Cloudflare Workers in your own account. The agent uses a short-lived grant token as its API key; the gateway checks it at the edge and swaps in the real key, which only lives in the Worker's secrets. Or one program on your own machine, inside your Tailscale tailnet ([shipkey node](packages/node/README.md)). |
 | 💬 **Agents ask like a group chat** | Each agent says what it needs and why: which providers, which Cloudflare permissions, which keys, for how long. You see it as icons, with a pen on what it may write. |
 | 🔑 **Face ID approval** | Every decision is a passkey signature over exactly that request. Nothing more can be approved with it. |
 | 🚀 **Production waits for your yes** | CI holds no deploy secrets. A workflow proves itself with GitHub OIDC, waits for you to approve the commit, and gets a token for one Worker that expires in minutes. |
@@ -101,6 +101,20 @@ cd ../gateway && npx wrangler secret put OPENAI_API_KEY && npx wrangler deploy
 
 Set the routes, your approvers and what a grant may give in each `wrangler.jsonc` first: the
 [self-hosting guide](docs/gateway.md#self-hosting) walks through every setting.
+
+**No Cloudflare?** Run both as one program on the machine you trust most, inside your
+[Tailscale](https://tailscale.com) tailnet, with provider keys read from a 1Password vault (service account, read
+only). Every other device and agent on the tailnet gets only short-lived tokens you approve:
+
+```bash
+git clone https://github.com/chekusu/shipkey && cd shipkey && bun install
+bun packages/node/src/cli.ts init && bun packages/node/src/cli.ts serve
+tailscale serve --bg --https=443 http://127.0.0.1:8787
+bun packages/node/src/cli.ts invite      # scan with the shipkey app, or open on your phone: your approver
+```
+
+Being on the tailnet is not an approval: the first grant still needs your passkey. See
+[shipkey node](packages/node/README.md).
 
 **2. Give your coding agent the plugin:**
 

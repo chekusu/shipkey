@@ -99,6 +99,17 @@ cd ../gateway && npx wrangler secret put OPENAI_API_KEY && npx wrangler deploy
 
 先にそれぞれの `wrangler.jsonc` でルート、承認者、grant で渡すものを設定します。[セルフホストガイド](docs/ja/gateway.md#セルフホスト)にすべての設定があります。
 
+**Cloudflare を使わない場合**：両方を一つのプログラムにまとめ、いちばん信頼できるマシンで [Tailscale](https://tailscale.com) の tailnet 内に置くこともできます。プロバイダーのキーは 1Password の保管庫から読み込みます（サービスアカウント、読み取り専用）。tailnet 上のほかのデバイスやエージェントは、あなたが承認した短命なトークンだけを受け取ります：
+
+```bash
+git clone https://github.com/chekusu/shipkey && cd shipkey && bun install
+bun packages/node/src/cli.ts init && bun packages/node/src/cli.ts serve
+tailscale serve --bg --https=443 http://127.0.0.1:8787
+bun packages/node/src/cli.ts invite      # shipkey アプリでスキャン、またはスマホで開く：承認者になる
+```
+
+tailnet にいることは承認ではありません。最初の申請には今までどおりパスキーでの承認が要ります。詳しくは [shipkey node](packages/node/README.md)。
+
 **2. コーディングエージェントにプラグインを入れる：**
 
 | エージェント | インストール |

@@ -99,6 +99,17 @@ cd ../gateway && npx wrangler secret put OPENAI_API_KEY && npx wrangler deploy
 
 先在各自的 `wrangler.jsonc` 里设好路由、批准人和授权能给什么：[自托管指南](docs/zh/gateway.md#自托管)逐项说明。
 
+**不用 Cloudflare？** 也可以把两者合成一个程序，跑在你最信任的那台机器上，放在你的 [Tailscale](https://tailscale.com) tailnet 里，服务商的 key 从 1Password 保险库读取（服务账户，只读）。tailnet 里的其他设备和 agent 只拿到你批准的短期 token：
+
+```bash
+git clone https://github.com/chekusu/shipkey && cd shipkey && bun install
+bun packages/node/src/cli.ts init && bun packages/node/src/cli.ts serve
+tailscale serve --bg --https=443 http://127.0.0.1:8787
+bun packages/node/src/cli.ts invite      # 用 shipkey App 扫码，或在手机上打开：成为批准人
+```
+
+在 tailnet 里不等于被批准：第一次申请仍然要你用 passkey 批准。详见 [shipkey node](packages/node/README.md)。
+
 **2. 给编程 Agent 装上插件：**
 
 | Agent | 安装 |
