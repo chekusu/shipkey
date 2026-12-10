@@ -1071,10 +1071,11 @@ export class Issuer {
   // lapsed, so the person who opened an old link learns there is nothing left to do, or that the session has to ask
   // again, instead of doubting the link. What it says is only the status: the request itself stays out of sight.
   private async notWaiting(given: string): Promise<never> {
-    const { results } = await this.db.prepare(
-      "SELECT code, status, approved_at FROM grants WHERE status != 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT 500"
-    ).bind(this.now() - 7 * DAY).all<{ code: string; status: string; approved_at: number | null }>();
-    const ended = results.find((item) => sameString(normalizeCode(item.code), given));
+    // Looked up by the code as grantCode() writes it, so newer requests (automatic renewals among them) never crowd
+    // it out of a bounded scan.
+    const ended = given.length === 8 ? await this.db.prepare(
+      "SELECT status, approved_at FROM grants WHERE code = ? AND status != 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT 1"
+    ).bind(`${given.slice(0, 4)}-${given.slice(4)}`, this.now() - 7 * DAY).first<{ status: string; approved_at: number | null }>() : null;
     if (ended?.status === "lapsed" && ended.approved_at === null) {
       throw new HttpError(410, "request_lapsed", "This request waited too long without an answer and expired. Ask the session for a new link.");
     }
