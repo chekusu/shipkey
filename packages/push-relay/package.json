@@ -1,0 +1,12 @@
+{
+  "name": "@shipkey/push-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker: lets self-hosted shipkey nodes notify the published app without holding its push key, and without seeing the device token or telling the relay anything about the request.",
+  "scripts": {
+    "test": "bun test",
+    "dev": "npx wrangler@4 dev",
+    "deploy": "npx wrangler@4 deploy"
+  }
+}

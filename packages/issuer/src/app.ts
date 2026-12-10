@@ -45,4 +45,7 @@ export interface DeploymentInfo {
   deployApprovals: boolean;   // whether any CI rule waits for a passkey
   apps: string[];             // the apps this deployment names (APPLE_APP_IDS)
   provisioner: string | null; // where its provisioner answers (PROVISIONER_URL): an app takes it only on this origin
+  gateway: string | null;     // where its gateway answers (GATEWAY_URL), when the deployment says
+  pushRelay: string | null;   // the push relay its devices register with (PUSH_RELAY_URL), or null: pushes, if any, are direct
+  kind: "workers" | "node";   // "node": a self-hosted node in the owner's tailnet (packages/node)
 }

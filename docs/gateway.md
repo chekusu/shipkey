@@ -10,6 +10,7 @@ solve that. You deploy both in your own Cloudflare account; the shipkey project 
 | [`packages/gateway`](../packages/gateway/README.md) | An API gateway. The agent uses a short-lived **grant token** as its "API key"; the gateway checks it and swaps in the real key, which only ever lives in the Worker's secrets. |
 | [`packages/issuer`](../packages/issuer/README.md) | Signs those grant tokens after the owner approves the environment with a **passkey**, renews them, revokes them, and can mint other short-lived credentials (Cloudflare API tokens, R2 credentials, Tailscale auth keys, a JWT). |
 | [`packages/provisioner`](../packages/provisioner/README.md) | Optional. Gives your own products (Workers) a long-lived, revocable gateway token after a passkey approval, written straight into the product Worker's secrets, so production code calls models through the same gateway. |
+| [`packages/node`](../packages/node/README.md) | Optional. The issuer and the gateway as one program on a machine of your own, inside your Tailscale tailnet, with provider keys read from 1Password. No Cloudflare account. |
 | [`packages/demo`](../packages/demo/README.md) | Optional. A demo issuer for the approval app: made-up requests, no approver, nothing issued. For trying the app before you deploy the real thing. |
 
 ```
@@ -38,6 +39,11 @@ solve that. You deploy both in your own Cloudflare account; the shipkey project 
   gets credentials limited to its repository, ref and workflow file. See the issuer's README for its current state.
 
 ## Self-hosting
+
+Two ways. **On Cloudflare** (below): the Workers run at the edge nearest each agent, and the keys are Worker secrets.
+**On your own machine** ([`packages/node`](../packages/node/README.md)): one program inside your Tailscale tailnet, keys
+read from a 1Password vault into memory, revocation at once; one machine to keep running, and agents must join the
+tailnet.
 
 You need a Cloudflare account, [Wrangler](https://developers.cloudflare.com/workers/wrangler/) and a device with a
 passkey. Keep your deployment configuration (routes, manifest, approvers) in your own private repository; nothing in

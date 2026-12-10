@@ -222,6 +222,31 @@ describe("pushes", () => {
     expect(await devices.push({ kind: "grant", id: "cg-1", subject: "laptop", detail: "" })).toBe("off");
   });
 
+  test("through a relay: a ticket instead of a token, and nothing that names the request", async () => {
+    const ctx = await setup();
+    const dev = await paired(ctx);
+    // Without a relay a ticket is ignored.
+    expect((await dev.inbox({ pushTicket: "t".repeat(40) })).data.device.push).toBe(false);
+    const calls: { url: string; body: any }[] = [];
+    let status = 200;
+    const devices = new Devices({
+      db: ctx.env.DB, approvers: [], rpId: "keys.test", origin: "https://keys.test", apps: [], relay: "https://push.test/",
+      fetchImpl: (async (url: any, init: any) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response("", { status }); }) as typeof fetch
+    });
+    const device = (ctx.env.DB as ReturnType<typeof sqliteD1>).sqlite.query("SELECT * FROM devices").get() as any;
+    await expect(devices.inbox(device, { pushTicket: "no spaces allowed here at all" })).rejects.toThrow();
+    const inbox = await devices.inbox(device, { pushTicket: "tk1.".padEnd(60, "x") });
+    expect(inbox).toMatchObject({ pushConfigured: true, pushRelay: "https://push.test/", device: { push: true } });
+    expect(await devices.push({ kind: "grant", id: "cg-secret-id", subject: "laptop", detail: "deploy the thing" })).toBe("sent");
+    expect(calls[0].url).toBe("https://push.test/v1/push");
+    expect(Object.keys(calls[0].body).sort()).toEqual(["collapse", "kind", "ticket", "urgent"]);
+    expect(calls[0].body).toMatchObject({ ticket: "tk1.".padEnd(60, "x"), kind: "grant", urgent: false });
+    expect(JSON.stringify(calls[0].body)).not.toMatch(/laptop|deploy the thing|cg-secret-id/);
+    status = 410;
+    expect(await devices.push({ kind: "grant", id: "cg-2", subject: "laptop", detail: "" })).toBe("failed");
+    expect(await devices.push({ kind: "grant", id: "cg-2", subject: "laptop", detail: "" })).toBe("off");
+  });
+
   test("the payload names loc keys, so the phone shows its own language", () => {
     expect(pushPayload({ kind: "grant", id: "cg-1", subject: "laptop", detail: "" }).aps.alert).toEqual({
       "title-loc-key": "push.grant.title", "title-loc-args": ["laptop"], "loc-key": "push.grant.body", "loc-args": []
