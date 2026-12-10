@@ -56,7 +56,8 @@ describe("shipkey.json", () => {
     expect(res.status).toBe(200);
     expect(res.data).toEqual({
       version: 1, name: "Test keys", rpId: "keys.test", origin: "https://keys.test", issuer: "https://keys.test",
-      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"], provisioner: null
+      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"], provisioner: null,
+      gateway: null, pushRelay: null, kind: "workers"
     });
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
   });
@@ -64,6 +65,12 @@ describe("shipkey.json", () => {
   test("names its provisioner when the deployment has one", async () => {
     expect((await get("/.well-known/shipkey.json", { PROVISIONER_URL: "https://keys.test/provision/" })).data.provisioner).toBe("https://keys.test/provision");
     expect((await get("/.well-known/shipkey.json", { PROVISIONER_URL: "http://keys.test/provision" })).data.provisioner).toBeNull();
+  });
+
+  test("names a self-hosted node's gateway and push relay", async () => {
+    const data = (await get("/.well-known/shipkey.json", { DEPLOYMENT_KIND: "node", GATEWAY_URL: "https://keys.test/gateway/", PUSH_RELAY_URL: "https://push.test" })).data;
+    expect(data).toMatchObject({ kind: "node", gateway: "https://keys.test/gateway", pushRelay: "https://push.test" });
+    expect((await get("/.well-known/shipkey.json", { PUSH_RELAY_URL: "http://push.test" })).data.pushRelay).toBeNull();
   });
 
   test("says whether deploys wait for a passkey", async () => {

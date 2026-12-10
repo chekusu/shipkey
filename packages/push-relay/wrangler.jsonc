@@ -1,0 +1,18 @@
+{
+  // Example configuration for the push relay (README.md). The publisher of an app build runs one for that build;
+  // secrets: APNS_KEY (the .p8), TICKET_KEY (32 random bytes, base64url). Never put them here.
+  "name": "shipkey-push-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "push.example.com", "custom_domain": true }],
+  "observability": { "enabled": true },
+  // Per ticket (pushes) and per client IP (registrations).
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1101", "simple": { "limit": 20, "period": 60 } }],
+  "vars": {
+    "APNS_KEY_ID": "",
+    "APNS_TEAM_ID": "",
+    // The bundle ids whose devices may register (the app builds this relay serves).
+    "BUNDLE_IDS": "[\"com.example.shipkey\"]"
+  }
+}

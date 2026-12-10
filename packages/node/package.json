@@ -1,0 +1,16 @@
+{
+  "name": "@shipkey/node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The shipkey issuer and gateway as one program on a machine of your own, served only inside your Tailscale tailnet.",
+  "bin": { "shipkey-node": "./src/cli.ts" },
+  "scripts": {
+    "test": "bun test",
+    "start": "bun run src/cli.ts serve",
+    "compile": "bun build src/cli.ts --compile --outfile dist/shipkey-node"
+  },
+  "optionalDependencies": {
+    "@1password/sdk": "0.6.0"
+  }
+}

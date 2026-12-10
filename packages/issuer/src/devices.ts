@@ -18,6 +18,11 @@
 //
 // Pushes go to APNs with a provider token (APNS_KEY, APNS_KEY_ID; the team is the app id's prefix). A push names
 // the request and holds no check code and no secret; the app reads the inbox to show it.
+//
+// A deployment that holds no push key of the app's team (a self-hosted node using the published app) sends through a
+// push relay instead (PUSH_RELAY_URL): the app registers its APNs token with the relay and hands this deployment an
+// opaque ticket in its place, and a push carries only the ticket, the kind and a hash of the request's id. The relay
+// learns neither the environment nor the note; this deployment never learns the APNs token.
 
 import { b64urlDecode, b64urlEncode, randomB64, sha256, sha256b64 } from "./crypto";
 import type { D1Database } from "./db";
@@ -42,6 +47,7 @@ export interface DevicesConfig {
   origin: string;
   apps: string[];                 // "<team id>.<bundle id>": the apps whose devices may register a push token
   push?: PushKey | null;
+  relay?: string | null;          // a push relay's URL (PUSH_RELAY_URL): devices hand in a ticket instead of a token
   knownTtlMs?: number;            // how long a known environment's request waits (as the issuer's)
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -264,11 +270,18 @@ export class Devices {
 
   // What waits for the owner, for a paired device: the grant requests that are mailed (never a stranger's), with
   // their check codes, and the deploy approvals. The call also keeps the device's push token current.
-  async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown }) {
+  async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown; pushTicket?: unknown }) {
     const now = this.now();
     const sets = ["last_seen_at = ?"];
     const values: unknown[] = [now];
-    if (body?.pushToken !== undefined) {
+    if (body?.pushTicket !== undefined && this.config.relay) {
+      const ticket = body.pushTicket === null ? null : String(body.pushTicket);
+      if (ticket !== null && !/^[A-Za-z0-9._-]{20,1024}$/.test(ticket)) throw new HttpError(400, "push_ticket_invalid", "The push ticket is not one a relay hands out");
+      if (ticket !== null) {
+        sets.push("push_token = ?", "push_environment = 'relay'", "bundle_id = NULL");
+        values.push(ticket);
+      } else sets.push("push_token = NULL", "push_environment = NULL", "bundle_id = NULL");
+    } else if (body?.pushToken !== undefined) {
       const token = body.pushToken === null ? null : String(body.pushToken).toLowerCase();
       if (token !== null) {
         if (!/^[0-9a-f]{64,200}$/.test(token)) throw new HttpError(400, "push_token_invalid", "The push token must be the APNs device token in hex");
@@ -296,7 +309,8 @@ export class Devices {
     ]);
     return {
       device: this.view((await this.row(device.id)) ?? device, device.id),
-      pushConfigured: Boolean(this.config.push),
+      pushConfigured: Boolean(this.config.push || this.config.relay),
+      pushRelay: this.config.relay ?? null,
       grants: grants.results.map((row) => ({
         id: row.id, env: row.env, note: row.note, why: row.why ?? null, account: row.account ?? null, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
         requestedFrom: row.requested_from, createdAt: iso(row.created_at)
@@ -319,13 +333,16 @@ export class Devices {
   // a device, else "failed". Never throws: a push is a courtesy, like the mail. A token Apple no longer knows is dropped.
   async push(note: PushNote): Promise<string> {
     const push = this.config.push;
-    if (!push) return "off";
+    const relay = this.config.relay;
+    if (!push && !relay) return "off";
     try {
       const { results } = await this.db.prepare("SELECT * FROM devices WHERE push_token IS NOT NULL").all<DeviceRow>();
       if (!results.length) return "off";
       const now = this.now();
       const payload = JSON.stringify(pushPayload(note));
       const outcomes = await Promise.all(results.map(async (device) => {
+        if (device.push_environment === "relay") return relay ? this.relayPush(relay, device, note) : false;
+        if (!push) return false;
         const app = this.config.apps.find((item) => item.slice(item.indexOf(".") + 1) === device.bundle_id);
         if (!app) return false;
         const host = push.host ?? (device.push_environment === "development" ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com");
@@ -358,6 +375,27 @@ export class Devices {
     } catch (err) {
       console.error(`issuer: push: ${(err as Error).message}`);
       return "failed";
+    }
+  }
+
+  // Through the relay: the ticket, the kind, whether it is urgent and a hash of the request's id (to fold repeats into
+  // one notification). Nothing that names the environment, the agent or the note. A ticket the relay no longer
+  // accepts (410) is dropped, as Apple's 410 drops a token.
+  private async relayPush(relay: string, device: DeviceRow, note: PushNote): Promise<boolean> {
+    try {
+      const collapse = (await sha256b64(`shipkey-push:v1\n${note.id}`)).slice(0, 22);
+      const res = await this.fetchImpl(`${relay.replace(/\/$/, "")}/v1/push`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ticket: device.push_token, kind: note.kind, collapse, urgent: Boolean(note.urgent) }),
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (res.status === 410) await this.db.prepare("UPDATE devices SET push_token = NULL, push_environment = NULL WHERE id = ? AND push_token = ?").bind(device.id, device.push_token).run();
+      if (!res.ok) console.error(`issuer: relay push to ${device.id}: HTTP ${res.status}`);
+      return res.ok;
+    } catch (err) {
+      console.error(`issuer: relay push to ${device.id}: ${(err as Error).message}`);
+      return false;
     }
   }
 }

@@ -87,7 +87,10 @@ export interface Env {
   APNS_KEY?: string;                       // secret: Apple's .p8 push key (PKCS#8 PEM); with APNS_KEY_ID, paired devices get pushes
   APNS_KEY_SEALED?: string;                // the same key sealed to this deployment (sealed.ts), instead of the secret
   APNS_KEY_ID?: string;                    // that key's id (10 characters)
-  APPLE_APP_LINK_PATHS?: unknown;          // more paths whose links open in those apps, e.g. "/provision/*"
+  APPLE_APP_LINK_PATHS?: unknown;
+  PUSH_RELAY_URL?: string;                 // a push relay (https): devices of an app whose push key this deployment lacks get pushes through it
+  GATEWAY_URL?: string;                    // where this deployment's gateway answers (shipkey.json names it, for an app or a plugin)
+  DEPLOYMENT_KIND?: string;                // "node": a self-hosted node (packages/node), named in shipkey.json          // more paths whose links open in those apps, e.g. "/provision/*"
   PROVISIONER_URL?: string;                // where this deployment's provisioner answers, e.g. https://<host>/provision (shipkey.json names it)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
@@ -213,6 +216,11 @@ function secretOrSealed(env: Env, name: string): Promise<string | null> {
   return value;
 }
 
+// An https URL setting without its trailing slash, or null when it is unset or not one.
+function httpsUrl(value: string | undefined): string | null {
+  return /^https:\/\/[^\s"<>]+$/.test(value ?? "") ? value!.replace(/\/$/, "") : null;
+}
+
 // Paired devices (devices.ts). Without a push key (APNS_KEY or APNS_KEY_SEALED, and APNS_KEY_ID) they still pair and
 // read their inbox; nothing is pushed.
 export async function devicesFor(env: Env): Promise<Devices> {
@@ -226,6 +234,7 @@ export async function devicesFor(env: Env): Promise<Devices> {
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     apps,
     push: pushKey && env.APNS_KEY_ID ? { key: pushKey, keyId: env.APNS_KEY_ID } : null,
+    relay: httpsUrl(env.PUSH_RELAY_URL),
     knownTtlMs: Number(env.KNOWN_TTL_HOURS) > 0 ? Number(env.KNOWN_TTL_HOURS) * 3_600_000 : undefined
   });
 }
@@ -429,7 +438,10 @@ function appWellKnown(pathname: string, base: string, env: Env, apps: string[], 
       gatewayAudience: env.GATEWAY_AUDIENCE || null,
       deployApprovals,
       apps,
-      provisioner: /^https:\/\/[^\s"<>]+$/.test(env.PROVISIONER_URL ?? "") ? env.PROVISIONER_URL!.replace(/\/$/, "") : null
+      provisioner: httpsUrl(env.PROVISIONER_URL),
+      gateway: httpsUrl(env.GATEWAY_URL),
+      pushRelay: httpsUrl(env.PUSH_RELAY_URL),
+      kind: env.DEPLOYMENT_KIND === "node" ? "node" : "workers"
     };
     return json(200, info, { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" });
   }

@@ -34,12 +34,26 @@
       "name": "@shipkey/issuer",
       "version": "0.1.0",
     },
+    "packages/node": {
+      "name": "@shipkey/node",
+      "version": "0.1.0",
+      "bin": {
+        "shipkey-node": "./src/cli.ts",
+      },
+      "optionalDependencies": {
+        "@1password/sdk": "0.6.0",
+      },
+    },
     "packages/provisioner": {
       "name": "@shipkey/provisioner",
       "version": "0.1.0",
       "devDependencies": {
         "@1password/sdk": "0.6.0",
       },
+    },
+    "packages/push-relay": {
+      "name": "@shipkey/push-relay",
+      "version": "0.1.0",
     },
   },
   "packages": {
@@ -165,7 +179,11 @@
 
     "@shipkey/issuer": ["@shipkey/issuer@workspace:packages/issuer"],
 
+    "@shipkey/node": ["@shipkey/node@workspace:packages/node"],
+
     "@shipkey/provisioner": ["@shipkey/provisioner@workspace:packages/provisioner"],
+
+    "@shipkey/push-relay": ["@shipkey/push-relay@workspace:packages/push-relay"],
 
     "@types/bun": ["@types/bun@1.3.10", "", { "dependencies": { "bun-types": "1.3.10" } }, "sha512-0+rlrUrOrTSskibryHbvQkDOWRJwJZqZlxrUs1u4oOoTln8+WIXBPmAuCF35SWB2z4Zl3E84Nl/D0P7803nigQ=="],
 
