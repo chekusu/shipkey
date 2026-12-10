@@ -10,6 +10,7 @@
 |---|---|
 | [`packages/gateway`](../../packages/gateway/README.md) | API ゲートウェイ。エージェントは短命な **grant token** を「API キー」として使い、ゲートウェイが検証して本物のキーに差し替えます。本物のキーは Worker の secrets にしか存在しません。 |
 | [`packages/issuer`](../../packages/issuer/README.md) | 所有者が **パスキー** で環境を承認した後に grant token を署名・更新・失効させます。ほかの短命な認証情報（Cloudflare API トークン、R2 認証情報、Tailscale auth key、JWT）も発行できます。 |
+| [`packages/node`](../../packages/node/README.md) | 任意。issuer とゲートウェイを一つのプログラムとして自分のマシンで動かし、Tailscale の tailnet 内からだけ届くようにします。プロバイダーのキーは 1Password から読み込みます。Cloudflare アカウントは不要です。 |
 
 ```
                  ┌────────────── issuer ──────────────┐
@@ -39,6 +40,11 @@
   issuer の README を参照してください。
 
 ## セルフホスト
+
+方法は二つあります。**Cloudflare 上**（以下）：Worker が各エージェントに最も近いエッジで動き、キーは Worker の secrets に置きます。
+**自分のマシン上**（[`packages/node`](../../packages/node/README.md)）：Tailscale の tailnet 内で動く一つのプログラムで、
+キーは 1Password の保管庫からメモリに読み込み、失効は即時です。そのかわり常時動いているマシンが一台必要で、エージェントも
+tailnet に参加する必要があります。tailnet にいることは承認ではありません。最初の申請には今までどおりパスキーでの承認が要ります。
 
 Cloudflare アカウント、[Wrangler](https://developers.cloudflare.com/workers/wrangler/)、パスキーを持つデバイスが
 必要です。デプロイ設定（ルート、マニフェスト、承認者）は自分のプライベートリポジトリで管理してください。この

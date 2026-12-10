@@ -8,6 +8,7 @@ API、包仓库和部署令牌。把长期有效的 key 放进这些环境，意
 |---|---|
 | [`packages/gateway`](../../packages/gateway/README.md) | API 网关。agent 把短期的 **grant token** 当作 "API key" 使用；网关校验后换成真实的 key，真实的 key 只存在于 Worker 的 secrets 里。 |
 | [`packages/issuer`](../../packages/issuer/README.md) | 在所有者用 **passkey** 批准环境之后签发这些 grant token，负责续期和吊销，还能铸造其他短期凭据（Cloudflare API token、R2 凭据、Tailscale auth key、JWT）。 |
+| [`packages/node`](../../packages/node/README.md) | 可选。把 issuer 和网关合成一个程序，跑在你自己的机器上，只在你的 Tailscale tailnet 内可访问；服务商的 key 从 1Password 读取。不需要 Cloudflare 账户。 |
 
 ```
                  ┌────────────── issuer ──────────────┐
@@ -32,6 +33,11 @@ API、包仓库和部署令牌。把长期有效的 key 放进这些环境，意
   workflow 文件的凭据。当前状态见 issuer 的 README。
 
 ## 自托管
+
+两种方式。**部署在 Cloudflare 上**（见下文）：Worker 在离每个 agent 最近的边缘节点运行，key 存为 Worker secrets。
+**部署在你自己的机器上**（[`packages/node`](../../packages/node/README.md)）：一个程序，跑在你的 Tailscale tailnet 里，
+key 从 1Password 保险库读进内存，吊销立即生效；代价是要有一台机器一直开着，agent 也要加入 tailnet。在 tailnet 里不等于
+被批准：第一次申请仍然要你用 passkey 批准。
 
 你需要一个 Cloudflare 账户、[Wrangler](https://developers.cloudflare.com/workers/wrangler/) 和一台带 passkey 的
 设备。部署配置（路由、manifest、审批人）放在你自己的私有仓库里；本仓库不包含任何人的域名或服务。
