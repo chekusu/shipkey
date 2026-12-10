@@ -25,3 +25,8 @@ node ──POST /v1/push {ticket, kind, collapse, urgent}──▶ relay ──�
 
 A node uses `https://push.shipkey.dev` (the published app's relay) unless its `config.json` says `"pushRelay"`
 otherwise, or `null` for no pushes.
+
+A deployment that already holds the app's push key (an [issuer](../issuer/README.md) with `APNS_KEY_SEALED`) can serve
+the relay itself instead of running this Worker: set the issuer's `PUSH_RELAY_HOST` and route that host to it. The
+settings above then come from the issuer (`APPLE_APP_IDS` gives the team and the bundle ids, the ticket key is derived
+from `SEAL_ROOT_KEY`), so the push key never has to be copied anywhere. That is how `push.shipkey.dev` is served.

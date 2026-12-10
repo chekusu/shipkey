@@ -50,6 +50,7 @@ import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
 import { parseApprovers } from "./webauthn";
 import { parseWagIssuers, type WagRegistration, WagError, WagServer } from "./wag";
+import relay, { type Env as RelayEnv } from "../../push-relay/src/index";
 
 export interface Env {
   DB: D1Database;
@@ -88,6 +89,8 @@ export interface Env {
   APNS_KEY_SEALED?: string;                // the same key sealed to this deployment (sealed.ts), instead of the secret
   APNS_KEY_ID?: string;                    // that key's id (10 characters)
   APPLE_APP_LINK_PATHS?: unknown;
+  PUSH_RELAY_HOST?: string;                // a host name routed here that serves the push relay (packages/push-relay) with this
+                                           // deployment's own push key, for self-hosted nodes; ticket key derived from SEAL_ROOT_KEY
   PUSH_RELAY_URL?: string;                 // a push relay (https): devices of an app whose push key this deployment lacks get pushes through it
   GATEWAY_URL?: string;                    // where this deployment's gateway answers (shipkey.json names it, for an app or a plugin)
   DEPLOYMENT_KIND?: string;                // "node": a self-hosted node (packages/node), named in shipkey.json          // more paths whose links open in those apps, e.g. "/provision/*"
@@ -668,8 +671,45 @@ async function route(request: Request, env: Env): Promise<Response> {
   return json(404, { error: "not_found" });
 }
 
+// The push relay (packages/push-relay) served on its own host by this deployment, which already holds the app's push
+// key: self-hosted nodes notify the published app through it. Only the relay answers on that host. Its ticket key is
+// derived from SEAL_ROOT_KEY under a label of its own, so it needs no secret of its own; the served apps are
+// APPLE_APP_IDS, whose prefix is the push key's team.
+const relayKeys = new Map<string, Promise<string>>();
+function relayTicketKey(root: string): Promise<string> {
+  let key = relayKeys.get(root);
+  if (!key) {
+    key = (async () => {
+      const mac = await crypto.subtle.importKey("raw", new TextEncoder().encode(root), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", mac, new TextEncoder().encode("shipkey/push-relay-ticket/v1")));
+      return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    })();
+    relayKeys.set(root, key);
+  }
+  return key;
+}
+
+export async function relayEnv(env: Env): Promise<RelayEnv> {
+  let apps: string[] = [];
+  try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
+  const teams = [...new Set(apps.map((app) => app.slice(0, app.indexOf("."))))];
+  const root = env.SEAL_ROOT_KEY;
+  return {
+    APNS_KEY: (env.APNS_KEY_ID && (await secretOrSealed(env, "APNS_KEY"))) || undefined,
+    APNS_KEY_ID: env.APNS_KEY_ID,
+    // One push key belongs to one team: with apps of several teams the relay stays off.
+    APNS_TEAM_ID: teams.length === 1 ? teams[0] : undefined,
+    TICKET_KEY: root && root.length >= 32 ? await relayTicketKey(root) : undefined,
+    BUNDLE_IDS: apps.map((app) => app.slice(app.indexOf(".") + 1)),
+    RATE_LIMITER: env.RATE_LIMITER
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    if (env.PUSH_RELAY_HOST && new URL(request.url).hostname === env.PUSH_RELAY_HOST) {
+      return relay.fetch(request, await relayEnv(env));
+    }
     try {
       return await route(request, env);
     } catch (err) {
