@@ -212,6 +212,11 @@ describe("grants", () => {
     expect(approved.data.status).toBe("approved");
     expect(approved.data.approvedBy).toBe("passkey:owner");
     expect(approved.data.envKeyValue).toStartWith("cek_");
+    // The link opened again: it says the request was approved, not that the code is unknown.
+    const reopened = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(reopened.status).toBe(410);
+    expect(reopened.data.error).toBe("request_already_approved");
+    expect((await call("POST", "/approvals/find", { body: { code: "ZZZZ-ZZZZ" } })).data.error).toBe("check_code_unknown");
 
     const wrongClaim = await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": "nope" } });
     expect(wrongClaim.status).toBe(403);
@@ -474,7 +479,7 @@ describe("grants", () => {
     expect(asked.data).toMatchObject({ env: "claude-dev-2", requestedEnv: "claude-dev", anonymous: true });
     now += 31 * 60_000;
     expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("lapsed");
-    expect((await call("POST", "/approvals/find", { body: { code: asked.data.code } })).status).toBe(404);
+    expect((await call("POST", "/approvals/find", { body: { code: asked.data.code } })).data).toMatchObject({ error: "request_lapsed" });
   });
 
   test("strangers are limited per origin", async () => {
