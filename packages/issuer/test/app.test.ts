@@ -87,3 +87,33 @@ describe("shipkey.json", () => {
     expect(res.status).toBe(404);
   });
 });
+
+// The push relay served by this deployment on a host of its own (PUSH_RELAY_HOST, packages/push-relay).
+describe("push relay host", () => {
+  const relayed = { PUSH_RELAY_HOST: "push.test", APPLE_APP_IDS: ["ABCDE12345.com.example.shipkey"], APNS_KEY_ID: "KEY1234567", APNS_KEY: "-----BEGIN PRIVATE KEY-----\nAA\n-----END PRIVATE KEY-----", SEAL_ROOT_KEY: "r".repeat(48) };
+  const post = (path: string, body: unknown, over: Partial<Env> = relayed) =>
+    worker.fetch(new Request(`https://push.test${path}`, { method: "POST", body: JSON.stringify(body) }), env(over));
+
+  test("answers only as the relay there, with tickets for the deployment's own apps", async () => {
+    const health = await worker.fetch(new Request("https://push.test/healthz"), env(relayed));
+    expect(((await health.json()) as any).service).toBe("shipkey-push-relay");
+    expect((await worker.fetch(new Request("https://push.test/.well-known/shipkey.json"), env(relayed))).status).toBe(404);
+    const token = "ab".repeat(32);
+    const ok = await post("/v1/register", { token, bundleId: "com.example.shipkey" });
+    expect(ok.status).toBe(200);
+    const ticket = ((await ok.json()) as any).ticket as string;
+    expect(ticket.startsWith("tk1.")).toBe(true);
+    expect(ticket).not.toContain(token);
+    expect((await post("/v1/register", { token, bundleId: "com.other.app" })).status).toBe(403);
+    // The issuer itself is unchanged on its own host.
+    expect((await get("/.well-known/shipkey.json", relayed)).status).toBe(200);
+  });
+
+  test("a ticket is bound to the seal root, and the relay is off without a push key", async () => {
+    const ok = await post("/v1/register", { token: "cd".repeat(32), bundleId: "com.example.shipkey" });
+    const ticket = ((await ok.json()) as any).ticket;
+    const other = await post("/v1/push", { ticket, kind: "grant", collapse: "abc" }, { ...relayed, SEAL_ROOT_KEY: "s".repeat(48) });
+    expect(other.status).toBe(410);
+    expect((await post("/v1/register", { token: "cd".repeat(32), bundleId: "com.example.shipkey" }, { ...relayed, APNS_KEY: undefined })).status).toBe(503);
+  });
+});
