@@ -26,7 +26,8 @@ Agents call APIs through a gateway you run, with tokens that expire. The real ke
   <a href="docs/gateway.md"><b>Gateway</b></a> ·
   <a href="docs/cli.md"><b>CLI</b></a> ·
   <a href="https://github.com/chekusu/shipkey-agent-plugin"><b>Agent plugin</b></a> ·
-  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS app</b></a>
+  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS app</b></a> ·
+  <a href="https://apps.apple.com/app/id6842984376"><b>App Store</b></a>
 </p>
 
 <p><b>English</b> · <a href="README.zh.md">中文</a> · <a href="README.ja.md">日本語</a></p>
@@ -150,6 +151,8 @@ Approve from your pocket. The gateway is a group chat of your agents; your vault
 plays a key turning in the lock.
 
 <a href="https://github.com/chekusu/shipkey-ios"><img src=".github/assets/app-en.jpg" alt="The shipkey iOS app: agents ask, you see exactly what, sign with Face ID, production waits for your yes, keys stay in your vault" width="100%"></a>
+
+<a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-en.svg" alt="Download on the App Store" height="48"></a>
 
 The approval page in any browser does the same with a passkey from your password manager. The app's source is at
 [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios).

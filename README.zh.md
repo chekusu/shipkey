@@ -26,7 +26,8 @@ Agent 经你自己部署的网关调用 API，拿到的是会过期的令牌，�
   <a href="docs/zh/gateway.md"><b>网关</b></a> ·
   <a href="docs/zh/cli.md"><b>CLI</b></a> ·
   <a href="https://github.com/chekusu/shipkey-agent-plugin"><b>Agent 插件</b></a> ·
-  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS App</b></a>
+  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS App</b></a> ·
+  <a href="https://apps.apple.com/app/id6842984376"><b>App Store</b></a>
 </p>
 
 <p><a href="README.md">English</a> · <b>中文</b> · <a href="README.ja.md">日本語</a></p>
@@ -141,6 +142,8 @@ shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Wor
 在口袋里完成批准。网关是你的 Agent 群聊，密钥库平铺并列，每次签名都是一把钥匙在锁里转动。
 
 <a href="https://github.com/chekusu/shipkey-ios"><img src=".github/assets/app-zh.jpg" alt="shipkey iOS App：Agent 来申请，看清要什么，用 Face ID 签名，上生产先等你点头，key 留在你的密钥库" width="100%"></a>
+
+<a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-zh.svg" alt="在 App Store 下载" height="48"></a>
 
 没有 App 也行：任何浏览器里的审批页都能用密码管理器里的 passkey 批准。App 源码在 [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios)。
 

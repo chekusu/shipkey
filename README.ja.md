@@ -26,7 +26,8 @@
   <a href="docs/ja/gateway.md"><b>ゲートウェイ</b></a> ·
   <a href="docs/ja/cli.md"><b>CLI</b></a> ·
   <a href="https://github.com/chekusu/shipkey-agent-plugin"><b>エージェント用プラグイン</b></a> ·
-  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS アプリ</b></a>
+  <a href="https://github.com/chekusu/shipkey-ios"><b>iOS アプリ</b></a> ·
+  <a href="https://apps.apple.com/app/id6842984376"><b>App Store</b></a>
 </p>
 
 <p><a href="README.md">English</a> · <a href="README.zh.md">中文</a> · <b>日本語</b></p>
@@ -141,6 +142,8 @@ shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイ
 承認はポケットの中で。ゲートウェイはエージェントのグループチャット、保管庫は横に並び、署名のたびに鍵が錠前で回ります。
 
 <a href="https://github.com/chekusu/shipkey-ios"><img src=".github/assets/app-ja.jpg" alt="shipkey iOS アプリ：エージェントが申請、内容がひと目でわかる、Face ID で署名、本番はあなたの承認待ち、キーは自分の保管庫に" width="100%"></a>
+
+<a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-ja.svg" alt="App Store からダウンロード" height="48"></a>
 
 アプリがなくても、どのブラウザでも承認ページからパスワードマネージャーのパスキーで承認できます。アプリのソースは [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios) にあります。
 
