@@ -1056,7 +1056,7 @@ export class Issuer {
     await this.lapse();
     const { results } = await this.db.prepare("SELECT * FROM grants WHERE status = 'pending' ORDER BY created_at DESC LIMIT 200").all<GrantRow>();
     const row = results.find((item) => sameString(normalizeCode(item.code), given));
-    if (!row) throw new HttpError(404, "check_code_unknown", "No waiting request has this check code");
+    if (!row) await this.notWaiting(given);
     let manifest: Manifest | null = null;
     try { manifest = this.manifest(row.profile); } catch { /* shown as missing */ }
     return {
@@ -1065,6 +1065,26 @@ export class Issuer {
       manifestCurrent: manifest ? (await manifestHash(manifest, row.profile)) === row.manifest_hash : false,
       ...(row.profile.startsWith(CAP_PREFIX) ? {} : { choices: await this.choices(row) })
     };
+  }
+
+  // A check code that is not waiting: say why, when it belongs to a request of the last week that was decided or
+  // lapsed, so the person who opened an old link learns there is nothing left to do, or that the session has to ask
+  // again, instead of doubting the link. What it says is only the status: the request itself stays out of sight.
+  private async notWaiting(given: string): Promise<never> {
+    const { results } = await this.db.prepare(
+      "SELECT code, status, approved_at FROM grants WHERE status != 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT 500"
+    ).bind(this.now() - 7 * DAY).all<{ code: string; status: string; approved_at: number | null }>();
+    const ended = results.find((item) => sameString(normalizeCode(item.code), given));
+    if (ended?.status === "lapsed" && ended.approved_at === null) {
+      throw new HttpError(410, "request_lapsed", "This request waited too long without an answer and expired. Ask the session for a new link.");
+    }
+    if (ended?.status === "rejected") {
+      throw new HttpError(410, "request_rejected", "This request was rejected. If the session still needs it, it has to ask again.");
+    }
+    if (ended) {
+      throw new HttpError(410, "request_already_approved", "This request was already approved. There is nothing left to do here.");
+    }
+    throw new HttpError(404, "check_code_unknown", "No waiting request has this check code");
   }
 
   // The standing capabilities the approval page offers for an environment's request, each with what it gives and
