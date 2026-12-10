@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { ConfigFile, ensureHome, loadKeys, nodeHome, type NodeConfig, type NodeKeys, saveKeys, writeStarterConfig } from "./config";
 import { onePassword, SecretCache } from "./secrets";
 import { createInvite, createNode } from "./server";
+// @ts-ignore: plain JavaScript, no types
+import { qrText } from "./qr.mjs";
 import { openDatabase } from "./sqlite";
 import { tailnetHost, tailscaleWhois } from "./tailscale";
 import { usageSummary } from "./usage";
@@ -118,9 +120,11 @@ async function serve() {
 async function invite() {
   const { db, host } = await open();
   const { code, expiresAt } = await createInvite(db);
-  console.log(`Open this on the device that will approve (your phone), or scan it with the shipkey app, within 30 minutes:
+  const link = `https://${host}/node/setup#${code}`;
+  console.log(`Scan this with the shipkey app, or open the link on the device that will approve, within 30 minutes:
 
-  https://${host}/node/setup#${code}
+${qrText(link, { level: "L", ansi: Boolean(process.stdout.isTTY) })}
+  ${link}
 
 It adds one approver: a passkey made on that page, or the app's own key. Used once, then it is gone.
 (expires ${new Date(expiresAt).toLocaleString()})`);
