@@ -20,6 +20,8 @@ export const TEXT = {
     done: "{env}: {status}.", done_ok: "{env} can pick up its credentials now.",
     envkey_title: "Environment key \u2014 shown only now.",
     envkey_how: "Store it as this environment's network secret for {host} with header x-cloud-env-key. New containers renew with it.",
+    envkey_how_var: "A platform that puts secrets in variables (Codex: Personal vault, all environments) stores it as the network secret CLOUD_KEYS_ENV_KEY allowed only for {host}, with CLOUD_KEYS_ACCOUNT (the account's email) as a variable. Without the key every new container is a new environment.",
+    asked_as_taken: "Another environment already has the name {name}. If this is a new container of it, the container lacks its environment key: approving adds one more name. Rather give that environment its key.",
     th_env: "Environment", th_status: "Status", th_until: "Until", confirm_revoke: "Revoke every grant of {env} and its environment key?",
     cf_pending: "Cloudflare token pending", k_profile: "Profile", enrolled_env: "new, with your code",
     enroll_title: "A new environment", enroll_lead: "Make a one-time code for it. Its request then reaches you by mail and waits a day; it still needs your approval.",
@@ -51,6 +53,8 @@ export const TEXT = {
     done: "{env}：{status}。", done_ok: "{env} 现在可以领取凭据了。",
     envkey_title: "环境密钥，只显示这一次。",
     envkey_how: "把它存成这个环境的 network secret：host 填 {host}，header 填 x-cloud-env-key。新容器靠它自动续期。",
+    envkey_how_var: "密钥放在变量里的平台（Codex：Personal vault，适用于所有环境）：存成只发往 {host} 的 network secret CLOUD_KEYS_ENV_KEY，再加变量 CLOUD_KEYS_ACCOUNT（账户邮箱）。不存密钥，每个新容器都会成为一个新环境。",
+    asked_as_taken: "已经有环境叫 {name}。如果这是它的新容器，说明容器没带环境密钥：批准只会多一个别名。更好的做法是给那个环境配上密钥。",
     th_env: "环境", th_status: "状态", th_until: "到期", confirm_revoke: "吊销 {env} 的所有授权和它的环境密钥？",
     cf_pending: "Cloudflare token 待删除", k_profile: "权限档", enrolled_env: "新环境，带着你的登记码",
     enroll_title: "新环境", enroll_lead: "给它生成一个一次性登记码。它的申请会发邮件通知你，并保留一天；仍然要你批准。",
@@ -82,6 +86,8 @@ export const TEXT = {
     done: "{env}：{status}。", done_ok: "{env} は認証情報を受け取れるようになりました。",
     envkey_title: "環境キー（今回だけ表示されます）",
     envkey_how: "この環境の network secret として保存してください：host は {host}、header は x-cloud-env-key。新しいコンテナはこれで自動更新します。",
+    envkey_how_var: "シークレットを変数で渡すプラットフォーム（Codex：Personal vault、すべての環境）では、{host} だけに送る network secret CLOUD_KEYS_ENV_KEY として保存し、変数 CLOUD_KEYS_ACCOUNT（アカウントのメール）も設定します。キーがないと新しいコンテナはそれぞれ新しい環境になります。",
+    asked_as_taken: "{name} という環境はすでにあります。その新しいコンテナなら環境キーを持っていません。承認すると別名が一つ増えるだけです。その環境にキーを設定してください。",
     th_env: "環境", th_status: "状態", th_until: "期限", confirm_revoke: "{env} のすべてのグラントと環境キーを取り消しますか？",
     cf_pending: "Cloudflare トークンの削除待ち", k_profile: "プロファイル", enrolled_env: "新規（あなたの登録コード付き）",
     enroll_title: "新しい環境", enroll_lead: "1 回だけ使える登録コードを作ります。その環境のリクエストはメールで届き、1 日待機します。承認は引き続き必要です。",
@@ -351,6 +357,8 @@ function render() {
   ]);
   $("result").replaceChildren();
   if (c.manifest && !c.manifestCurrent) notice($("result"), t("manifest_changed"), "warn");
+  // Renamed because the name is taken: usually a new container of that environment without its key.
+  if (c.manifestCurrent && c.requestedEnv && c.requestedEnv !== c.env && c.status === "pending") notice($("result"), t("asked_as_taken", { name: c.requestedEnv }), "warn");
   $("no").disabled = !c.manifestCurrent;
   gate();
 }
@@ -392,6 +400,9 @@ async function act(action) {
       const how = el("p", "hint");
       how.textContent = t("envkey_how", { host: location.host });
       secret.append(how);
+      const how2 = el("p", "hint");
+      how2.textContent = t("envkey_how_var", { host: location.host });
+      secret.append(how2);
       box.append(secret);
     }
   } catch (err) {
