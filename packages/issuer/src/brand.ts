@@ -322,11 +322,11 @@ const langListeners = [];
   applyI18n(); for (const f of langListeners) f();
 }; }
 applyI18n();
-// On an iPhone or iPad, an approval link also offers the app: Gmail's and other apps' own browsers never hand a link
+// On an iPhone or iPad, an approval link (a provisioner's too) also offers the app: Gmail's and other apps' own browsers never hand a link
 // to the app by themselves. The app takes shipkey://open?link=<this page's address> and reads the request itself.
 { const a = document.getElementById("open-app");
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const show = () => { if (!a) return; const on = ios && /^#[A-Za-z0-9-]{8,}$/.test(location.hash) && !/\\/(provision|pair)(\\/|$)/.test(location.pathname); a.hidden = !on; if (on) a.href = "shipkey://open?link=" + encodeURIComponent(location.href); };
+  const show = () => { if (!a) return; const on = ios && /^#[A-Za-z0-9-]{8,}$/.test(location.hash) && !/\\/pair(\\/|$)/.test(location.pathname); a.hidden = !on; if (on) a.href = "shipkey://open?link=" + encodeURIComponent(location.href); };
   show(); addEventListener("hashchange", show); }
 // An error from the issuer, in the page's language: its code if this page knows it, else its own message.
 function apiError(statusCode, data) {
