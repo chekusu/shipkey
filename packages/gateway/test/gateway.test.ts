@@ -573,3 +573,80 @@ describe("providers that take a signed JWT", () => {
     expect(() => configuredRoutes(JSON.stringify({ asc: { jwt: { alg: "ES256", aud: "x", ttlSeconds: 99999 } } }))).toThrow();
   });
 });
+
+describe("federated credential binding", () => {
+  const providers = JSON.stringify({ openai: { binding: "OPENAI_FEDERATED" } });
+  const binding = () => {
+    const seen: { url: string; init: RequestInit }[] = [];
+    return {
+      seen,
+      fetch: async (input: RequestInfo | URL, init: RequestInit = {}) => {
+        seen.push({ url: String(input), init });
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+    };
+  };
+
+  test("goes out through the binding, with no key and no grant token", async () => {
+    const fed = binding();
+    const res = await call("/openai/v1/models?limit=2", { headers: { authorization: `Bearer ${await token()}`, "openai-project": "p" } }, {
+      PROVIDERS: providers, OPENAI_API_KEY: undefined, OPENAI_FEDERATED: fed
+    });
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(0);
+    expect(fed.seen).toHaveLength(1);
+    expect(fed.seen[0].url).toBe("https://api.openai.com/v1/models?limit=2");
+    const headers = new Headers(fed.seen[0].init.headers);
+    expect(headers.get("authorization")).toBeNull();
+  });
+
+  test("a POST body reaches the binding", async () => {
+    const fed = binding();
+    const res = await call("/openai/v1/responses", {
+      method: "POST", body: JSON.stringify({ model: "m", input: "hi" }),
+      headers: { authorization: `Bearer ${await token()}`, "content-type": "application/json" }
+    }, { PROVIDERS: providers, OPENAI_FEDERATED: fed });
+    expect(res.status).toBe(200);
+    expect(fed.seen[0].init.method).toBe("POST");
+    expect(await new Response(fed.seen[0].init.body as BodyInit).text()).toBe(JSON.stringify({ model: "m", input: "hi" }));
+  });
+
+  test("path rules still apply before the binding", async () => {
+    const fed = binding();
+    const res = await call("/openai/v1/organization/admin_api_keys", { headers: { authorization: `Bearer ${await token()}` } }, {
+      PROVIDERS: JSON.stringify({ openai: { binding: "OPENAI_FEDERATED", deny: [{ path: "/v1/organization" }] } }), OPENAI_FEDERATED: fed
+    });
+    expect(res.status).toBe(403);
+    expect(fed.seen).toHaveLength(0);
+  });
+
+  test("without the binding deployed, the key serves as before", async () => {
+    const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } }, { PROVIDERS: providers });
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer sk-real-openai");
+  });
+
+  test("a WebSocket upgrade uses the key, not the binding", async () => {
+    const fed = binding();
+    await call("/openai/v1/realtime?model=m", { headers: { authorization: `Bearer ${await token()}`, upgrade: "websocket" } }, {
+      PROVIDERS: providers, OPENAI_FEDERATED: fed
+    });
+    expect(fed.seen).toHaveLength(0);
+    expect(calls).toHaveLength(1);
+    expect(new Headers(calls[0].init.headers).get("authorization")).toBe("Bearer sk-real-openai");
+  });
+
+  test("neither binding nor key: key_not_configured", async () => {
+    const res = await call("/openai/v1/models", { headers: { authorization: `Bearer ${await token()}` } }, { PROVIDERS: providers, OPENAI_API_KEY: undefined });
+    expect(res.status).toBe(503);
+    expect((await res.json() as { error: string }).error).toBe("key_not_configured");
+  });
+
+  test("configuration is checked", () => {
+    expect(configuredRoutes(providers).providers.openai.binding).toBe("OPENAI_FEDERATED");
+    expect(() => configuredRoutes(JSON.stringify({ openai: { binding: "lower-case" } }))).toThrow();
+    expect(() => configuredRoutes(JSON.stringify({ openai: { binding: 42 } }))).toThrow();
+    expect(() => configuredRoutes(JSON.stringify({ asc: { binding: "ASC_FEDERATED" } }))).toThrow();
+  });
+});

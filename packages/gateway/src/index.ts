@@ -211,7 +211,8 @@ export function decodedPath(rest: string): string {
   return rest.split("/").map((segment) => { try { return decodeURIComponent(segment); } catch { return segment; } }).join("/");
 }
 
-export function upstreamHeaders(request: Request, provider: Provider, key: string, target: URL, credentialHeaders: string[]): Headers {
+// `key` null: the request goes through a federated credential binding, which adds the credential itself.
+export function upstreamHeaders(request: Request, provider: Provider, key: string | null, target: URL, credentialHeaders: string[]): Headers {
   const headers = new Headers();
   for (const [name, value] of request.headers) {
     const lower = name.toLowerCase();
@@ -227,6 +228,7 @@ export function upstreamHeaders(request: Request, provider: Provider, key: strin
     }
     headers.set(name, value);
   }
+  if (key === null) return headers;
   for (const inject of provider.inject) {
     if (inject.type === "bearer") headers.set("authorization", `Bearer ${key}`);
     else if (inject.type === "prefix") headers.set("authorization", `${inject.prefix} ${key}`);
@@ -234,6 +236,12 @@ export function upstreamHeaders(request: Request, provider: Provider, key: strin
     else target.searchParams.set(inject.name, key);
   }
   return headers;
+}
+
+// A binding's fetch (a federated credential binding), or null when the Worker has no such binding.
+function fetcherOf(binding: unknown): typeof fetch | null {
+  const fetcher = (binding as { fetch?: unknown } | null | undefined)?.fetch;
+  return typeof fetcher === "function" ? (fetcher.bind(binding) as typeof fetch) : null;
 }
 
 async function authorize(request: Request, url: URL, env: Env, routes: Routes, name: string, provider: Provider, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<GrantClaims | Response> {
@@ -290,8 +298,13 @@ export default {
       pool = poolFor(pools, name, claims.origin);
     }
     const hasSecret = (secret: string) => typeof env[secret] === "string" && !!env[secret];
+    // A federated credential binding (provider.binding) serves when there is no pool for this origin and the request is
+    // not a WebSocket upgrade, which the binding cannot carry.
+    const federated = !pool && provider.binding && !isUpgrade(request) ? fetcherOf(env[provider.binding]) : null;
     let members: (PoolMember | null)[];
-    if (pool) {
+    if (federated) {
+      members = [null];
+    } else if (pool) {
       members = await rankMembers(pool.name, pool.pool, claims.gid, hasSecret);
       if (!members.length) {
         const now = Date.now();
@@ -327,8 +340,8 @@ export default {
     let target!: URL;
     for (let index = 0; index < attempts.length; index++) {
       used = attempts[index];
-      key = env[used ? used.secret : provider.key] as string;
-      if (provider.jwt) {
+      key = federated ? "" : env[used ? used.secret : provider.key] as string;
+      if (provider.jwt && !federated) {
         try { key = await providerJwt(provider.jwt, key); } catch (err) {
           console.log(JSON.stringify({ grant: claims.gid, provider: name, error: "jwt_signing_failed", reason: (err as Error)?.message?.slice(0, 100) }));
           return json(503, { error: "key_not_configured", provider: name, message: "The provider's signing key cannot be read" });
@@ -336,10 +349,10 @@ export default {
       }
       target = upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery)!;
       const started = Date.now();
-      const headers = upstreamHeaders(request, provider, key, target, routes.credentialHeaders);
-      const log = { grant: claims.gid, env: claims.env, provider: name, ...(pool ? { pool: pool.name, member: used!.id } : {}), method: request.method, path: target.pathname };
+      const headers = upstreamHeaders(request, provider, federated ? null : key, target, routes.credentialHeaders);
+      const log = { grant: claims.gid, env: claims.env, provider: name, ...(pool ? { pool: pool.name, member: used!.id } : {}), ...(federated ? { via: "binding" } : {}), method: request.method, path: target.pathname };
       try {
-        upstream = await fetch(target.toString(), {
+        upstream = await (federated ?? fetch)(target.toString(), {
           method: request.method,
           headers,
           body,
