@@ -113,6 +113,26 @@ changes, or a provider of your own.
   that, `{"alg":"ES256","aud":"appstoreconnect-v1","ttlSeconds":1200,"kid"?:"…","iss"?:"…"}`. The secret is the
   PKCS#8 PEM (e.g. Apple's `.p8`), or `{"kid","iss","key"}` when the key id and issuer travel with it. A signed JWT is
   reused until two minutes before it ends. The `asc` preset (App Store Connect API) uses it with `ASC_PRIVATE_KEY`.
+- `binding`: the name of a Cloudflare [federated credential binding](https://developers.cloudflare.com/workers/configuration/federated-credentials/)
+  (`federated_credentials` in `wrangler.jsonc`; beta, providers `openai`, `anthropic`, `aws`, `gcp`). When the Worker
+  has it, requests go out through the binding's `fetch()`: Cloudflare signs a short-lived OIDC token for this Worker,
+  exchanges it with the provider and adds the credential outside the Worker, so no long-lived key is stored and none
+  is in the gateway's memory. The `key` secret is still used where the binding cannot serve: a WebSocket upgrade
+  (OpenAI Realtime), a key pool for the grant's origin (a pool wins), and a Worker that does not have the binding
+  yet. Without that secret those requests answer `503 key_not_configured`. Not with `jwt`. Errors from the exchange
+  come back as the binding answers them (`openai_exchange_denied`, `anthropic_path_not_allowed`, …). Log lines for
+  these calls carry `"via": "binding"`.
+
+  ```jsonc
+  // wrangler.jsonc
+  "federated_credentials": [
+    { "binding": "OPENAI_FEDERATED", "provider": "openai", "identity_provider_id": "…", "service_account_id": "…" }
+  ],
+  "vars": { "PROVIDERS": { "openai": { "binding": "OPENAI_FEDERATED" } } }
+  ```
+
+  The provider must trust the Worker as `worker:<WORKER_ID>` (an exact match, with `execution == "deployed"` where
+  the provider can check it), so deploy the Worker once before setting the provider up.
 - `queryToken`: also read the grant token from `?key=` / `?api_key=` (only where the provider's SDKs put it there).
 - `protocolToken`: also read it from a WebSocket subprotocol with this prefix (e.g. `"openai-insecure-api-key."`).
 - `allow` / `deny`: lists of `{ "methods"?: ["GET", …], "path": "/prefix" }`. `deny` wins and ignores case; with

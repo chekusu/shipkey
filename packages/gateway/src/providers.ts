@@ -37,6 +37,12 @@ export interface Provider {
   deny?: Rule[];
   // The secret is a private key: the gateway signs a short-lived JWT with it and injects that instead (jwt.ts).
   jwt?: JwtSigning;
+  // The name of a Cloudflare federated credential binding (wrangler `federated_credentials`, provider "openai",
+  // "anthropic", "aws" or "gcp"). When the Worker has it, requests go out through env[binding].fetch(): Cloudflare
+  // exchanges a short-lived OIDC token for the provider's credential outside the Worker, so no long-lived key is
+  // stored and none is in the gateway's memory. `key` is still used for what the binding cannot carry (WebSocket
+  // upgrades) and while the binding is not deployed; a key pool for the grant's origin wins over the binding.
+  binding?: string;
 }
 
 export const PRESETS: Record<string, Provider> = {
@@ -102,6 +108,12 @@ function rules(value: unknown, label: string): Rule[] | undefined {
   });
 }
 
+function bindingName(name: string, value: unknown, jwt: unknown): string {
+  if (typeof value !== "string" || !SECRET.test(value)) fail(`${name}: binding must be a binding name like OPENAI_FEDERATED`);
+  if (jwt !== undefined && jwt !== null) fail(`${name}: binding and jwt cannot be used together`);
+  return value;
+}
+
 function provider(name: string, value: unknown): Provider {
   const preset = Object.hasOwn(PRESETS, name) ? PRESETS[name] : undefined;
   if (value === true) return preset ?? fail(`${name}: no preset of that name; give base, key and inject`);
@@ -128,7 +140,10 @@ function provider(name: string, value: unknown): Provider {
       : {}),
     ...(merged.allow !== undefined ? { allow: rules(merged.allow, `${name}.allow`) } : {}),
     ...(merged.deny !== undefined ? { deny: rules(merged.deny, `${name}.deny`) } : {}),
-    ...(merged.jwt !== undefined && merged.jwt !== null ? { jwt: parseJwtSigning(name, merged.jwt) } : {})
+    ...(merged.jwt !== undefined && merged.jwt !== null ? { jwt: parseJwtSigning(name, merged.jwt) } : {}),
+    ...(merged.binding !== undefined && merged.binding !== null && merged.binding !== ""
+      ? { binding: bindingName(name, merged.binding, merged.jwt) }
+      : {})
   };
 }
 
