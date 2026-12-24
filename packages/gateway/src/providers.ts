@@ -19,6 +19,18 @@ export type Inject =
 export interface Rule {
   methods?: string[];
   path: string;
+  // Only for grants of these origins ("test", "prod": the trusted key's origin, README "Key pools"). Unset: every grant.
+  // A grant whose key has no origin is never matched by a rule that names origins.
+  origins?: string[];
+  // Skipped for a grant that names this scope among its providers: a deny rule lifted by an approval. The scope need not
+  // be a route ("openai-media": the issuer adds it to a grant only after the owner approved spending on it).
+  unless?: string;
+}
+
+// What a rule may look at in the grant: its origin and the providers (and scopes) it names.
+export interface RuleGrant {
+  origin?: string;
+  p: string[];
 }
 
 export interface Provider {
@@ -104,7 +116,16 @@ function rules(value: unknown, label: string): Rule[] | undefined {
     if (!rule || typeof rule.path !== "string" || !rule.path.startsWith("/")) fail(`${label}[${index}].path must start with /`);
     const methods = rule.methods?.map((method) => String(method).toUpperCase());
     if (methods?.some((method) => !METHODS.has(method))) fail(`${label}[${index}].methods has an unknown method`);
-    return methods ? { methods, path: rule.path } : { path: rule.path };
+    if (rule.origins !== undefined && (!Array.isArray(rule.origins) || !rule.origins.length || rule.origins.some((o) => typeof o !== "string" || !NAME.test(o)))) {
+      fail(`${label}[${index}].origins must list origin names`);
+    }
+    if (rule.unless !== undefined && (typeof rule.unless !== "string" || !NAME.test(rule.unless))) fail(`${label}[${index}].unless must be a scope name`);
+    return {
+      ...(methods ? { methods } : {}),
+      path: rule.path,
+      ...(rule.origins ? { origins: [...rule.origins] } : {}),
+      ...(rule.unless ? { unless: rule.unless } : {})
+    };
   });
 }
 
@@ -185,8 +206,12 @@ export function configuredRoutes(raw: unknown): Routes {
 
 // Whether a request may be forwarded under the provider's rules. `path` is the path after /<provider>, each segment
 // percent-decoded, so an encoded letter cannot slip past a rule. deny is matched without regard to case.
-export function ruleAllows(item: Provider, method: string, path: string): boolean {
-  const hit = (rule: Rule, text: string, prefix: string) => (!rule.methods || rule.methods.includes(method.toUpperCase())) && text.startsWith(prefix);
+// `grant`: the caller's grant, for rules that name origins (never matched without it) or unless (never lifted without it).
+export function ruleAllows(item: Provider, method: string, path: string, grant?: RuleGrant): boolean {
+  const applies = (rule: Rule) =>
+    (!rule.origins || (!!grant?.origin && rule.origins.includes(grant.origin))) && !(rule.unless && grant?.p.includes(rule.unless));
+  const hit = (rule: Rule, text: string, prefix: string) =>
+    applies(rule) && (!rule.methods || rule.methods.includes(method.toUpperCase())) && text.startsWith(prefix);
   if (item.deny?.some((rule) => hit(rule, path.toLowerCase(), rule.path.toLowerCase()))) return false;
   if (item.allow && !item.allow.some((rule) => hit(rule, path, rule.path))) return false;
   return true;

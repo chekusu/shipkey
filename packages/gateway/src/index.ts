@@ -281,7 +281,7 @@ export default {
 
     const rest = match?.[2] || "/";
     if (!upstreamUrl(provider, rest, url.searchParams, routes.credentialQuery)) return json(400, { error: "bad_path" });
-    if (!ruleAllows(provider, request.method, decodedPath(rest))) return json(403, { error: "request_not_allowed", provider: name });
+    if (!ruleAllows(provider, request.method, decodedPath(rest), claims)) return json(403, { error: "request_not_allowed", provider: name });
 
     // Which keys may serve: the pool for this provider and the grant's origin, or the provider's one key.
     let pool: { name: string; pool: Pool } | null = null;
