@@ -158,6 +158,32 @@ describe("gateway", () => {
     expect(ruleAllows(PRESETS.openai, "DELETE", "/anything")).toBe(true);
   });
 
+  test("a deny rule can name origins and a scope that lifts it (paid endpoints for dev grants)", async () => {
+    const { providers } = configuredRoutes(JSON.stringify({
+      openai: { deny: [{ path: "/v1/organization" }, { path: "/v1/images", origins: ["test"], unless: "openai-media" }] }
+    }));
+    const route = providers.openai;
+    expect(route.deny).toEqual([{ path: "/v1/organization" }, { path: "/v1/images", origins: ["test"], unless: "openai-media" }]);
+    // A dev grant (origin test) without the scope: refused; with it: forwarded.
+    expect(ruleAllows(route, "POST", "/v1/images/generations", { origin: "test", p: ["openai"] })).toBe(false);
+    expect(ruleAllows(route, "POST", "/v1/Images/generations", { origin: "test", p: ["openai"] })).toBe(false);
+    expect(ruleAllows(route, "POST", "/v1/images/generations", { origin: "test", p: ["openai", "openai-media"] })).toBe(true);
+    // A product grant (origin prod) and a grant without an origin: the rule does not apply.
+    expect(ruleAllows(route, "POST", "/v1/images/generations", { origin: "prod", p: ["openai"] })).toBe(true);
+    expect(ruleAllows(route, "POST", "/v1/images/generations", { p: ["openai"] })).toBe(true);
+    // Other paths and the plain rules are unchanged; the scope never lifts a rule without unless.
+    expect(ruleAllows(route, "POST", "/v1/chat/completions", { origin: "test", p: ["openai"] })).toBe(true);
+    expect(ruleAllows(route, "GET", "/v1/organization/users", { origin: "prod", p: ["openai", "openai-media"] })).toBe(false);
+    // unless without origins: lifted only by the scope, and never without a grant.
+    const { providers: only } = configuredRoutes(JSON.stringify({ xai: { deny: [{ path: "/v1/videos", unless: "xai-media" }] } }));
+    expect(ruleAllows(only.xai, "POST", "/v1/videos/generations")).toBe(false);
+    expect(ruleAllows(only.xai, "POST", "/v1/videos/generations", { origin: "prod", p: ["xai"] })).toBe(false);
+    expect(ruleAllows(only.xai, "POST", "/v1/videos/generations", { p: ["xai", "xai-media"] })).toBe(true);
+    // A malformed rule stops the gateway.
+    expect(() => configuredRoutes(JSON.stringify({ xai: { deny: [{ path: "/v1/videos", origins: [] }] } }))).toThrow();
+    expect(() => configuredRoutes(JSON.stringify({ xai: { deny: [{ path: "/v1/videos", unless: "Bad Name" }] } }))).toThrow();
+  });
+
   test("the token is read from the query only where the provider's SDKs need it", async () => {
     const t = await token({ p: ["openai", "gemini"] });
     expect((await call("/openai/v1/models?api_key=" + t)).status).toBe(401);

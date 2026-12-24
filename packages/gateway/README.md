@@ -138,6 +138,10 @@ changes, or a provider of your own.
 - `allow` / `deny`: lists of `{ "methods"?: ["GET", …], "path": "/prefix" }`. `deny` wins and ignores case; with
   `allow`, anything it does not list is refused. Use them to keep grant tokens away from key management, billing
   and deletion endpoints.
+  A rule may also name `"origins": ["test"]` (it applies only to grants signed by a key of those origins, see "Key
+  pools") and `"unless": "<scope>"` (it is skipped for a grant whose providers list names that scope). Together they
+  keep paid endpoints away from development grants until the owner approves them, without touching products' grants:
+  `{ "path": "/v1/images", "origins": ["test"], "unless": "openai-media" }`. The scope need not be a route.
 
 A configuration the gateway cannot read answers `503 gateway_misconfigured` on every route rather than guess.
 
