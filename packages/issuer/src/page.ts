@@ -31,6 +31,7 @@ export const TEXT = {
     k_choices: "Also allow", choices_hint: "Tick what this environment may use. Your passkey signs exactly the ticked list; unticking takes one away. A change to one of them later stops only that one.",
     c_held: "holds it", c_changed: "changed since you allowed it", c_wanted: "the session asks for it",
     k_why: "Why", k_account: "Account", no_why: "The agent gave no reason. Ask it in the session before approving.",
+    spend_upto: "Up to {usd}", spend_note: "the agent's own limit, not enforced", spend_nowhere: "Service not named",
     k_effect: "If you approve", k_id: "Request", k_worst: "Worst case", k_tier: "Risk", tech: "Technical details",
     tier_green: "read-only or easily undone", tier_yellow: "writes or spends within a limit", tier_red: "spends, publishes, cannot be undone or changes access",
     red_hint: "This one cannot be undone: open its technical details and read them before you can approve.",
@@ -64,6 +65,7 @@ export const TEXT = {
     k_choices: "另外允许", choices_hint: "勾选这个环境可以用的权限。passkey 只签勾上的这一组；取消勾选就收回。以后其中一项改了，只停那一项。",
     c_held: "已有", c_changed: "批准后改过", c_wanted: "会话申请了",
     k_why: "申请理由", k_account: "账户", no_why: "Agent 没写申请理由。批准前可以在会话里问它。",
+    spend_upto: "最多 {usd}", spend_note: "Agent 自报的上限，不会自动截停", spend_nowhere: "没写用哪个服务",
     k_effect: "批了会怎样", k_id: "申请编号", k_worst: "最坏情况", k_tier: "风险", tech: "技术细节",
     tier_green: "只读或容易撤回", tier_yellow: "有上限的写入或花费", tier_red: "花钱、对外、不可撤回或改权限",
     red_hint: "这一项不可撤回：先展开技术细节看完，才能批准。",
@@ -97,6 +99,7 @@ export const TEXT = {
     k_choices: "追加で許可", choices_hint: "この環境に使わせるものにチェックを入れてください。passkey はチェックした一覧だけに署名します。外すと取り消されます。あとでどれかが変わっても、止まるのはその項目だけです。",
     c_held: "保持中", c_changed: "許可後に変更あり", c_wanted: "セッションが要求",
     k_why: "理由", k_account: "アカウント", no_why: "エージェントは理由を書いていません。承認する前にセッションで確認してください。",
+    spend_upto: "最大 {usd}", spend_note: "Agent の自己申告の上限（強制されません）", spend_nowhere: "サービスの記載なし",
     k_effect: "承認すると", k_id: "リクエスト番号", k_worst: "最悪の場合", k_tier: "リスク", tech: "技術的な詳細",
     tier_green: "読み取りのみ、または簡単に戻せる", tier_yellow: "上限付きの書き込みや支出", tier_red: "支出、公開、元に戻せない、または権限の変更",
     red_hint: "これは元に戻せません。承認する前に技術的な詳細を開いて確認してください。",
@@ -144,6 +147,7 @@ ${pageTop()}
     ${SHEET_HEAD}
     <div id="body">
       <div class="who" id="who"></div>
+      <div id="spend"></div>
       <div id="why"></div>
       <div class="meta" id="meta"></div>
       <div id="effect"></div>
@@ -329,6 +333,13 @@ function render() {
   text.append(el("div", "who-name", c.env), el("div", "who-sub" + (c.anonymous && !c.enrolled ? " warn" : ""),
     (agent.title ? t("session_of", { agent: agent.title }) + " · " : "") + standing));
   who.append(avatar(agent.icon, !agent.title), text);
+  // The task's name, then what it says it will spend and where, before its reason.
+  const spend = c.spend;
+  $("spend").replaceChildren(...[
+    c.title ? el("div", "task", c.title) : null,
+    spend ? el("div", "spend-amount", t("spend_upto", { usd: "$" + spend.limitUsd })) : null,
+    spend ? el("div", "spend-where", (spend.services.join(", ") || t("spend_nowhere")) + " · " + t("spend_note")) : null
+  ].filter(Boolean));
   // Why, in the agent's own words, in a grey bubble.
   $("why").replaceChildren(c.why ? el("div", "bubble", "“" + c.why + "”") : el("div", "bubble none", t("no_why")));
   // Where, how long, and the check code to compare with the session's.

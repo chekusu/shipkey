@@ -968,6 +968,37 @@ describe("standing capabilities chosen on the approval page", () => {
   });
 });
 
+describe("what a request costs", () => {
+  const paid = () => { manifest = { ...(manifest as any), capabilities: { "spend.paid": { mode: "once", effect: "spends money", tier: "red", gateway: { providers: ["fal"] } } } } as any; };
+  const spend = { limitUsd: 8, estimateUsd: 5, services: ["runpod", "fal"] };
+
+  test("the task and the amount go with the request, onto the page and into the mail", async () => {
+    paid();
+    const { envKey } = await approved("dev-env");
+    calls.length = 0;
+    const asked = await call("POST", "/grants", { body: { env: "dev-env", capability: "spend.paid", why: "six shots", title: " Render\n test ", spend }, headers: { "x-cloud-env-key": envKey } });
+    expect(asked.data).toMatchObject({ status: "pending", title: "Render test", spend });
+    const found = await call("POST", "/approvals/find", { body: { code: asked.data.code } });
+    expect(found.data).toMatchObject({ title: "Render test", spend });
+    const mail = calls.filter((c) => c.url.endsWith("/email/sending/send")).map((c) => c.body)[0];
+    expect(mail.subject).toContain("$8 · runpod, fal");
+    expect(mail.subject).toContain("Render test");
+    // A later reason changes the reason only.
+    const later = await call("POST", `/grants/${asked.data.id}/why`, { body: { why: "seven shots", title: "x", spend: { limitUsd: 1 } }, headers: { "x-grant-claim": asked.data.claim } });
+    expect(later.data).toMatchObject({ why: "seven shots", title: "Render test", spend });
+  });
+
+  test("a malformed amount is refused, and none is null", async () => {
+    paid();
+    const { envKey } = await approved("dev-env");
+    const ask = (value: unknown) => call("POST", "/grants", { body: { env: "dev-env", capability: "spend.paid", spend: value }, headers: { "x-cloud-env-key": envKey } });
+    for (const bad of ["$8", [], {}, { limitUsd: "8" }, { limitUsd: -1 }, { limitUsd: 5, estimateUsd: 9 }, { limitUsd: 5, services: "fal" }, { limitUsd: 5, services: ["Not A Name"] }]) {
+      expect((await ask(bad)).data.error).toBe("spend_invalid");
+    }
+    expect((await ask(undefined)).data).toMatchObject({ title: null, spend: null });
+  });
+});
+
 describe("why an agent asks", () => {
   const sent = () => calls.filter((c) => c.url.endsWith("/email/sending/send")).map((c) => c.body);
 
