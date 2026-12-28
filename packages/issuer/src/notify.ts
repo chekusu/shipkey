@@ -25,6 +25,8 @@ export interface Notice {
   requestedFrom: string;
   reason: string;           // why it waits (window over, manifest changed, ...)
   why?: string | null;      // why the agent asks, in its own words
+  title?: string | null;    // what the agent calls its task
+  spend?: { limitUsd: number; estimateUsd: number | null; services: string[] } | null;   // what it says it will spend, and where
   account?: string | null;  // the account the environment belongs to, as the agent names it
   again?: boolean;          // the agent explained a request that was mailed before
   // A capability request (manifest.ts capabilityInfo): what approving does and the worst case lead the mail, its tier
@@ -75,6 +77,9 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const effect = (notice.effect ?? "").trim();
   const worst = (notice.worst ?? "").trim();
   const tier = notice.capability ? notice.tier ?? "red" : null;
+  // The cost, by the agent's own word: "$8 · runpod, fal".
+  const cost = notice.spend ? ["$" + notice.spend.limitUsd, notice.spend.services.join(", ")].filter(Boolean).join(" · ") : "";
+  const task = (notice.title ?? "").trim();
   const avatar = agentAvatar(notice.env);
   const agent = { claude: "Claude", codex: "Codex", gemini: "Gemini", terminal: "" }[avatar] || "Agent";
   const asker = { avatar, name: notice.env, detail: notice.account ?? (notice.note || undefined) };
@@ -90,12 +95,13 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     itemsLabel: notice.capability ? `能力 ${notice.capability} 会给它` : "批准后它能用",
     intro: fresh ? "一个新环境带着你生成的登记码来申请。看完下面几项，用 passkey 批准。" : "这个环境你之前批准过，现在又来申请。看完下面几项，用 passkey 批准。",
     facts: [
+      ...(cost ? [{ icon: "effect", label: "最多花多少（Agent 自报，不会自动截停）", text: cost, tone: "warn" as const }] : []),
       ...(notice.capability && effect ? [{ icon: "effect", label: "批了会怎样", text: effect }] : []),
       ...(notice.capability && worst ? [{ icon: "worst", label: "最坏情况", text: worst, tone: "warn" as const }] : []),
       { icon: "why", label: "申请理由（Agent 自己写的）", text: why || "没有写", tone: "why" as const },
       ...(capReason ? [] : [{ icon: "reason", label: fresh ? "为什么能申请" : "为什么要重新批准", text: reason }])
     ],
-    rows: [...(tier ? [["能力", notice.capability!, "capability"]] as [string, string, string][] : []), ["备注", notice.note, "note"], ["来源", notice.requestedFrom, "from"], ["申请编号", notice.id, "id"]],
+    rows: [...(task ? [["任务", task, "note"]] as [string, string, string][] : []), ...(tier ? [["能力", notice.capability!, "capability"]] as [string, string, string][] : []), ["备注", notice.note, "note"], ["来源", notice.requestedFrom, "from"], ["申请编号", notice.id, "id"]],
     ...(link ? { button: { href: link, label: "查看并批准" } } : {}),
     code: notice.code,
     codeLabel: "核对码",
@@ -112,19 +118,23 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
     itemsLabel: notice.capability ? `What the capability ${notice.capability} gives` : "What approving gives",
     intro: fresh ? "A new environment asks, with an enrolment code you made. Read the points below, then approve with your passkey." : "An environment you approved before asks again. Read the points below, then approve with your passkey.",
     facts: [
+      ...(cost ? [{ icon: "effect", label: "Costs up to (the agent's own limit, not enforced)", text: cost, tone: "warn" as const }] : []),
       ...(notice.capability && effect ? [{ icon: "effect", label: "If you approve", text: effect }] : []),
       ...(notice.capability && worst ? [{ icon: "worst", label: "Worst case", text: worst, tone: "warn" as const }] : []),
       { icon: "why", label: "Why, in the agent's words", text: why || "No reason given", tone: "why" as const },
       ...(capReason ? [] : [{ icon: "reason", label: fresh ? "Why it may ask" : "Why it needs a new approval", text: reason }])
     ],
-    rows: [...(tier ? [["Capability", notice.capability!, "capability"]] as [string, string, string][] : []), ["Note", notice.note, "note"], ["From", notice.requestedFrom, "from"], ["Request", notice.id, "id"]],
+    rows: [...(task ? [["Task", task, "note"]] as [string, string, string][] : []), ...(tier ? [["Capability", notice.capability!, "capability"]] as [string, string, string][] : []), ["Note", notice.note, "note"], ["From", notice.requestedFrom, "from"], ["Request", notice.id, "id"]],
     ...(link ? { button: { href: link, label: "Review and approve" } } : {}),
     code: notice.code,
     outro: "Not expecting this? Ignore it: nothing is granted until you approve, and the request lapses by itself.",
     footer: "shipkey grant issuer · this mail holds no key"
   };
   // A capability request's subject says what it does and how risky, so the inbox alone shows what waits.
-  const subject = tier && effect
+  // One that spends says how much, where and for what instead: its effect is the same line every time.
+  const subject = tier && cost
+    ? (zh ? `${TIER_DOT[tier]} 最多 ${cost}${task ? `：${task}` : ""}（${notice.env}）` : `${TIER_DOT[tier]} Up to ${cost}${task ? `: ${task}` : ""} (${notice.env})`)
+    : tier && effect
     ? (zh ? `${TIER_DOT[tier]} ${effect}（${notice.env}）` : `${TIER_DOT[tier]} ${effect} (${notice.env})`)
     : zh ? `授权申请：${notice.env}` : `Grant request from ${notice.env}`;
   return { subject, text: mailText(parts), html: mailHtml(parts, locale, assets) };

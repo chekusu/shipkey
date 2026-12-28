@@ -23,6 +23,9 @@ export const APPROVAL_CSS = `
 .who-name { font: 600 22px/1.25 var(--mono); color: var(--text); overflow-wrap: anywhere; }
 .who-sub { color: var(--muted); font-size: 15px; margin-top: 2px; }
 .who-sub.warn { color: var(--warning); }
+.task { font-weight: 600; font-size: 20px; line-height: 1.3; }
+.spend-amount { font-weight: 700; font-size: 28px; color: var(--warning); margin-top: .35rem; }
+.spend-where { font-size: 15px; color: var(--muted); }
 .bubble { background: var(--raised); border-radius: 16px; padding: .8rem 1rem; font-size: 17px; line-height: 1.5; white-space: pre-wrap;
   overflow-wrap: anywhere; margin: 0 0 .9rem; }
 .bubble.none { background: transparent; padding: 0; color: var(--muted); font-size: 15px; }

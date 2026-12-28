@@ -255,6 +255,16 @@ environment holds only what it needs and the shared manifest can keep just what 
 
 A request may carry `why` (up to 500 characters: why this environment needs the grant now, in the agent's own words, such as "new product Tuwa: DNS and mail") and `account` (the account the environment belongs to; a label like the environment name, not proof). The approval mail leads with them, and the approval page and app show them first. An agent that asked without a reason explains a waiting request with `POST /grants/<id>/why {"why"}` and the request's claim (`x-grant-claim`); a request that was mailed without a reason is then mailed and pushed once more, with it.
 
+### What it costs
+
+A request that spends says so apart from its reason, so the approver reads the amount and not a paragraph:
+`POST /grants {"title": "Render test", "spend": {"limitUsd": 8, "estimateUsd": 5, "services": ["runpod", "fal"]}, ...}`.
+`title` is the task in a few words (80 characters); `limitUsd` the most it will spend, `estimateUsd` what it expects,
+`services` where, as gateway provider names. A malformed `spend` is refused (`spend_invalid`). Both are written once
+with the request: a reason can be added later, an amount cannot be changed under the approver. The mail's subject, the
+approval page and the app lead with them. They are the agent's word: neither the issuer nor the gateway stops at the
+amount, and the capability still gives every route in its manifest.
+
 ### Enrolment codes
 
 A new environment's first request is anonymous: anyone on the internet can make one, so it is not mailed, waits an

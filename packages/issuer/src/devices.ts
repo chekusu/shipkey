@@ -298,9 +298,9 @@ export class Devices {
     await this.db.prepare(`UPDATE devices SET ${sets.join(", ")} WHERE id = ?`).bind(...values, device.id).run();
     const [grants, deploys, devices] = await Promise.all([
       this.db.prepare(
-        `SELECT id, env, note, why, account, code, profile, requested_from, created_at, enrolled FROM grants
+        `SELECT id, env, note, why, account, title, spend, code, profile, requested_from, created_at, enrolled FROM grants
          WHERE status = 'pending' AND (anonymous = 0 OR enrolled = 1) AND created_at > ? ORDER BY created_at DESC LIMIT 50`
-      ).bind(now - (this.config.knownTtlMs ?? DAY)).all<{ id: string; env: string; note: string; why: string | null; account: string | null; code: string; profile: string | null; requested_from: string; created_at: number; enrolled: number }>(),
+      ).bind(now - (this.config.knownTtlMs ?? DAY)).all<{ id: string; env: string; note: string; why: string | null; account: string | null; title: string | null; spend: string | null; code: string; profile: string | null; requested_from: string; created_at: number; enrolled: number }>(),
       this.db.prepare(
         `SELECT id, rule, repository, ref, sha, workflow, run_id, actor, created_at, expires_at FROM ci_approvals
          WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 50`
@@ -312,7 +312,7 @@ export class Devices {
       pushConfigured: Boolean(this.config.push || this.config.relay),
       pushRelay: this.config.relay ?? null,
       grants: grants.results.map((row) => ({
-        id: row.id, env: row.env, note: row.note, why: row.why ?? null, account: row.account ?? null, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
+        id: row.id, env: row.env, note: row.note, why: row.why ?? null, account: row.account ?? null, title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) : null, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
         requestedFrom: row.requested_from, createdAt: iso(row.created_at)
       })),
       deploys: deploys.results.map((row) => ({

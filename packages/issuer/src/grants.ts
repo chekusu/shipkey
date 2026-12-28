@@ -151,6 +151,8 @@ interface GrantRow {
   wanted_caps?: string | null;
   why?: string | null;
   account?: string | null;
+  title?: string | null;
+  spend?: string | null;
   caps?: string | null;
   enrolled: number;
 }
@@ -159,6 +161,29 @@ interface GrantRow {
 export function whyText(value: unknown): string | null {
   const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 500);
   return text || null;
+}
+
+// What the task is called, in a few words: one line, at most 80 characters.
+export function titleText(value: unknown): string | null {
+  return whyText(value)?.slice(0, 80).trim() || null;
+}
+
+// What an agent says a request will spend, and at which services (gateway provider names). It is the agent's word:
+// nothing here or in the gateway stops at the amount. A malformed one is refused, never shown as no amount.
+export interface Spend { limitUsd: number; estimateUsd: number | null; services: string[] }
+export function spendOf(value: unknown): Spend | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "spend_invalid", "spend must be an object");
+  const { limitUsd, estimateUsd, services } = value as Record<string, unknown>;
+  const usd = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1_000_000;
+  if (!usd(limitUsd)) throw new HttpError(400, "spend_invalid", "spend.limitUsd must be the most this will spend, in US dollars");
+  const estimate = estimateUsd ?? null;
+  if (estimate !== null && (!usd(estimate) || estimate > limitUsd)) throw new HttpError(400, "spend_invalid", "spend.estimateUsd must be an amount up to limitUsd");
+  const names = services ?? [];
+  if (!Array.isArray(names) || names.length > 20 || names.some((name) => typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,40}$/.test(name))) {
+    throw new HttpError(400, "spend_invalid", "spend.services must be a list of provider names");
+  }
+  return { limitUsd, estimateUsd: estimate, services: [...new Set(names as string[])] };
 }
 
 function accountLabel(value: unknown): string | null {
@@ -357,6 +382,9 @@ export class Issuer {
       // What the asking agent wrote: why it needs this, and whose environment it is (a label, not proof).
       why: row.why ?? null,
       account: row.account ?? null,
+      // What it calls its task, and what it says it will spend and where (its own word, not a cap).
+      title: row.title ?? null,
+      spend: row.spend ? JSON.parse(row.spend) as Spend : null,
       requestedFrom: row.requested_from,
       createdAt: iso(row.created_at),
       manifestHash: row.manifest_hash,
@@ -477,7 +505,7 @@ export class Issuer {
     throw new HttpError(409, "env_names_exhausted", "No free environment name");
   }
 
-  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown; why?: unknown; account?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
+  async create(request: Request, body: { env?: unknown; note?: unknown; profile?: unknown; capability?: unknown; capabilities?: unknown; why?: unknown; account?: unknown; title?: unknown; spend?: unknown }): Promise<{ grant: ReturnType<Issuer["requesterView"]>; claim: string }> {
     const presentedKey = request.headers.get("x-cloud-env-key") ?? "";
     const keyRow = await this.envForKey(presentedKey);
     // An agent with a workload authorization grant is its own environment, whatever name it asks for.
@@ -485,6 +513,8 @@ export class Issuer {
     const requestedEnv = wag ? wag.env : normalizeEnvName(body?.env);
     const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").slice(0, 200) || (wag?.nickname ? `agent: ${wag.nickname}` : "");
     const why = whyText(body?.why);
+    const title = titleText(body?.title);
+    const spend = spendOf(body?.spend);
     const asked = body?.profile === undefined || body?.profile === null || body?.profile === "" ? null : String(body.profile);
     if (asked !== null && !(PROFILE_NAME.test(asked) && (this.config.profiles?.() ?? []).includes(asked))) {
       throw new HttpError(400, "unknown_profile", "The grant manifest has no such profile");
@@ -640,15 +670,15 @@ export class Issuer {
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv ? "wag" : null, profile, enrolled ? 1 : 0,
-      wanted.length ? JSON.stringify(wanted) : null, why, account).run();
+      wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
     let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
-      id, code, env, note, requestedFrom: from, why, account, ...this.capabilityNotice(capName), items: this.noticeItems(profile),
+      id, code, env, note, requestedFrom: from, why, account, title, spend, ...this.capabilityNotice(capName), items: this.noticeItems(profile),
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
         : enrolled ? ENROLLED_REASON : keyEnv || wagRow ? "its approval window is over or the manifest changed"
         : wagEnv ? `it is a new agent, vouched for by ${wag!.registration} with a workload authorization grant` : "its grant cannot be renewed without a new approval"
@@ -963,7 +993,7 @@ export class Issuer {
       let described: string | undefined;
       try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
       let notified = await sendNotice(this.config.mailer ?? null, {
-        id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, again: true,
+        id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) as Spend : null, again: true,
         items: this.noticeItems(row.profile),
         ...this.capabilityNotice(capName),
         reason: capName !== null ? `it asks for the capability ${capName}${described ? ` (${described})` : ""}`

@@ -14,6 +14,7 @@ export interface Tool {
 }
 
 const WHY = { type: "string", minLength: 1, maxLength: 500, description: "Why you ask, in one sentence about the task at hand. The person reads it first." };
+const TITLE = { type: "string", maxLength: 80, description: "What the task is called, in a few words, so the person can tell this request from other sessions' (optional)." };
 
 export const TOOLS: Tool[] = [
   {
@@ -45,6 +46,7 @@ export const TOOLS: Tool[] = [
       type: "object",
       properties: {
         why: WHY,
+        title: TITLE,
         env: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,62}$", description: "This environment's name as the person will see it, e.g. codex-cloud-myrepo. Ignored when the environment key names it." },
         profile: { type: "string", description: "One of the deployment's profiles, only when the person told you to use it." },
         capabilities: { type: "array", items: { type: "string" }, maxItems: 40, description: "Standing capabilities to have ticked on the approval page; the person decides." },
@@ -64,7 +66,8 @@ export const TOOLS: Tool[] = [
       type: "object",
       properties: {
         capability: { type: "string", maxLength: 41, description: "The capability's name, from list_capabilities." },
-        why: WHY
+        why: WHY,
+        title: TITLE
       },
       required: ["capability", "why"],
       additionalProperties: false

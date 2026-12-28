@@ -168,7 +168,7 @@ async function requestGrant(ctx: McpContext, request: Request, input: Record<str
   if (ip) headers.set("cf-connecting-ip", ip);
   const env = text(input.env, 63) ?? caller?.env ?? "mcp-agent";
   const { grant, claim } = await ctx.issuer.create(new Request(request.url, { method: "POST", headers }), {
-    env, why, note: text(input.note, 200) ?? "mcp", profile, capabilities: Array.isArray(input.capabilities) ? input.capabilities : undefined
+    env, why, title: text(input.title, 80), note: text(input.note, 200) ?? "mcp", profile, capabilities: Array.isArray(input.capabilities) ? input.capabilities : undefined
   });
   const ticket = await sealTicket(ctx.ticketSecret, grant.id, claim);
   if (grant.status === "approved") {
@@ -203,7 +203,7 @@ async function requestCapability(ctx: McpContext, request: Request, input: Recor
     const value = request.headers.get(header);
     if (value) headers.set(header, value);
   }
-  const { grant, claim } = await ctx.issuer.create(new Request(request.url, { method: "POST", headers }), { env: state.env, why, note: "mcp", capability: name });
+  const { grant, claim } = await ctx.issuer.create(new Request(request.url, { method: "POST", headers }), { env: state.env, why, title: text(input.title, 80), note: "mcp", capability: name });
   const ticket = await sealTicket(ctx.ticketSecret, grant.id, claim);
   if (grant.status === "approved") {
     await ctx.issuer.release(grant.id, claim);
