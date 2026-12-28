@@ -24,6 +24,7 @@ shipkey 会根据环境变量名自动识别 Provider，内置 40+ 个 Provider 
 | 分类 | Provider | 环境变量模式 |
 |------|----------|-------------|
 | **AI** | OpenRouter | `OPENROUTER_*` |
+| | TrustedRouter | `TRUSTEDROUTER_*` |
 | | OpenAI | `OPENAI_*` |
 | | Anthropic | `ANTHROPIC_*`, `CLAUDE_API_*` |
 | | Google AI | `GEMINI_*`, `GOOGLE_AI_*` |

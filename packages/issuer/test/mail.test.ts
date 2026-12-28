@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { mailHtml, mailText } from "../src/brand";
-import { cloudflareItem } from "../src/permissions";
+import { cloudflareItem, providerItem } from "../src/permissions";
 
 describe("mail tiles", () => {
   test("Workers permissions name their part, so two tiles never read the same", () => {
     expect(cloudflareItem("Workers Routes Write")).toEqual({ icon: "cf.workers", label: "Workers", sub: "Routes", write: true });
     expect(cloudflareItem("Individual Workers Editor")).toEqual({ icon: "cf.workers", label: "Workers", sub: "Script", write: true });
     expect(cloudflareItem("D1 Write")).toEqual({ icon: "database", label: "D1", write: true });
+  });
+
+  test("TrustedRouter has its name on the tile", () => {
+    expect(providerItem("trustedrouter")).toEqual({ icon: "sparkles", label: "TrustedRouter" });
   });
 
   test("names with dots are not turned into links; web addresses stay whole", () => {

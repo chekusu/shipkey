@@ -94,6 +94,22 @@ describe("gateway", () => {
     for (const c of calls) expect(c.url).not.toContain("sk1.");
   });
 
+  test("TrustedRouter and OpenRouter each get their own key, never the other's", async () => {
+    const keys = { OPENROUTER_API_KEY: "real-openrouter", TRUSTEDROUTER_API_KEY: "real-trustedrouter" };
+    const t = await token({ p: ["openrouter", "trustedrouter"] });
+    const ask = (name: string, over: Partial<Env> = keys) =>
+      call(`/${name}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${t}`, "x-title": "my-agent" }, body: "{}" }, over);
+    await ask("trustedrouter");
+    await ask("openrouter");
+    expect(calls.map((c) => c.url)).toEqual(["https://api.trustedrouter.com/v1/chat/completions", "https://openrouter.ai/api/v1/chat/completions"]);
+    expect(calls.map((c) => new Headers(c.init.headers).get("authorization"))).toEqual(["Bearer real-trustedrouter", "Bearer real-openrouter"]);
+    expect(new Headers(calls[0].init.headers).get("x-title")).toBe("my-agent");
+    const missing = await ask("trustedrouter", { OPENROUTER_API_KEY: "real-openrouter" });
+    expect(missing.status).toBe(503);
+    expect(await missing.json()).toEqual({ error: "key_not_configured", provider: "trustedrouter" });
+    expect(calls.length).toBe(2);
+  });
+
   test("RunPod GraphQL gets the key in the query too; REST goes to api.runpod.io/v2", async () => {
     const t = await token({ p: ["runpod-graphql", "runpod-rest"] });
     await call("/runpod-graphql/graphql?api_key=" + t, { method: "POST", body: "{}" });

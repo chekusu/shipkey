@@ -438,6 +438,7 @@ describe("key plans", () => {
 describe("gateway keys", () => {
   test("known ids, a deployment's own, and what is refused", () => {
     expect(parseGatewayKeys("openai, fal")).toMatchObject([{ id: "openai", secret: "OPENAI_API_KEY" }, { id: "fal", secret: "FAL_KEY" }]);
+    expect(parseGatewayKeys("trustedrouter")).toMatchObject([{ name: "TrustedRouter", secret: "TRUSTEDROUTER_API_KEY" }]);
     expect(parseGatewayKeys('[{"id":"openai","secret":"OPENAI_KEY_2","console":null}]')).toMatchObject([{ secret: "OPENAI_KEY_2", console: null, automated: false }]);
     expect(parseGatewayKeys(undefined)).toEqual([]);
     for (const bad of [["unknown"], ["openai", "openai"], [{ id: "x", secret: "lower" }], [{ id: "x", secret: "X_KEY", console: "http://x.test" }], [{ id: "a", secret: "OPENAI_API_KEY" }, "openai"], "[oops"]) {

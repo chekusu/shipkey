@@ -156,7 +156,7 @@ shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Wor
 | Cursor Cloud Agents | [shipkey.dev/zh/agents/cursor-cloud-agents](https://shipkey.dev/zh/agents/cursor-cloud-agents) |
 | Gemini CLI（CI 里） | [shipkey.dev/zh/agents/gemini-cli](https://shipkey.dev/zh/agents/gemini-cli) |
 
-模型网关：OpenAI、Anthropic、Gemini、DeepSeek、xAI、OpenRouter、火山方舟、ElevenLabs、Fish Audio、fal、RunPod、Browser Use、App Store Connect。任何能设置 base URL 的 SDK 都能用。
+模型网关：OpenAI、Anthropic、Gemini、DeepSeek、xAI、OpenRouter、TrustedRouter、火山方舟、ElevenLabs、Fish Audio、fal、RunPod、Browser Use、App Store Connect。任何能设置 base URL 的 SDK 都能用。
 
 ## 仓库结构
 

@@ -15,6 +15,7 @@ const PROVIDERS: Record<string, [string, string]> = {
   openai: ["provider.openai", "OpenAI"], anthropic: ["provider.anthropic", "Anthropic"],
   gemini: ["provider.gemini", "Gemini"], deepseek: ["provider.deepseek", "DeepSeek"],
   xai: ["provider.xai", "xAI"], openrouter: ["provider.openrouter", "OpenRouter"],
+  trustedrouter: ["sparkles", "TrustedRouter"], // no brand mark on shipkey.dev yet: the symbol other providers get
   ark: ["provider.ark", "Ark"], elevenlabs: ["provider.elevenlabs", "ElevenLabs"],
   fish: ["provider.fish", "Fish"], fal: ["provider.fal", "fal"], "fal-queue": ["provider.fal", "fal"],
   "fal-rest": ["provider.fal", "fal"], "asc-read": ["brand.appstore", "App Store"]

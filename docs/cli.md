@@ -24,6 +24,7 @@ shipkey auto-detects providers from your environment variable names. 40+ provide
 | Category | Provider | Env Pattern |
 |----------|----------|-------------|
 | **AI** | OpenRouter | `OPENROUTER_*` |
+| | TrustedRouter | `TRUSTEDROUTER_*` |
 | | OpenAI | `OPENAI_*` |
 | | Anthropic | `ANTHROPIC_*`, `CLAUDE_API_*` |
 | | Google AI | `GEMINI_*`, `GOOGLE_AI_*` |

@@ -14,6 +14,11 @@ describe("guessProvider", () => {
     expect(guessProvider("OPENAI_API_KEY")).toBe("OpenAI");
   });
 
+  test("recognizes TrustedRouter keys, apart from OpenRouter's", () => {
+    expect(guessProvider("TRUSTEDROUTER_API_KEY")).toBe("TrustedRouter");
+    expect(guessProvider("OPENROUTER_API_KEY")).toBe("OpenRouter");
+  });
+
   test("falls back to General for unknown keys", () => {
     expect(guessProvider("SOME_RANDOM_KEY")).toBe("General");
   });
