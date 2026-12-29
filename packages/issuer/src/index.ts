@@ -23,7 +23,6 @@
 //   GET  {base}/deploy                          the deploy approval page (deploys.ts)
 //   POST {base}/ci/approvals/<id>[/<action>[/options]]   a deploy waiting for a passkey: what is asked, approve | reject
 //   GET  {base}/config-key.json                 the key secrets are sealed to for <NAME>_SEALED settings (sealed.ts)
-//   GET  {base}/wake                            sets up what wakes waiting sessions; POST {base}/wake/... (wake.ts)
 //   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
@@ -46,8 +45,6 @@ import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { pairPage } from "./pair-page";
-import { parseWakeTarget, Wake } from "./wake";
-import { WAKE_CSP, wakePage } from "./wake-page";
 import { cloudflareGroups, permissionGroups } from "./permission-groups";
 import { ownersOf } from "./people";
 import { registerPage } from "./register";
@@ -101,7 +98,6 @@ export interface Env {
   GATEWAY_URL?: string;                    // where this deployment's gateway answers (shipkey.json names it, for an app or a plugin)
   DEPLOYMENT_KIND?: string;                // "node": a self-hosted node (packages/node), named in shipkey.json          // more paths whose links open in those apps, e.g. "/provision/*"
   PROVISIONER_URL?: string;                // where this deployment's provisioner answers, e.g. https://<host>/provision (shipkey.json names it)
-  WAKE_PR?: string;                        // "owner/repo#number": the pull request a decided request is noted on, which wakes waiting sessions (wake.ts)
   RATE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   CLOUDFLARE_API?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -119,13 +115,6 @@ export interface Env {
   WAG_ISSUERS?: unknown;                  // the agent platforms whose workload authorization grants are accepted (wag.ts)
   MCP_AUTH?: string;                      // "required": /mcp answers 401 to a request that proves no identity (default optional)
   [binding: string]: unknown;
-}
-
-interface Context { waitUntil(work: Promise<unknown>): void }
-
-// Work the answer does not wait for. Without a context (the node, the tests) it simply runs on.
-function later(ctx: Context | undefined, work: Promise<unknown>): void {
-  if (ctx) ctx.waitUntil(work);
 }
 
 const MAX_BODY = 64 * 1024;
@@ -270,18 +259,6 @@ export async function deploysFor(env: Env, given?: CiRule[]): Promise<Deploys> {
     approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
     mailer: mailerOf(env),
     push: async (note) => (await devicesFor(env)).push(note)
-  });
-}
-
-export function wakeFor(env: Env): Wake {
-  return new Wake({
-    db: env.DB,
-    target: parseWakeTarget(env.WAKE_PR),
-    root: env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null,
-    approvers: ownersOf(parseApprovers(env.APPROVERS)),
-    rpId: env.RP_ID,
-    origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
-    url: apiUrl(env)
   });
 }
 
@@ -480,7 +457,7 @@ function appWellKnown(pathname: string, base: string, env: Env, apps: string[], 
   return json(404, { error: "not_found" });
 }
 
-async function route(request: Request, env: Env, ctx?: Context): Promise<Response> {
+async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const base = String(env.BASE_PATH || "").replace(/\/$/, "");
   // At the root of the domain whatever the base path is: where iOS and a pairing app look.
@@ -503,21 +480,6 @@ async function route(request: Request, env: Env, ctx?: Context): Promise<Respons
     const root = env.SEAL_ROOT_KEY && env.SEAL_ROOT_KEY.length >= 32 ? env.SEAL_ROOT_KEY : null;
     if (!root) return json(404, { error: "not_found" });
     return json(200, { publicKey: await configPublicKey(root), algorithm: "X25519", format: "sealed1" }, { "cache-control": "public, max-age=300" });
-  }
-  if (path === "/wake" && method === "GET") {
-    const target = parseWakeTarget(env.WAKE_PR);
-    return new Response(wakePage(base, target && `${target.owner}/${target.repo}`), { headers: { ...PAGE_HEADERS, "content-security-policy": WAKE_CSP } });
-  }
-  if (path === "/wake/created" && method === "GET") {
-    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
-    const next = await wakeFor(env).created(url.searchParams.get("code") ?? "", url.searchParams.get("state") ?? "");
-    return new Response(null, { status: 303, headers: { location: next, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
-  }
-  if ((path === "/wake/status" || path === "/wake/setup" || path === "/wake/setup/options") && method === "POST") {
-    if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
-    const wake = wakeFor(env);
-    if (path === "/wake/status") return json(200, await wake.status());
-    return json(200, path === "/wake/setup" ? await wake.setup(await body(request)) : await wake.setupOptions());
   }
   if (path === "/pair" && method === "GET") {
     return new Response(pairPage(base), { headers: PAGE_HEADERS });
@@ -658,10 +620,7 @@ async function route(request: Request, env: Env, ctx?: Context): Promise<Respons
     if (!approval[2]) return json(200, shown(await deploys.view(id)));
     const action = approval[2] as DeployAction;
     if (!DEPLOY_ACTIONS.includes(action)) return json(404, { error: "not_found" });
-    if (approval[3]) return json(200, await deploys.actionOptions(id, action));
-    const decided = shown(await deploys.act(id, action, await body(request)));
-    later(ctx, wakeFor(env).wake(id));
-    return json(200, decided);
+    return json(200, approval[3] ? await deploys.actionOptions(id, action) : shown(await deploys.act(id, action, await body(request))));
   }
   if (path === "/admin/list/options" && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
@@ -701,11 +660,7 @@ async function route(request: Request, env: Env, ctx?: Context): Promise<Respons
     const action = match[2] as Action;
     if (!ACTIONS.includes(action)) return json(404, { error: "not_found" });
     const input = await body(request);
-    if (match[3]) return json(200, await issuer.actionOptions(id, action, input));
-    const done = await issuer.act(id, action, input);
-    // A member's confirmation decides nothing, and nobody waits for a revocation.
-    if (action === "approve" || action === "reject") later(ctx, wakeFor(env).wake(id));
-    return json(200, done);
+    return json(200, match[3] ? await issuer.actionOptions(id, action, input) : await issuer.act(id, action, input));
   }
   match = path.match(/^\/services\/([^/]+)\/env$/);
   if (match && method === "GET") {
@@ -757,12 +712,12 @@ export async function relayEnv(env: Env): Promise<RelayEnv> {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx?: Context): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     if (env.PUSH_RELAY_HOST && new URL(request.url).hostname === env.PUSH_RELAY_HOST) {
       return relay.fetch(request, await relayEnv(env));
     }
     try {
-      return await route(request, env, ctx);
+      return await route(request, env);
     } catch (err) {
       if (err instanceof HttpError) {
         return json(err.status, { error: err.code, message: err.message }, err.code === "invalid_token" ? { "www-authenticate": 'Bearer error="invalid_token"' } : {});
