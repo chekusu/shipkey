@@ -16,6 +16,7 @@ import m0013 from "../../issuer/migrations/0013_digests.sql" with { type: "text"
 import m0014 from "../../issuer/migrations/0014_wag.sql" with { type: "text" };
 import m0015 from "../../issuer/migrations/0015_grant_spend.sql" with { type: "text" };
 import m0016 from "../../issuer/migrations/0016_people.sql" with { type: "text" };
+import m0017 from "../../issuer/migrations/0017_agent_environments.sql" with { type: "text" };
 
 export const MIGRATIONS: [string, string][] = [
   ["0001_grants.sql", m0001],
@@ -34,4 +35,5 @@ export const MIGRATIONS: [string, string][] = [
   ["0014_wag.sql", m0014],
   ["0015_grant_spend.sql", m0015],
   ["0016_people.sql", m0016],
+  ["0017_agent_environments.sql", m0017],
 ];

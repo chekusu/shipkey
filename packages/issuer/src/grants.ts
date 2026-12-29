@@ -197,6 +197,29 @@ function accountLabel(value: unknown): string | null {
   return text || null;
 }
 
+// The names of agents with a workload authorization grant (wag.ts, agentEnv) start with this. No other request may
+// take or hold one: such a name is whose the agent is, and only its platform's grant says so.
+const AGENT_ENV_PREFIX = "wag-";
+
+// Where a request comes from, for limits per place: the address, or for IPv6 the /64 it is in (one machine holds a
+// whole /64, so its addresses count as one place). Not for unique local addresses (fc00::/7, a tailnet's among them),
+// where each machine has one address and a /64 holds many machines, nor for anything that is not an address (the node
+// writes who asks here, as Tailscale says).
+export function originOf(address: string): string {
+  const ip = address.trim().toLowerCase().slice(0, 80);
+  if (!ip.includes(":")) return ip;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mapped) return mapped[1];
+  const halves = ip.split("::");
+  if (halves.length > 2) return ip;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 ? (halves[1] ? halves[1].split(":") : []) : null;
+  const groups = right === null ? left : [...left, ...new Array<string>(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  const net = groups.slice(0, 4);
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group)) || /^f[cd][0-9a-f]{2}$/.test(net[0])) return ip;
+  return `${net.map((group) => group.replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
 export function normalizeEnvName(value: unknown): string {
   const env = String(value ?? "").trim().toLowerCase();
   if (!ENV_NAME.test(env)) throw new HttpError(400, "invalid_grant_request", "env must be lowercase letters, digits and dashes");
@@ -585,10 +608,14 @@ export class Issuer {
     // the internet. A name another environment holds is then changed to a free one.
     const keyEnv = keyRow?.env ?? null;
     const wagEnv = wag?.env ?? null;
-    const wagRow = wagEnv ? await this.db.prepare("SELECT profile FROM env_keys WHERE env = ?").bind(wagEnv).first<{ profile: string }>() : null;
+    const wagRow = wagEnv ? await this.db.prepare("SELECT profile, wag FROM env_keys WHERE env = ?").bind(wagEnv).first<{ profile: string; wag: number }>() : null;
     const token = keyEnv ? "" : grantToken(request);
     const tokenGrant = token ? await this.grantFor(token) : null;
     const anonymous = !keyEnv && !wagEnv && tokenGrant?.env !== requestedEnv;
+    // An agent's name is the agent's: nobody else starts an environment under one (an enrolment code does not either).
+    if (anonymous && requestedEnv.startsWith(AGENT_ENV_PREFIX)) {
+      throw new HttpError(400, "env_name_reserved", "Names that start with wag- are reserved for agents with a workload authorization grant");
+    }
     // A capability (manifest.ts): a grant of its own next to the environment's, asked for by an environment that is
     // already known: its key, or a live grant token of it. Never by a stranger, so a capability never names a new one.
     const capName = body?.capability === undefined || body?.capability === null || body?.capability === "" ? null : String(body.capability);
@@ -630,6 +657,14 @@ export class Issuer {
     const code = grantCode();
     const claimHash = await sha256b64(claim);
     const from = (request.headers.get("cf-connecting-ip") ?? "").slice(0, 80);
+    const origin = originOf(from);
+    // An agent is never put into an environment that was approved for something else under its name (one from before
+    // these names were reserved): what was approved there was approved for whoever asked then, with a key the agent
+    // does not hold. The owner revokes that environment; the agent then asks as a new one.
+    if (wagRow && !wagRow.wag) {
+      await this.alert({ kind: "agent_name_taken", key: env, rows: [["Environment", env], ["Agent", wag!.registration], ["From", from]] });
+      throw new HttpError(409, "env_not_agents", "An environment of this agent's name was approved without a workload authorization grant; its owner has to revoke it before the agent can ask");
+    }
     const requested = env !== requestedEnv ? requestedEnv : null;
     const account = this.accountOf(body?.account, wag);
     const done = async () => ({ grant: this.requesterView(await this.row(id)), claim });
@@ -656,14 +691,31 @@ export class Issuer {
 
     // A standing capability this environment was approved for: approved again by itself inside its window, while the
     // capability's manifest is the approved one (a new container asks once, like for its grant).
-    if (capName !== null && !gone && !ownerDecides) {
+    // The environment's key, or an agent's workload authorization grant, asks as often as it likes. A grant token
+    // proves less (it is what a running container holds): the environment's own grant gives each
+    // capability once while that one is live, and a second ask is refused loudly, like a second renewal below. A
+    // capability grant's token gives none here: it renews its own capability, once, below.
+    const byToken = !keyEnv && !wagEnv;
+    if (capName !== null && !gone && !ownerDecides && !(byToken && tokenGrant!.profile.startsWith(CAP_PREFIX))) {
+      const parent = byToken ? `cap:${tokenGrant!.id}` : "env-cap";
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
-         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, 'env-cap', c.approved_by, ?, c.renew_until, ?
-         FROM env_caps c WHERE c.env = ? AND c.cap = ? AND c.cap_hash = ? AND c.renew_until > ? AND ${liveLimit}`
-      ).bind(id, env, note, hash, claimHash, code, from, now, now, profile, env, capName, hash, now, env, now, this.maxLiveGrants).run();
+         SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, NULL, ?, c.approved_by, ?, c.renew_until, ?
+         FROM env_caps c WHERE c.env = ? AND c.cap = ? AND c.cap_hash = ? AND c.renew_until > ?
+           AND (? = 0 OR NOT EXISTS (SELECT 1 FROM grants g WHERE g.renewed_from = ? AND g.profile = ? AND (g.status = 'approved' OR (g.status = 'issued' AND g.expires_at > ?))))
+           AND ${liveLimit}`
+      ).bind(id, env, note, hash, claimHash, code, from, now, parent, now, profile, env, capName, hash, now,
+        byToken ? 1 : 0, parent, profile, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
+      const given = byToken ? await this.db.prepare(
+        "SELECT id FROM grants WHERE renewed_from = ? AND profile = ? AND (status = 'approved' OR (status = 'issued' AND expires_at > ?)) LIMIT 1"
+      ).bind(parent, profile, now).first<{ id: string }>() : null;
+      if (given) {
+        console.log(JSON.stringify({ event: "capability_refused", grant: tokenGrant!.id, env, capability: capName, givenBy: given.id, from }));
+        await this.alert({ kind: "renewal_refused", key: env, rows: [["Environment", env], ["Grant", tokenGrant!.id], ["Capability", capName], ["Given by", given.id], ["From", from]] });
+        throw new HttpError(409, "capability_already_given", "This grant's token already got this capability; use that grant, or ask with the environment key");
+      }
       await tooManyLive();
     }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
@@ -684,7 +736,7 @@ export class Issuer {
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile, account)
          SELECT ?, ?, NULL, ?, 'approved', 0, ?, ?, ?, ?, ?, 'wag', 'wag', k.approved_by, ?, k.renew_until, k.profile, ?
-         FROM env_keys k WHERE k.env = ? AND k.manifest_hash = ? AND k.profile = ? AND k.renew_until > ? AND ${liveLimit}`
+         FROM env_keys k WHERE k.env = ? AND k.wag = 1 AND k.manifest_hash = ? AND k.profile = ? AND k.renew_until > ? AND ${liveLimit}`
       ).bind(id, env, note, hash, claimHash, code, from, now, now, account, env, hash, profile, now, env, now, this.maxLiveGrants).run();
       if (meta.changes === 1) return done();
       await tooManyLive();
@@ -726,10 +778,10 @@ export class Issuer {
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? THEN 1 ELSE 0 END) AS same_env,
          SUM(CASE WHEN status = 'pending' AND anonymous = 0 AND env = ? AND profile = ? AND notified IN ('sent', 'pushed') THEN 1 ELSE 0 END) AS same_env_mailed,
          SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 THEN 1 ELSE 0 END) AS strangers,
-         SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 AND requested_from = ? THEN 1 ELSE 0 END) AS same_origin,
+         SUM(CASE WHEN status = 'pending' AND anonymous = 1 AND enrolled = 0 AND COALESCE(origin, requested_from) = ? THEN 1 ELSE 0 END) AS same_origin,
          SUM(CASE WHEN anonymous = 1 AND enrolled = 0 AND created_at > ? THEN 1 ELSE 0 END) AS last_hour
        FROM grants WHERE status = 'pending' OR created_at > ?`
-    ).bind(env, env, profile, from, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
+    ).bind(env, env, profile, origin, now - HOUR, now - HOUR).first<{ known: number; same_env: number; same_env_mailed: number; strangers: number; same_origin: number; last_hour: number }>();
     const stranger = anonymous && !enrolled;
     const full = stranger
       ? (counts?.strangers ?? 0) >= MAX_ANONYMOUS_PENDING || (counts?.last_hour ?? 0) >= ANONYMOUS_PER_HOUR
@@ -740,10 +792,10 @@ export class Issuer {
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend, person)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend, person, origin)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv ? "wag" : null, profile, enrolled ? 1 : 0,
-      wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null, person).run();
+      wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null, person, origin).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
@@ -1030,19 +1082,17 @@ export class Issuer {
       .bind(to, this.now(), by, id, from).run();
   }
 
-  // Approving needs the check code the requesting session printed. Too many wrong codes close the request.
+  // Approving needs the check code the requesting session printed. Wrong codes are counted and never close the
+  // request: a grant id is no secret, so closing would let anyone end a request that waits. Guessing is throttled per
+  // place (index.ts), a code is one of 31^8, and a right guess shows the request and no more: approving takes a passkey.
   private async requireCode(row: GrantRow, code: unknown): Promise<void> {
     const given = normalizeCode(code);
     if (given && sameString(normalizeCode(row.code), given)) return;
     // Counted in the statement itself (SQLite reads the row's old value on the right-hand sides), so wrong guesses
     // sent at the same moment each count, instead of all writing "one more than the row I read".
-    await this.db.prepare(
-      `UPDATE grants SET code_failures = code_failures + 1,
-         status = CASE WHEN code_failures + 1 >= ? THEN 'rejected' ELSE status END,
-         ended_at = CASE WHEN code_failures + 1 >= ? THEN ? ELSE ended_at END,
-         ended_by = CASE WHEN code_failures + 1 >= ? THEN 'wrong-check-code' ELSE ended_by END
-       WHERE id = ? AND status = 'pending'`
-    ).bind(CODE_TRIES, CODE_TRIES, this.now(), CODE_TRIES, row.id).run();
+    const counted = await this.db.prepare("UPDATE grants SET code_failures = code_failures + 1 WHERE id = ? AND status = 'pending' RETURNING code_failures")
+      .bind(row.id).first<{ code_failures: number }>();
+    if (counted?.code_failures === CODE_TRIES) console.log(JSON.stringify({ event: "check_code_guesses", grant: row.id, env: row.env }));
     throw new HttpError(403, "check_code_mismatch", "That is not the check code this request's session shows");
   }
 
@@ -1324,14 +1374,24 @@ export class Issuer {
     const now = this.now();
     const renewUntil = now + manifest.renewDays * DAY;
     // The environment key: kept when the request came with the current one, otherwise a new one, shown once here.
-    const existing = await this.db.prepare("SELECT key_hash FROM env_keys WHERE env = ?").bind(row.env).first<{ key_hash: string }>();
+    const existing = await this.db.prepare("SELECT key_hash, wag FROM env_keys WHERE env = ?").bind(row.env).first<{ key_hash: string; wag: number }>();
+    // An agent's environment and any other never become one another: an agent's request is approved only into an
+    // agent's environment (or a new one), and no other request into an agent's, or under an agent's name.
+    const agents = row.env_key === "wag" ? 1 : 0;
+    if ((existing && existing.wag !== agents) || (!agents && row.env.startsWith(AGENT_ENV_PREFIX))) {
+      throw new HttpError(409, "env_not_agents", agents
+        ? "An environment of this agent's name was approved without a workload authorization grant; revoke it first, then the agent asks again"
+        : "This name belongs to an agent with a workload authorization grant; this request cannot be approved under it");
+    }
     // An agent with a workload authorization grant proves itself with its platform's grant: it gets no key (one that
     // nobody holds is stored, so the environment has its approval window like any other).
     const envKey = (row.env_key === "presented" || row.env_key === "wag") && existing ? null : row.env_key === "wag" ? null : `cek_${randomB64(32)}`;
     const keyHash = envKey ? await sha256b64(envKey) : existing?.key_hash ?? await sha256b64(randomB64(32));
     const [updated] = await this.db.batch([
-      this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ?, person = ? WHERE id = ? AND status = 'pending' AND person IS ?")
-        .bind(by, now, renewUntil, envKey ? "issued" : row.env_key === "wag" ? "wag" : "presented", person, row.id, row.person ?? null),
+      this.db.prepare(
+        `UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ?, person = ? WHERE id = ? AND status = 'pending' AND person IS ?
+           AND NOT EXISTS (SELECT 1 FROM env_keys k WHERE k.env = ? AND k.wag != ?)`
+      ).bind(by, now, renewUntil, envKey ? "issued" : row.env_key === "wag" ? "wag" : "presented", person, row.id, row.person ?? null, row.env, agents),
       // Whose the environment is from now on (people.ts); no row is the owners'.
       person
         ? this.db.prepare(
@@ -1340,11 +1400,11 @@ export class Issuer {
         ).bind(row.env, person, now, row.id, now)
         : this.db.prepare("DELETE FROM env_owners WHERE env = ? AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)").bind(row.env, row.id, now),
       this.db.prepare(
-        `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at, profile)
-         SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
+        `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at, profile, wag)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
          ON CONFLICT (env) DO UPDATE SET key_hash = excluded.key_hash, renew_until = excluded.renew_until,
            manifest_hash = excluded.manifest_hash, approved_by = excluded.approved_by, approved_at = excluded.approved_at, profile = excluded.profile`
-      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.profile, row.id, now),
+      ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.profile, agents, row.id, now),
       // Other containers of the same environment that asked with the same environment key for the same manifest (each
       // new container asks once when the manifest changes) are approved with it: each would be approved by itself the
       // moment it asked again. Only when the key stays the one they presented.

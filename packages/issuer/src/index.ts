@@ -39,7 +39,7 @@ import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
 import { handleMcp, mcpRequest } from "./mcp";
 import type { D1Database } from "./db";
-import { ACTIONS, type Action, HttpError, Issuer } from "./grants";
+import { ACTIONS, type Action, HttpError, Issuer, originOf } from "./grants";
 import { capabilityInfo, capabilityNames, profileManifest, profileNames } from "./manifest";
 import { ALERT_KINDS, type Mailer } from "./notify";
 import { PAGE_CSP } from "./brand";
@@ -382,7 +382,8 @@ async function body(request: Request): Promise<any> {
 
 async function limited(env: Env, request: Request, bucket: string): Promise<boolean> {
   if (!env.RATE_LIMITER) return false;
-  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  // Per place, not per address: one machine holds a whole IPv6 /64.
+  const ip = originOf(request.headers.get("cf-connecting-ip") ?? "") || "unknown";
   const { success } = await env.RATE_LIMITER.limit({ key: `${bucket}:${ip}` });
   return !success;
 }

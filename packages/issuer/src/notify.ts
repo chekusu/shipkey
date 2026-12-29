@@ -162,10 +162,10 @@ export async function sendNotice(mailer: Mailer | null, notice: Notice, approveU
 
 // Alerts: things the owner should hear about without reading the Worker's logs. Each kind can be switched off
 // (ALERT_EVENTS); the same alert (its key) is mailed at most once per quiet time, counted in the alerts table.
-export const ALERT_KINDS = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused", "ci_token"] as const;
+export const ALERT_KINDS = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused", "ci_token", "agent_name_taken"] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
 // ci_token is off unless asked for: every deploy would mail.
-export const DEFAULT_ALERTS: AlertKind[] = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused"];
+export const DEFAULT_ALERTS: AlertKind[] = ["environment_approved", "renewal_refused", "limit_reached", "cleanup_pending", "ci_refused", "agent_name_taken"];
 
 export interface Alert {
   kind: AlertKind;
@@ -177,25 +177,27 @@ export interface Alert {
 const ALERT_TEXT: Record<"en" | "zh", Record<AlertKind, { title: string; intro: string }>> = {
   en: {
     environment_approved: { title: "A new environment was approved", intro: "A request from an environment not approved before was approved with a passkey. If that was not you, revoke it on the approval page." },
-    renewal_refused: { title: "A grant token tried to renew twice", intro: "A grant renews once with its token. A second renewal was refused: either a container retried, or the token is used in two places. If you do not recognise it, revoke the environment." },
+    renewal_refused: { title: "A grant token tried to renew twice", intro: "A grant renews once with its token, and its token gets each standing capability once at a time. A second ask was refused: either a container retried, or the token is used in two places. If you do not recognise it, revoke the environment." },
     limit_reached: { title: "An environment reached a limit", intro: "Requests of this environment are being refused until its waiting requests or live grants go down." },
     cleanup_pending: { title: "Minted credentials could not be deleted", intro: "The sweep could not delete these credentials of ended grants. They expire by themselves; the sweep keeps trying." },
     ci_refused: { title: "A CI run was refused", intro: "A GitHub Actions run with a valid OIDC token asked for credentials and matched no CI rule." },
-    ci_token: { title: "A CI run got a Cloudflare token", intro: "A GitHub Actions run matched a CI rule and was given its short-lived Cloudflare token." }
+    ci_token: { title: "A CI run got a Cloudflare token", intro: "A GitHub Actions run matched a CI rule and was given its short-lived Cloudflare token." },
+    agent_name_taken: { title: "An agent's environment name is taken", intro: "An agent with a workload authorization grant asked for keys, and an environment of its name was approved earlier without one. The agent is refused until you revoke that environment on the approval page; it then asks as a new one." }
   },
   zh: {
     environment_approved: { title: "批准了一个新环境", intro: "一个之前没批准过的环境的申请，被 passkey 批准了。如果不是你批的，到审批页吊销它。" },
-    renewal_refused: { title: "有授权 token 想续期两次", intro: "一个授权只能用自己的 token 续期一次。第二次续期被拒绝了：要么是容器重试，要么是 token 同时在两个地方用。认不出来就吊销这个环境。" },
+    renewal_refused: { title: "有授权 token 想续期两次", intro: "一个授权只能用自己的 token 续期一次，同一项常驻能力也只能同时拿一份。第二次申请被拒绝了：要么是容器重试，要么是 token 同时在两个地方用。认不出来就吊销这个环境。" },
     limit_reached: { title: "一个环境到了上限", intro: "这个环境的申请现在会被拒绝，直到它的待批申请或有效授权降下来。" },
     cleanup_pending: { title: "有铸出的凭据没删掉", intro: "清理任务没能删掉这些已结束授权的凭据。它们到期会自己失效，清理任务会继续重试。" },
     ci_refused: { title: "一次 CI 运行被拒绝", intro: "一次带有效 OIDC token 的 GitHub Actions 运行来要凭据，但没有匹配任何 CI 规则。" },
-    ci_token: { title: "一次 CI 运行拿到了 Cloudflare token", intro: "一次 GitHub Actions 运行匹配了 CI 规则，拿到了它的短期 Cloudflare token。" }
+    ci_token: { title: "一次 CI 运行拿到了 Cloudflare token", intro: "一次 GitHub Actions 运行匹配了 CI 规则，拿到了它的短期 Cloudflare token。" },
+    agent_name_taken: { title: "一个 agent 的环境名被占用了", intro: "一个带 workload authorization grant 的 agent 来申请密钥，但同名的环境之前已经在没有这种凭证的情况下被批准过。在你到审批页吊销那个环境之前，这个 agent 的申请都会被拒绝；吊销后它会作为新环境重新申请。" }
   }
 };
 
 // An icon in front of each detail of an alert, by its label.
 const ALERT_ROW_ICONS: Record<string, string> = {
-  Environment: "env", Limit: "limit", From: "from", Grant: "id", "Renewed by": "renew", Request: "id", "Approved by": "people",
+  Environment: "env", Limit: "limit", From: "from", Grant: "id", "Renewed by": "renew", "Given by": "renew", Capability: "capability", Agent: "people", Request: "id", "Approved by": "people",
   Note: "note", "Cloudflare tokens": "cloud", "Tailscale keys": "key", Orphans: "waiting", Repository: "repo", Ref: "ref",
   Workflow: "workflow", Event: "activity", Run: "run", Rule: "capability", Until: "time"
 };
