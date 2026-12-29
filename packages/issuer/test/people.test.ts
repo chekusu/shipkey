@@ -129,6 +129,38 @@ describe("a member's own environment", () => {
     expect((await decide(ben, "approve", asked)).data.error).toBe("needs_owner");
   });
 
+  test("a declared spend is not answered by the member's earlier approval of the same capability", async () => {
+    const box = await environment(ben, "ben-box");
+    const first = await ask(box, { capability: "write.it" });
+    expect((await decide(ben, "approve", first)).data.status).toBe("approved");
+    const token = (await collect(first)).data.token;
+    expect(typeof token).toBe("string");
+    expect((await ask(box, { capability: "write.it" })).status).toBe("approved");
+    const spend = { limitUsd: 5, services: ["meta"] };
+    const asked = await ask(box, { capability: "write.it", spend });
+    expect(asked).toMatchObject({ status: "pending", spend: { limitUsd: 5 }, approval: { needs: "owner" } });
+    const renewal = (await post("/grants", { env: box.env, capability: "write.it", spend }, { "x-cloud-grant-token": token })).data;
+    expect(renewal.status).toBe("pending");
+    expect((await decide(ann, "approve", asked)).data.status).toBe("approved");
+  });
+
+  test("a reason that arrives while the member confirms does not replace the one confirmed", async () => {
+    const box = await environment(ben, "ben-box");
+    for (const why of ["a newsletter", undefined]) {
+      const asked = await ask(box, { capability: "send.it", why });
+      const issuer = (await issuerFor(env())) as any;
+      const read = issuer.row.bind(issuer);
+      let raced = false;
+      issuer.row = async (id: string) => {
+        const row = await read(id);
+        if (!raced) { raced = true; expect((await decide(ben, "confirm", asked)).status).toBe(200); }
+        return row;
+      };
+      await expect(issuer.explain(asked.id, asked.claim, { why: "something else" })).rejects.toThrow("already confirmed");
+      expect(db.sqlite.query("SELECT why FROM grants WHERE id = ?").get(asked.id)).toEqual({ why: why ?? null });
+    }
+  });
+
   test("a red capability ticked on their own grant needs an owner, who starts from what was ticked", async () => {
     const asked = (await post("/grants", { env: "ben-box", profile: "member" })).data;
     expect((await decide(ben, "approve", asked, ["read.it", "send.it"])).data.error).toBe("needs_owner");

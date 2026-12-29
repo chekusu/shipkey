@@ -640,6 +640,9 @@ export class Issuer {
     const asker = enrolled?.person ?? envPerson;
     const gone = roleOf(this.config.approvers, asker) === null;
     const person = gone ? null : asker;
+    // A member's capability request that declares spending is an owner's to decide (needs()): what the member approved
+    // before does not answer it.
+    const ownerDecides = capName !== null && spend !== null && this.isMember(person);
 
     // Approved by itself (the two cases below) only while the environment holds fewer live grants than its limit: a
     // loop, or a stolen credential, cannot mint without end. The count is part of each statement, so requests sent at
@@ -653,7 +656,7 @@ export class Issuer {
 
     // A standing capability this environment was approved for: approved again by itself inside its window, while the
     // capability's manifest is the approved one (a new container asks once, like for its grant).
-    if (capName !== null && !gone) {
+    if (capName !== null && !gone && !ownerDecides) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -692,7 +695,7 @@ export class Issuer {
     // A capability for this grant only ("once") is never renewed.
     // A standing capability renews only while the environment still holds it (env_caps): the owner may have unticked it
     // on the approval page, or approved the environment again without it.
-    if (tokenGrant && !anonymous && !gone && !(capName !== null && capMode === "once")) {
+    if (tokenGrant && !anonymous && !gone && !ownerDecides && !(capName !== null && capMode === "once")) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -1055,9 +1058,17 @@ export class Issuer {
     if (!why) throw new HttpError(400, "why_required", "Say why this environment needs the grant");
     // Only the call that gives the first reason may mail again: the conditional update decides it atomically, so two
     // calls at once cannot both send. A later reason only replaces the text the page and the app show.
-    const first = await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending' AND why IS NULL RETURNING id")
+    const first = await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending' AND confirmed_at IS NULL AND why IS NULL RETURNING id")
       .bind(why, id).first<{ id: string }>();
-    if (!first) await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending'").bind(why, id).run();
+    if (!first) {
+      const { meta } = await this.db.prepare("UPDATE grants SET why = ? WHERE id = ? AND status = 'pending' AND confirmed_at IS NULL").bind(why, id).run();
+      // Confirmed or decided since the row was read above.
+      if (meta.changes !== 1) {
+        const now = await this.row(id);
+        if (now.status !== "pending") throw new HttpError(409, "grant_not_pending", `This grant is already ${now.status}`);
+        throw new HttpError(409, "already_confirmed", "This request was already confirmed and waits for an owner");
+      }
+    }
     const mailed = Boolean(first) && (row.notified === "sent" || row.notified === "pushed");
     if (mailed) {
       const capName = row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null;
