@@ -13,6 +13,7 @@
 //   POST {base}/approvals/find                  {"code"}: the waiting request with that check code
 //   POST {base}/grants/<id>/<action>/options    WebAuthn options for approve | reject | revoke ({"code"} to approve)
 //   POST {base}/grants/<id>/<action>            {"code", "credential"}: the passkey assertion
+//   POST {base}/grants/<id>/confirm[/options]   a member's passkey: theirs and wanted, for an owner to approve (people.ts)
 //   GET  {base}/register                        a page that creates an approver passkey (adds nothing by itself)
 //   GET  {base}/                                the approval page
 //   POST {base}/admin/list[/options]            every grant, behind a passkey
@@ -45,6 +46,7 @@ import { PAGE_CSP } from "./brand";
 import { approvalPage } from "./page";
 import { pairPage } from "./pair-page";
 import { cloudflareGroups, permissionGroups } from "./permission-groups";
+import { ownersOf } from "./people";
 import { registerPage } from "./register";
 import { configPublicKey, openValue } from "./sealed";
 import { revokedPublisher } from "./revoked-store";
@@ -77,6 +79,7 @@ export interface Env {
   REVOCATION_UPSTREAMS?: unknown;          // other issuers' revocation lists to publish with ours (a migration)
   REVOCATIONS?: unknown;                   // optional KV binding: the revoked ids are written here too, for the gateway
   REVOCATION_STORE_KEY?: string;           // the key they are written under; default "revoked"
+  MEMBER_PROFILES?: unknown;               // manifest profiles a member may approve for their own environments (people.ts); default none
   CI_RULES?: unknown;                      // GitHub Actions OIDC rules (ci.ts)
   DEPLOY_RULES_STORE?: unknown;            // optional KV binding: the provisioner's signed Hayabuild deploy rules (provisioned.ts)
   DEPLOY_RULES_STORE_KEY?: string;         // default "deploy-rules"
@@ -249,7 +252,7 @@ export async function deploysFor(env: Env, given?: CiRule[]): Promise<Deploys> {
   return new Deploys({
     db: env.DB,
     rules,
-    approvers: parseApprovers(env.APPROVERS),
+    approvers: ownersOf(parseApprovers(env.APPROVERS)),   // a member approves no deploy (people.ts)
     rpId: env.RP_ID,
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
@@ -305,6 +308,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     capability: (name) => capabilityInfo(env.GRANT_MANIFEST, name),
     anonymousRequests: env.ANONYMOUS_REQUESTS !== "false",
     approvers: parseApprovers(env.APPROVERS),
+    memberProfiles: list(env.MEMBER_PROFILES),
     rpId: env.RP_ID,
     origin,
     issuer: String(env.ISSUER_URL || "").replace(/\/$/, ""),
@@ -647,7 +651,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (await limited(env, request, "grants")) return json(429, { error: "rate_limited" });
     return json(200, await issuer.mint(request, decode(match[1]), match[2] as "cloudflare" | "tailscale"));
   }
-  match = path.match(/^\/grants\/([^/]+)\/(approve|reject|revoke)(\/options)?$/);
+  match = path.match(/^\/grants\/([^/]+)\/(approve|confirm|reject|revoke)(\/options)?$/);
   if (match && method === "POST") {
     if (await limited(env, request, "act")) return json(429, { error: "rate_limited" });
     const id = decode(match[1]);
@@ -723,6 +727,7 @@ export default {
 
   async scheduled(_event: unknown, env: Env): Promise<void> {
     const issuer = await issuerFor(env);
+    try { await issuer.revokeGone(); } catch (err) { console.error(`issuer: environments of removed people: ${(err as Error).message}`); }
     // Before the upkeep, so nothing that fails there keeps the gateway's copy of the list from being renewed.
     await issuer.publishRevoked();
     const pending: Record<string, string[]> = await issuer.sweep();

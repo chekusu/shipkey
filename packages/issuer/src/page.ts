@@ -37,6 +37,7 @@ export const TEXT = {
     red_hint: "This one cannot be undone: open its technical details and read them before you can approve.",
     session_of: "{agent} session", hours_short: "{h} hours", k_renews: "Renews", renews: "for {d} days",
     k_asked_as: "Asked as", approve_short: "Approve", done_title_ok: "Approved", done_title_no: "Rejected", done_no: "{env} gets nothing.",
+    confirm_short: "I am a member: confirm and send to an owner", confirmed_line: "{person} confirmed this. An owner approves it.", needs_owner_line: "An owner has to approve this. Its member confirms first, or an owner approves right away.", done_title_confirmed: "Confirmed", done_confirmed: "{env} now waits for an owner.", k_person: "Whose",
     choices_title: "Also allow",
     f_live: "Live", f_pending: "Waiting", f_expired: "Expired", f_ended: "Revoked or rejected", f_all: "All",
     none_here: "Nothing here.", prev: "Previous page", next: "Next page", page_of: "{n} / {total}", revoked_done: "{env} is revoked."
@@ -71,6 +72,7 @@ export const TEXT = {
     red_hint: "这一项不可撤回：先展开技术细节看完，才能批准。",
     session_of: "{agent} 云端会话", hours_short: "{h} 小时", k_renews: "续期", renews: "{d} 天内自动续期",
     k_asked_as: "申请的名称", approve_short: "批准", done_title_ok: "已批准", done_title_no: "已拒绝", done_no: "{env} 什么也拿不到。",
+    confirm_short: "我是成员：确认并交给负责人", confirmed_line: "{person} 已确认，等负责人批准。", needs_owner_line: "这一项需要负责人批准。成员先确认，负责人也可以直接批准。", done_title_confirmed: "已确认", done_confirmed: "{env} 现在等负责人批准。", k_person: "归谁",
     choices_title: "另外允许",
     f_live: "有效", f_pending: "待批准", f_expired: "已过期", f_ended: "已吊销或拒绝", f_all: "全部",
     none_here: "这里没有。", prev: "上一页", next: "下一页", page_of: "{n} / {total}", revoked_done: "已吊销 {env}。"
@@ -105,6 +107,7 @@ export const TEXT = {
     red_hint: "これは元に戻せません。承認する前に技術的な詳細を開いて確認してください。",
     session_of: "{agent} クラウドセッション", hours_short: "{h} 時間", k_renews: "更新", renews: "{d} 日間自動更新",
     k_asked_as: "リクエスト名", approve_short: "承認", done_title_ok: "承認しました", done_title_no: "拒否しました", done_no: "{env} には何も渡りません。",
+    confirm_short: "メンバーです：確認してオーナーに送る", confirmed_line: "{person} が確認しました。オーナーの承認待ちです。", needs_owner_line: "オーナーの承認が必要です。先にメンバーが確認するか、オーナーが直接承認します。", done_title_confirmed: "確認しました", done_confirmed: "{env} はオーナーの承認待ちです。", k_person: "担当者",
     choices_title: "追加で許可",
     f_live: "有効", f_pending: "承認待ち", f_expired: "期限切れ", f_ended: "取り消し・拒否", f_all: "すべて",
     none_here: "ありません。", prev: "前のページ", next: "次のページ", page_of: "{n} / {total}", revoked_done: "{env} を取り消しました。"
@@ -159,6 +162,8 @@ ${pageTop()}
           <button id="no" class="danger" data-i18n="reject"></button>
           <button id="yes" class="go"><span id="yes-ic"></span><span data-i18n="approve_short"></span></button>
         </div>
+        <p class="hint" id="step" hidden></p>
+        <button id="confirm" class="small" data-i18n="confirm_short" hidden></button>
         <p class="hint bad" id="redhint" data-i18n="red_hint" hidden></p>
         <p class="hint" data-i18n="approve_hint"></p>
       </div>
@@ -273,6 +278,14 @@ function gate() {
   });
   $("yes").disabled = !current.manifestCurrent || unread.length > 0 || busy;
   $("redhint").hidden = unread.length === 0;
+  // Where the deployment has members (people.ts): a request only an owner may approve says so, and offers the member's
+  // confirmation. The issuer decides; a passkey that may not do what was pressed is refused with the reason.
+  const a = current.approval;
+  const ownerOnly = Boolean(a) && (a.needs === "owner" || (current.choices || []).some((c) => c.tier !== "green" && c.tier !== "yellow" && (ticked() || []).includes(c.name)));
+  $("step").hidden = !ownerOnly;
+  if (ownerOnly) $("step").textContent = a.confirmedBy ? t("confirmed_line", { person: a.person }) : t("needs_owner_line");
+  $("confirm").hidden = !ownerOnly || Boolean(a.confirmedBy);
+  $("confirm").disabled = $("yes").disabled;
 }
 
 // A capability request leads with what approving does: the tier, the effect in plain words, the worst case, and its
@@ -355,6 +368,7 @@ function render() {
   $("choices").replaceChildren(...[choicesOf(c.choices)].filter(Boolean));
   rows($("details"), [
     [t("k_account"), c.account ? el("span", "mono", c.account) : null, "account"],
+    [t("k_person"), c.approval && c.approval.person, "account"],
     [t("k_asked_as"), c.requestedEnv && c.requestedEnv !== c.env ? el("span", "mono", c.requestedEnv) : null, "terminal"],
     [t("k_profile"), c.profile ? el("span", "mono", c.profile) : null, "profile"],
     [t("k_note"), c.note, "note"],
@@ -389,17 +403,18 @@ $("find").onsubmit = async (event) => {
 async function act(action) {
   const code = $("code").value;
   busy = true;
-  $("yes").disabled = $("no").disabled = true;
+  $("yes").disabled = $("no").disabled = $("confirm").disabled = true;
   $("result").replaceChildren();
   let sheet = null;
   try {
     // The ticked list goes with both steps: the passkey signs it.
-    const capabilities = action === "approve" ? ticked() : undefined;
+    const capabilities = action === "reject" ? undefined : ticked();
     const options = await api("/grants/" + current.id + "/" + action + "/options", { code, capabilities });
     sheet = signing($("done"), $("body"));
     const done = await api("/grants/" + current.id + "/" + action, { code, capabilities, credential: await sign(options) });
     const ok = done.status === "approved" || done.status === "issued";
-    const box = sheet.done(ok, t(ok ? "done_title_ok" : "done_title_no"), t(ok ? "done_ok" : "done_no", { env: current.env }));
+    const said = action === "confirm" ? ["done_title_confirmed", "done_confirmed"] : ok ? ["done_title_ok", "done_ok"] : ["done_title_no", "done_no"];
+    const box = sheet.done(ok || action === "confirm", t(said[0]), t(said[1], { env: current.env }));
     if (done.envKeyValue) {
       const secret = el("div", "secret");
       secret.style.textAlign = "left";
@@ -426,6 +441,7 @@ async function act(action) {
 langListeners.push(() => { if (current && !$("request").hidden && !$("body").hidden) render(); });
 $("yes").onclick = () => act("approve");
 $("no").onclick = () => act("reject");
+$("confirm").onclick = () => act("confirm");
 
 const statusBadge = (s) => el("span", "badge " + ({ issued: "ok", approved: "ok", pending: "warn", revoked: "bad", rejected: "bad" }[s] || ""), status(s));
 

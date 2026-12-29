@@ -27,6 +27,7 @@
 import { b64urlDecode, b64urlEncode, randomB64, sha256, sha256b64 } from "./crypto";
 import type { D1Database } from "./db";
 import { HttpError } from "./grants";
+import { membersOf, roleOf } from "./people";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, derToRaw, verifyAssertion } from "./webauthn";
 
 const CHALLENGE_TTL_MS = 5 * 60_000;
@@ -63,6 +64,7 @@ export interface DeviceRow {
   push_token: string | null;
   push_environment: string | null;
   bundle_id: string | null;
+  person?: string | null;         // whose it is (people.ts); null: an owner's
 }
 
 // What a push says. The app has the words (loc keys), so each phone shows them in its own language.
@@ -72,6 +74,7 @@ export interface PushNote {
   subject: string;                // the environment, or the rule
   detail: string;                 // the note, or the repository and commit
   urgent?: boolean;               // a CI run is waiting
+  to?: string;                    // the member it is for (people.ts); none: the owners
 }
 
 const iso = (ms: number | null | undefined) => (typeof ms === "number" ? new Date(ms).toISOString() : null);
@@ -154,6 +157,7 @@ export class Devices {
       createdAt: iso(row.created_at),
       lastSeenAt: iso(row.last_seen_at),
       push: Boolean(row.push_token),
+      ...(row.person ? { person: row.person } : {}),
       ...(self ? { current: row.id === self } : {})
     };
   }
@@ -220,9 +224,9 @@ export class Devices {
     const count = await this.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE id <> ?").bind(id).first<{ n: number }>();
     if (Number(count?.n ?? 0) >= MAX_DEVICES) throw new HttpError(409, "too_many_devices", "Remove a device before pairing another");
     await this.db.prepare(
-      `INSERT INTO devices (id, name, public_key, paired_by, created_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET name = excluded.name, paired_by = excluded.paired_by`
-    ).bind(id, name, publicKey, approver.name ?? approver.id, now).run();
+      `INSERT INTO devices (id, name, public_key, paired_by, created_at, person) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, paired_by = excluded.paired_by, person = excluded.person`
+    ).bind(id, name, publicKey, approver.name ?? approver.id, now, approver.person ?? null).run();
     console.log(JSON.stringify({ event: "device_paired", device: id, by: approver.name ?? approver.id }));
     return { device: this.view((await this.row(id))!) };
   }
@@ -241,6 +245,7 @@ export class Devices {
     const row = await this.row(id);
     if (!row) throw new HttpError(404, "device_unknown", "No such device");
     const approver = await this.approved("remove", row.public_key, row.name, id, body?.credential ?? {});
+    if (approver.role === "member" && row.person !== approver.person) throw new HttpError(403, "not_yours", "This phone is not yours to remove; an owner can");
     await this.db.prepare("DELETE FROM devices WHERE id = ?").bind(id).run();
     console.log(JSON.stringify({ event: "device_removed", device: id, by: approver.name ?? approver.id }));
     return { removed: id };
@@ -255,7 +260,8 @@ export class Devices {
     if (!/^dv-[0-9a-f]{20}$/.test(id) || !/^\d{13}$/.test(time) || !signature) throw refuse();
     if (Math.abs(this.now() - Number(time)) > CLOCK_SKEW_MS) throw new HttpError(401, "device_clock", "The request's time is too far from the server's");
     const row = await this.row(id);
-    if (!row) throw refuse();
+    // A phone whose person is no longer configured is nobody's.
+    if (!row || !roleOf(this.config.approvers, row.person)) throw refuse();
     const message = `shipkey-app:v1\n${request.method}\n${new URL(request.url).pathname}\n${time}\n${await sha256b64(text)}`;
     let ok = false;
     try {
@@ -270,6 +276,8 @@ export class Devices {
 
   // What waits for the owner, for a paired device: the grant requests that are mailed (never a stranger's), with
   // their check codes, and the deploy approvals. The call also keeps the device's push token current.
+  // With members (people.ts): a member's phone lists that member's requests and phones, and no deploy; an owner's
+  // leaves out a member's request until the member has confirmed it.
   async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown; pushTicket?: unknown }) {
     const now = this.now();
     const sets = ["last_seen_at = ?"];
@@ -296,24 +304,30 @@ export class Devices {
       }
     }
     await this.db.prepare(`UPDATE devices SET ${sets.join(", ")} WHERE id = ?`).bind(...values, device.id).run();
+    const member = roleOf(this.config.approvers, device.person) === "member" ? device.person! : null;
+    const mine = member !== null ? "person = ?" : "(person IS NULL OR confirmed_at IS NOT NULL OR person NOT IN (SELECT value FROM json_each(?)))";
     const [grants, deploys, devices] = await Promise.all([
       this.db.prepare(
-        `SELECT id, env, note, why, account, title, spend, code, profile, requested_from, created_at, enrolled FROM grants
-         WHERE status = 'pending' AND (anonymous = 0 OR enrolled = 1) AND created_at > ? ORDER BY created_at DESC LIMIT 50`
-      ).bind(now - (this.config.knownTtlMs ?? DAY)).all<{ id: string; env: string; note: string; why: string | null; account: string | null; title: string | null; spend: string | null; code: string; profile: string | null; requested_from: string; created_at: number; enrolled: number }>(),
+        `SELECT id, env, note, why, account, title, spend, code, profile, requested_from, created_at, enrolled, person, confirmed_by, confirmed_at FROM grants
+         WHERE status = 'pending' AND (anonymous = 0 OR enrolled = 1 OR confirmed_at IS NOT NULL) AND created_at > ? AND ${mine} ORDER BY created_at DESC LIMIT 50`
+      ).bind(now - (this.config.knownTtlMs ?? DAY), member ?? JSON.stringify(membersOf(this.config.approvers))).all<{ person: string | null; confirmed_by: string | null; confirmed_at: number | null;  id: string; env: string; note: string; why: string | null; account: string | null; title: string | null; spend: string | null; code: string; profile: string | null; requested_from: string; created_at: number; enrolled: number }>(),
       this.db.prepare(
         `SELECT id, rule, repository, ref, sha, workflow, run_id, actor, created_at, expires_at FROM ci_approvals
-         WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 50`
-      ).bind(now).all<{ id: string; rule: string; repository: string; ref: string; sha: string; workflow: string; run_id: string; actor: string; created_at: number; expires_at: number }>(),
-      this.db.prepare("SELECT * FROM devices ORDER BY created_at").all<DeviceRow>()
+         WHERE status = 'pending' AND expires_at > ? AND ? IS NULL ORDER BY created_at DESC LIMIT 50`
+      ).bind(now, member).all<{ id: string; rule: string; repository: string; ref: string; sha: string; workflow: string; run_id: string; actor: string; created_at: number; expires_at: number }>(),
+      this.db.prepare("SELECT * FROM devices WHERE ? IS NULL OR person = ? ORDER BY created_at").bind(member, member).all<DeviceRow>()
     ]);
     return {
       device: this.view((await this.row(device.id)) ?? device, device.id),
+      // Whose phone this is, where several people approve (people.ts).
+      ...(membersOf(this.config.approvers).length ? { person: device.person ?? null, role: member !== null ? "member" : "owner" } : {}),
       pushConfigured: Boolean(this.config.push || this.config.relay),
       pushRelay: this.config.relay ?? null,
       grants: grants.results.map((row) => ({
         id: row.id, env: row.env, note: row.note, why: row.why ?? null, account: row.account ?? null, title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) : null, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
-        requestedFrom: row.requested_from, createdAt: iso(row.created_at)
+        requestedFrom: row.requested_from, createdAt: iso(row.created_at),
+        ...(row.person ? { person: row.person } : {}),
+        ...(row.confirmed_at ? { confirmedBy: row.confirmed_by, confirmedAt: iso(row.confirmed_at) } : {})
       })),
       deploys: deploys.results.map((row) => ({
         id: row.id, rule: row.rule, repository: row.repository, ref: row.ref, sha: row.sha, workflow: row.workflow,
@@ -329,14 +343,15 @@ export class Devices {
     return { removed: device.id };
   }
 
-  // Tells every paired device with a push token. "sent" when at least one push was accepted, "off" without a key or
+  // Tells the paired devices with a push token: the member's it is for, else the owners'. "sent" when at least one push was accepted, "off" without a key or
   // a device, else "failed". Never throws: a push is a courtesy, like the mail. A token Apple no longer knows is dropped.
   async push(note: PushNote): Promise<string> {
     const push = this.config.push;
     const relay = this.config.relay;
     if (!push && !relay) return "off";
     try {
-      const { results } = await this.db.prepare("SELECT * FROM devices WHERE push_token IS NOT NULL").all<DeviceRow>();
+      const all = await this.db.prepare("SELECT * FROM devices WHERE push_token IS NOT NULL").all<DeviceRow>();
+      const results = all.results.filter((device) => note.to !== undefined ? device.person === note.to : roleOf(this.config.approvers, device.person) === "owner");
       if (!results.length) return "off";
       const now = this.now();
       const payload = JSON.stringify(pushPayload(note));

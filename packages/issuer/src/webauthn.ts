@@ -11,7 +11,11 @@ export interface Approver {
   id: string;           // credential id, base64url
   name?: string;
   publicKey: string;    // SubjectPublicKeyInfo DER, base64url
+  person?: string;      // whose passkey it is, when several people approve here (people.ts)
+  role?: "owner" | "member";   // default owner
 }
+
+const PERSON = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 export interface AssertionCredential {
   id?: string;
@@ -37,12 +41,27 @@ export function parseApprovers(value: unknown): Approver[] {
   }
   if (list === undefined || list === null) return [];
   if (!Array.isArray(list)) throw new Error("APPROVERS must be a list");
-  return list.map((item, index) => {
+  const approvers: Approver[] = list.map((item, index) => {
     if (!item || typeof item.id !== "string" || typeof item.publicKey !== "string" || !item.id || !item.publicKey) {
       throw new Error(`APPROVERS[${index}] needs id and publicKey`);
     }
-    return { id: item.id, name: typeof item.name === "string" ? item.name : undefined, publicKey: item.publicKey };
+    const { person, role } = item;
+    if (person !== undefined && !(typeof person === "string" && PERSON.test(person))) throw new Error(`APPROVERS[${index}].person must be lowercase letters, digits, - and _`);
+    // Strictly: a misspelt role must not read as an owner's.
+    if (role !== undefined && role !== "owner" && role !== "member") throw new Error(`APPROVERS[${index}].role must be "owner" or "member"`);
+    if (role === "member" && person === undefined) throw new Error(`APPROVERS[${index}] is a member and needs a person`);
+    return {
+      id: item.id, name: typeof item.name === "string" ? item.name : undefined, publicKey: item.publicKey,
+      ...(person !== undefined ? { person } : {}), ...(role !== undefined ? { role } : {})
+    };
   });
+  for (const member of approvers.filter((item) => item.role === "member")) {
+    if (approvers.some((item) => item.role !== "member" && (item.person === member.person || item.id === member.id))) {
+      throw new Error(`APPROVERS: "${member.person}" is both an owner and a member`);
+    }
+  }
+  if (approvers.length && approvers.every((item) => item.role === "member")) throw new Error("APPROVERS needs an owner");
+  return approvers;
 }
 
 // The challenge an assertion signed, read before it is verified (to find which pending action it answers).

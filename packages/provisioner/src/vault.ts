@@ -243,10 +243,11 @@ export class Vault {
     return this.state();
   }
 
-  /** Refuses a request not signed by one of the issuer's paired devices. `text` is the body exactly as it was sent. */
+  /** Refuses a request not signed by one of the issuer's paired devices, or by a member's (issuer people.ts): this
+   *  configuration holds only the owners, so a member's phone is nobody's here. `text` is the body exactly as it was sent. */
   async authenticateDevice(request: Request, text: string) {
     if (!this.config.devices) throw new HttpError(503, "devices_not_configured", "This provisioner cannot see the issuer's paired devices");
-    const devices = new Devices({ db: this.config.devices, approvers: [], rpId: this.config.rpId, origin: this.config.origin, apps: [], now: this.now });
+    const devices = new Devices({ db: this.config.devices, approvers: this.config.approvers, rpId: this.config.rpId, origin: this.config.origin, apps: [], now: this.now });
     try {
       await devices.authenticate(request, text);
     } catch (err) {
