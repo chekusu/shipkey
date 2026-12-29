@@ -1,4 +1,5 @@
 // GET {base}/wake: sets up what wakes waiting sessions (wake.ts). An owner's passkey, then two buttons on GitHub.
+// An owner sees it once, so its other languages fall back to English.
 
 import { i18nScript, PAGE_CSP, PAGE_FOOTER, pageHead, pageTop } from "./brand";
 
@@ -56,7 +57,7 @@ ${PAGE_FOOTER}
 
 <script>
 const CONFIG = ${config};
-${i18nScript(TEXT, "wake")}
+${i18nScript(TEXT)}
 const $ = (id) => document.getElementById(id);
 const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));

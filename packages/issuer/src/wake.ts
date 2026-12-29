@@ -81,7 +81,7 @@ export class Wake {
   constructor(private readonly config: WakeConfig) {
     this.db = config.db;
     this.now = config.now ?? Date.now;
-    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.fetchImpl = config.fetchImpl ?? (((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init)) as typeof fetch);
     this.api = (config.api ?? "https://api.github.com").replace(/\/$/, "");
   }
 
