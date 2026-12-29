@@ -665,6 +665,10 @@ export class Issuer {
       await this.alert({ kind: "agent_name_taken", key: env, rows: [["Environment", env], ["Agent", wag!.registration], ["From", from]] });
       throw new HttpError(409, "env_not_agents", "An environment of this agent's name was approved without a workload authorization grant; its owner has to revoke it before the agent can ask");
     }
+    // A live grant token of an agent's environment is the agent's too (every grant of such an environment came with
+    // its platform's grant): its request stays an agent's, so approving it keeps the environment the agent's.
+    const tokenAgent = !keyEnv && !wagEnv && !anonymous
+      && Boolean(await this.db.prepare("SELECT 1 AS k FROM env_keys WHERE env = ? AND wag = 1").bind(env).first());
     const requested = env !== requestedEnv ? requestedEnv : null;
     const account = this.accountOf(body?.account, wag);
     const done = async () => ({ grant: this.requesterView(await this.row(id)), claim });
@@ -794,7 +798,7 @@ export class Issuer {
     await this.db.prepare(
       `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend, person, origin)
        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv ? "wag" : null, profile, enrolled ? 1 : 0,
+    ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv || tokenAgent ? "wag" : null, profile, enrolled ? 1 : 0,
       wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null, person, origin).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one

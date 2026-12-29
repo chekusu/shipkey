@@ -344,6 +344,24 @@ describe("an agent's identity", () => {
     expect(marked).toEqual(["wag-acme-0000000000000001"]);
   });
 
+  test("an agent that asks with its live grant token after a manifest change is approved as the agent it is", async () => {
+    const envName = await agentEnv("acme", "wimse://identity.anthropic.com/issuers/iss_abcdefghijklmnopqrstuv/agent/agent_011");
+    const first = await call("POST", "/cloud/grants", { body: {}, headers: { authorization: `Bearer ${(await token(await grant())).data.access_token}` } });
+    await approve(first.data.id, first.data.code);
+    const held = await call("GET", `/cloud/grants/${first.data.id}`, { headers: { "x-grant-claim": first.data.claim } });
+    const changed = { GRANT_MANIFEST: { ...MANIFEST, gateway: { providers: ["openai", "gemini"] } } };
+    const asked = await call("POST", "/cloud/grants", { body: { env: envName }, headers: { "x-cloud-grant-token": held.data.token }, env: changed });
+    expect(asked.data).toMatchObject({ status: "pending", env: envName, anonymous: false });
+    const options = await call("POST", `/cloud/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code }, env: changed });
+    const done = await call("POST", `/cloud/grants/${asked.data.id}/approve`, { body: { code: asked.data.code, credential: await approver.sign(options.data.publicKey.challenge) }, env: changed });
+    expect(done.status).toBe(200);
+    expect(done.data.envKeyValue).toBeUndefined();
+    expect((db.sqlite.query("SELECT wag FROM env_keys WHERE env = ?").get(envName) as any).wag).toBe(1);
+    // A fresh grant of its platform renews it in the new manifest, as before.
+    const next = await call("POST", "/cloud/grants", { body: {}, headers: { authorization: `Bearer ${(await token(await grant())).data.access_token}` }, env: changed });
+    expect(next.data.status).toBe("approved");
+  });
+
   test("revoking the environment ends what the grants renew", async () => {
     const access = (await token(await grant())).data.access_token;
     const asked = await call("POST", "/cloud/grants", { body: {}, headers: { authorization: `Bearer ${access}` } });
