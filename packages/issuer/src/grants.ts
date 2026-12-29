@@ -659,12 +659,19 @@ export class Issuer {
     const claimHash = await sha256b64(claim);
     const from = (request.headers.get("cf-connecting-ip") ?? "").slice(0, 80);
     const origin = originOf(from);
-    // An agent is never put into an environment that was approved for something else under its name (one from before
-    // these names were reserved): what was approved there was approved for whoever asked then, with a key the agent
-    // does not hold. The owner revokes that environment; the agent then asks as a new one.
-    if (wagRow && !wagRow.wag) {
-      await this.alert({ kind: "agent_name_taken", key: env, rows: [["Environment", env], ["Agent", wag!.registration], ["From", from]] });
-      throw new HttpError(409, "env_not_agents", "An environment of this agent's name was approved without a workload authorization grant; its owner has to revoke it before the agent can ask");
+    // An environment under an agent's name that was approved for something else (one from before these names were
+    // reserved) is nobody's from now on. The agent is never put into it: what was approved there was approved for
+    // whoever asked then, with a key the agent does not hold. And its key and its grant tokens get nothing more from
+    // it, whatever was approved under the name since. The owner hears of it and revokes that environment; the agent
+    // then asks as a new one.
+    if (!anonymous && env.startsWith(AGENT_ENV_PREFIX)) {
+      const held = wagRow ?? await this.db.prepare("SELECT wag FROM env_keys WHERE env = ?").bind(env).first<{ wag: number }>();
+      if (wagEnv ? held && !held.wag : keyEnv || !held?.wag) {
+        await this.alert({ kind: "agent_name_taken", key: env, rows: [["Environment", env], ...(wag ? [["Agent", wag.registration] as [string, string]] : []), ["From", from]] });
+        throw new HttpError(409, "env_not_agents", wagEnv
+          ? "An environment of this agent's name was approved without a workload authorization grant; its owner has to revoke it before the agent can ask"
+          : "This name belongs to an agent with a workload authorization grant; this environment was approved another way and gets nothing more until its owner revokes it");
+      }
     }
     // A live grant token of an agent's environment is the agent's too (every grant of such an environment came with
     // its platform's grant): its request stays an agent's, so approving it keeps the environment the agent's.
