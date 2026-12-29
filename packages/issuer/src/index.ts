@@ -241,6 +241,7 @@ export async function devicesFor(env: Env): Promise<Devices> {
     apps,
     push: pushKey && env.APNS_KEY_ID ? { key: pushKey, keyId: env.APNS_KEY_ID } : null,
     relay: httpsUrl(env.PUSH_RELAY_URL),
+    capability: (name) => capabilityInfo(env.GRANT_MANIFEST, name),
     knownTtlMs: Number(env.KNOWN_TTL_HOURS) > 0 ? Number(env.KNOWN_TTL_HOURS) * 3_600_000 : undefined
   });
 }

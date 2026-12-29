@@ -34,6 +34,7 @@ const CHALLENGE_TTL_MS = 5 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
 const MAX_DEVICES = 20;
 const DAY = 86_400_000;
+const DECIDED_DAYS = 14;        // how far back a member's phone hears how their requests ended
 
 export interface PushKey {
   key: string;      // the .p8 from Apple (PKCS#8 PEM)
@@ -48,6 +49,8 @@ export interface DevicesConfig {
   origin: string;
   apps: string[];                 // "<team id>.<bundle id>": the apps whose devices may register a push token
   push?: PushKey | null;
+  // A capability in the manifest's words, for what was decided; throws for one the manifest no longer has.
+  capability?: (name: string) => { name: string; description?: string; effect?: string; worst?: string; tier?: string };
   relay?: string | null;          // a push relay's URL (PUSH_RELAY_URL): devices hand in a ticket instead of a token
   knownTtlMs?: number;            // how long a known environment's request waits (as the issuer's)
   fetchImpl?: typeof fetch;
@@ -333,8 +336,38 @@ export class Devices {
         id: row.id, rule: row.rule, repository: row.repository, ref: row.ref, sha: row.sha, workflow: row.workflow,
         runId: row.run_id, actor: row.actor, createdAt: iso(row.created_at), expiresAt: iso(row.expires_at)
       })),
-      devices: devices.results.map((row) => this.view(row, device.id))
+      devices: devices.results.map((row) => this.view(row, device.id)),
+      ...(member !== null ? { decided: await this.decided(member, now) } : {})
     };
+  }
+
+  // How a member's requests ended, whoever decided: an owner's answer to what they confirmed is made on the owner's
+  // phone, so theirs would not know it. Renewals decided nothing and are left out. No check code: it is spent.
+  private async decided(person: string, now: number) {
+    const { results } = await this.db.prepare(
+      `SELECT id, env, note, why, account, title, spend, profile, requested_from, created_at, status, approved_by, approved_at, ended_by, ended_at, confirmed_by, confirmed_at FROM grants
+       WHERE person = ? AND renewed_from IS NULL AND status != 'pending' AND created_at > ? ORDER BY created_at DESC LIMIT 50`
+    ).bind(person, now - DECIDED_DAYS * DAY).all<{ id: string; env: string; note: string; why: string | null; account: string | null; title: string | null; spend: string | null; profile: string | null; requested_from: string; created_at: number; status: string; approved_by: string | null; approved_at: number | null; ended_by: string | null; ended_at: number | null; confirmed_by: string | null; confirmed_at: number | null }>();
+    return results.map((row) => {
+      const cap = row.profile?.startsWith("cap:") ? row.profile.slice(4) : null;
+      // Approved stays approved, however the grant ended later (expired, revoked).
+      const approved = row.approved_at !== null;
+      return {
+        id: row.id, env: row.env, note: row.note, why: row.why, account: row.account, title: row.title, spend: row.spend ? JSON.parse(row.spend) : null,
+        profile: row.profile || null, capability: cap !== null ? this.capabilityOf(cap) : null, requestedFrom: row.requested_from, createdAt: iso(row.created_at),
+        outcome: approved ? "approved" : row.status === "rejected" ? "rejected" : "lapsed",
+        decidedBy: approved ? row.approved_by : row.ended_by, decidedAt: iso(approved ? row.approved_at : row.ended_at),
+        confirmedBy: row.confirmed_by, confirmedAt: iso(row.confirmed_at)
+      };
+    });
+  }
+
+  private capabilityOf(name: string) {
+    try {
+      const info = this.config.capability?.(name);
+      if (info) return { name, description: info.description ?? "", effect: info.effect ?? "", worst: info.worst ?? "", tier: info.tier ?? "red" };
+    } catch { /* no longer in the manifest: its name is what is left of it */ }
+    return { name };
   }
 
   async unpair(device: DeviceRow) {

@@ -191,6 +191,23 @@ describe("a member's own environment", () => {
   });
 });
 
+test("a grant that declares a spend is an owner's too: not renewed by the key, nor approved along with another", async () => {
+  const box = await environment(ben, "ben-box");
+  const spend = { limitUsd: 5, services: ["meta"] };
+  expect((await ask(box, { profile: "member" })).status).toBe("approved");
+  const asked = await ask(box, { profile: "member", spend });
+  expect(asked).toMatchObject({ status: "pending", approval: { needs: "owner" } });
+  expect((await decide(ben, "approve", asked)).data.error).toBe("needs_owner");
+  // Another container of the environment asks for the same, without spending; its approval does not cover this one.
+  db.sqlite.query("UPDATE env_keys SET renew_until = 0").run();
+  const plain = await ask(box, { profile: "member" });
+  const plain2 = await ask(box, { profile: "member" });
+  expect((await decide(ben, "approve", plain)).data.status).toBe("approved");
+  expect((await collect(plain2)).data.status).toBe("issued");
+  expect((await collect(asked)).data.status).toBe("pending");
+  expect((await decide(ann, "approve", asked)).data.status).toBe("approved");
+});
+
 describe("somebody else's environment", () => {
   test("a member can neither approve, confirm, reject nor revoke it, nor see it listed", async () => {
     const box = await environment(ben, "ben-box");
@@ -239,6 +256,27 @@ describe("phones", () => {
     expect([own.deploys.length, own.devices.length, mem.role, mem.deploys.length, mem.devices.length]).toEqual([1, 3, "member", 0, 1]);
     const options = await post(`/devices/${c.id}/remove/options`);
     expect((await post(`/devices/${c.id}/remove`, { credential: await ben.sign(options.data.publicKey.challenge) })).data.error).toBe("not_yours");
+  });
+
+  test("a member's hears how their requests ended, and only theirs", async () => {
+    const [a, b, c] = [await phone(ann), await phone(ben), await phone(cat)];
+    const box = await environment(ben, "ben-box");
+    const [yes, no, late] = [await ask(box, { capability: "send.it", why: "a newsletter" }), await ask(box, { capability: "pay.it" }), await ask(box, { capability: "write.it" })];
+    await decide(ben, "confirm", yes);
+    await decide(ann, "approve", yes);
+    await decide(ann, "reject", no);
+    db.sqlite.query("UPDATE grants SET created_at = created_at - 90000000 WHERE id = ?").run(late.id);
+    await ask(box, { profile: "member" });   // renews by itself (nothing was decided), and lapses what waited too long
+    const decided = (await b.inbox()).data.decided;
+    const of = (id: string) => decided.find((item: any) => item.id === id);
+    expect(decided).toHaveLength(4);
+    expect(of(yes.id)).toMatchObject({ env: "ben-box", why: "a newsletter", outcome: "approved", decidedBy: "passkey:Ann", confirmedBy: "passkey:Ben", capability: { name: "send.it", tier: "red", effect: "red thing" } });
+    expect(of(no.id)).toMatchObject({ outcome: "rejected", decidedBy: "passkey:Ann", confirmedBy: null });
+    expect(of(late.id)).toMatchObject({ outcome: "lapsed", decidedBy: "timeout" });
+    expect(of(box.id)).toMatchObject({ outcome: "approved", decidedBy: "passkey:Ben", capability: null });
+    expect(JSON.stringify(decided)).not.toContain(yes.code);
+    expect((await c.inbox()).data.decided).toEqual([]);
+    expect((await a.inbox()).data.decided).toBeUndefined();
   });
 
   test("the provisioner answers an owner's phone and not a member's", async () => {
