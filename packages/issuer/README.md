@@ -113,6 +113,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `APNS_KEY` (secret) or `APNS_KEY_SEALED`, `APNS_KEY_ID` | Optional. Apple's push key (`.p8`), as a Worker secret or sealed ("Sealed settings" below), and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
 | `PUSH_RELAY_URL` | Optional. A [push relay](../push-relay/README.md) for devices of an app whose push key this deployment does not hold (a [node](../node/README.md) with the published app): the app hands in a relay ticket (`pushTicket` on `/app/inbox`) instead of its token, and a push carries only the ticket and the kind. |
+| `WAKE_PR` | Optional. `owner/repo#number`: the pull request on which a decided request is noted, which wakes the session waiting for it ("Waking the session that waits" below). |
 | `PUSH_RELAY_HOST` | Optional. A host name routed to this Worker (e.g. `push.example.com`) on which it serves the [push relay](../push-relay/README.md) with its own push key (`APNS_KEY` or `APNS_KEY_SEALED`, `APNS_KEY_ID`) for the apps in `APPLE_APP_IDS` (one team). Only the relay answers there. The ticket key is derived from `SEAL_ROOT_KEY`, so replacing that key voids the tickets and the apps register again. |
 | `GATEWAY_URL`, `DEPLOYMENT_KIND` | Optional. Named in `/.well-known/shipkey.json` (`gateway`, `kind`: `workers` or `node`) for apps and plugins. |
 | `PROVISIONER_URL` | Optional. Where this deployment's [provisioner](../provisioner) answers, e.g. `https://issuer.example.com/provision`. `/.well-known/shipkey.json` names it, and a paired app reads the vault connection and key plans there (it takes the address only on the issuer's own origin). |
@@ -601,6 +602,25 @@ bun scripts/seal.ts https://issuer.example.com APNS_KEY < AuthKey_XXXXXXXXXX.p8
 The key pair (X25519) is derived from `SEAL_ROOT_KEY`; `GET /config-key.json` publishes the public half. A value is
 bound to its name, so one sealed as `APNS_KEY` opens under no other name. Replacing `SEAL_ROOT_KEY` makes sealed
 values unreadable: seal them again from their originals. `APNS_KEY` is the only sealed setting today.
+
+### Waking the session that waits
+
+A cloud agent's container is stopped minutes after its turn ends, so nothing it left running notices an approval. Its
+platform's GitHub subscription does reach it: a comment on a pull request the session subscribed to starts it again
+within seconds. With `WAKE_PR` = `owner/repo#number`, the issuer comments there whenever a grant, capability or deploy
+request is approved or rejected.
+
+1. Keep one pull request open in a private repository of its own (nothing else in it), and set `WAKE_PR` to it.
+2. An owner opens `{base}/wake`, signs with a passkey, and clicks "Create GitHub App" and "Install" on GitHub (only
+   that repository). The app's private key goes from GitHub to this Worker, which stores it sealed to its configuration
+   key ("Sealed settings" above); nobody handles it. The app may write issues, which covers comments on a pull request.
+3. A session that asks for something subscribes to that pull request and ends its turn.
+
+The comment names the request's id and nothing else: no outcome, no environment, no check code. It is a hint to ask
+the issuer, never an approval, so a forged one costs a session one look. Several waiting sessions share the pull
+request and are all woken; those whose request it is not go back to waiting. A comment that fails is logged
+(`issuer: wake …`) and changes nothing about the decision, so a session should still look now and then. Requests to the
+provisioner are not noted yet. GitHub caps the comments of one pull request at 2,500: open a new one before that and change `WAKE_PR`.
 
 ## CI: GitHub Actions OIDC
 
