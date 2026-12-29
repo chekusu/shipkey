@@ -410,7 +410,8 @@ export class Issuer {
   // the asker declares (spend) can only raise it.
   private needs(row: GrantRow, caps: string[] = []): "member" | "owner" {
     const red = (name: string) => !["green", "yellow"].includes(this.capabilityView(name).tier ?? "red");
-    if (row.profile.startsWith(CAP_PREFIX)) return row.spend || red(row.profile.slice(CAP_PREFIX.length)) ? "owner" : "member";
+    if (row.spend) return "owner";
+    if (row.profile.startsWith(CAP_PREFIX)) return red(row.profile.slice(CAP_PREFIX.length)) ? "owner" : "member";
     return !(this.config.memberProfiles ?? []).includes(row.profile) || caps.some(red) ? "owner" : "member";
   }
 
@@ -679,9 +680,9 @@ export class Issuer {
     const asker = enrolled?.person ?? envPerson;
     const gone = roleOf(this.config.approvers, asker) === null;
     const person = gone ? null : asker;
-    // A member's capability request that declares spending is an owner's to decide (needs()): what the member approved
-    // before does not answer it.
-    const ownerDecides = capName !== null && spend !== null && this.isMember(person);
+    // A member's request that declares spending is an owner's to decide (needs()): what was approved before does not
+    // answer it.
+    const ownerDecides = spend !== null && this.isMember(person);
 
     // Approved by itself (the two cases below) only while the environment holds fewer live grants than its limit: a
     // loop, or a stolen credential, cannot mint without end. The count is part of each statement, so requests sent at
@@ -723,7 +724,7 @@ export class Issuer {
       await tooManyLive();
     }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
-    if (keyEnv && capName === null && !gone) {
+    if (keyEnv && capName === null && !gone && !ownerDecides) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -735,7 +736,7 @@ export class Issuer {
     }
     // An agent with a workload authorization grant: like the environment key, inside the approved window, same
     // manifest. Its platform vouches for who it is; the owner's approval of that environment is what grants.
-    if (wagEnv && capName === null && !gone) {
+    if (wagEnv && capName === null && !gone && !ownerDecides) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile, account)
@@ -1411,12 +1412,13 @@ export class Issuer {
       ).bind(row.env, keyHash, renewUntil, row.manifest_hash, by, now, row.profile, agents, row.id, now),
       // Other containers of the same environment that asked with the same environment key for the same manifest (each
       // new container asks once when the manifest changes) are approved with it: each would be approved by itself the
-      // moment it asked again. Only when the key stays the one they presented.
+      // moment it asked again. Only when the key stays the one they presented, and not a member's that declares
+      // spending: that one is an owner's to decide by itself (create()).
       this.db.prepare(
         `UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, renewed_from = ?
-         WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND profile = ? AND id != ? AND ? = 1
+         WHERE env = ? AND status = 'pending' AND anonymous = 0 AND env_key = 'presented' AND manifest_hash = ? AND profile = ? AND id != ? AND ? = 1 AND (spend IS NULL OR ? = 0)
            AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)`
-      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.profile, row.id, envKey ? 0 : 1, row.id, now),
+      ).bind(by, now, renewUntil, `with:${row.id}`, row.env, row.manifest_hash, row.profile, row.id, envKey ? 0 : 1, this.isMember(person) ? 1 : 0, row.id, now),
       // The ticked standing capabilities: the environment holds exactly these from now on, each for its own window.
       ...(choice ? this.chosen(row, choice.caps, by, now) : [])
     ]);

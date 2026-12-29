@@ -245,7 +245,7 @@ keep the rest for yourself, name whose each passkey is and give the colleagues t
 |---|---|
 | Renewals inside an approved window | nobody, as before |
 | `green` and `yellow` capabilities, and a grant with a profile in `MEMBER_PROFILES` | the member |
-| `red` capabilities (asked for, or ticked on a grant), a capability request that declares a `spend`, any other profile | the member confirms, an owner approves |
+| `red` capabilities (asked for, or ticked on a grant), any request that declares a `spend`, any other profile | the member confirms, an owner approves |
 | Deploys, and everything at the provisioner | an owner |
 
 - **Confirming** (`POST /grants/<id>/confirm`) is a passkey signature over the same request. It gives nothing: it says
@@ -257,6 +257,8 @@ keep the rest for yourself, name whose each passkey is and give the colleagues t
   cannot be told apart.
 - A member sees, rejects and revokes only their own environments, and pairs and removes only their own phones. Mail goes
   to `NOTIFY_TO`, once an owner is needed; a member is told by push.
+- A member's `/app/inbox` also has `decided`: how their requests of the last 14 days ended (`approved`, `rejected` or
+  `lapsed`), by whom and when.
 - A new environment's key is shown to whoever approves it. Let members enrol with a profile of `MEMBER_PROFILES`, so they
   approve and see it themselves; when an owner approves the first request, the owner has to hand the key over.
 - **Removing somebody**: take their entries out of `APPROVERS`. Their phones stop working at once, their environments
