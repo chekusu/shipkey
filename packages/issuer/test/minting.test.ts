@@ -822,6 +822,31 @@ describe("capabilities", () => {
     expect(renew.data.status).toBe("pending");
   });
 
+  test("a grant's token gets a standing capability once at a time; the capability's own token renews it once", async () => {
+    manifest = withCaps({ ...SEND, tokenHours: 1 });
+    const { asked: first, envKey } = await approved("dev-env");
+    const grantToken = (await collect(first)).data.token as string;
+    await approve(await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey }));
+    calls.length = 0;
+    const withToken = await askCap("dev-env", "email-send", { "x-cloud-grant-token": grantToken });
+    expect(withToken.data.status).toBe("approved");
+    // The same token again while that one is live: refused, and the owner hears of it.
+    const twice = await askCap("dev-env", "email-send", { "x-cloud-grant-token": grantToken });
+    expect(twice.status).toBe(409);
+    expect(twice.data.error).toBe("capability_already_given");
+    expect(mails().length).toBe(1);
+    const capToken = (await collect(withToken)).data.token as string;
+    expect((await askCap("dev-env", "email-send", { "x-cloud-grant-token": grantToken })).status).toBe(409);
+    // The capability's own token renews it once, like any grant, and gets no other capability by itself.
+    expect((await askCap("dev-env", "email-send", { "x-cloud-grant-token": capToken })).data.status).toBe("approved");
+    expect((await askCap("dev-env", "email-send", { "x-cloud-grant-token": capToken })).data.error).toBe("already_renewed");
+    // The environment key asks as often as its containers need.
+    for (let i = 0; i < 3; i++) expect((await askCap("dev-env", "email-send", { "x-cloud-env-key": envKey })).data.status).toBe("approved");
+    // Once the capability's grant has expired, the environment's grant may get it again.
+    now += 2 * 3600_000;
+    expect((await askCap("dev-env", "email-send", { "x-cloud-grant-token": grantToken })).data.status).toBe("approved");
+  });
+
   test("revoking the environment ends its standing capabilities", async () => {
     manifest = withCaps();
     const { asked: first, envKey } = await approved("dev-env");

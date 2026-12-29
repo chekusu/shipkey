@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { verifyGrantToken } from "../../gateway/src/token";
 import { b64urlDecode, importSigningKey } from "../src/crypto";
-import { grantCode } from "../src/grants";
+import { grantCode, originOf } from "../src/grants";
 import worker, { type Env, valueBinding } from "../src/index";
 import { manifestHash, normalizeManifest, sealSpecs } from "../src/manifest";
 import { derToRaw, verifyAssertion } from "../src/webauthn";
@@ -335,25 +335,25 @@ describe("grants", () => {
     expect(done.status).toBe(409);
   });
 
-  test("approving needs the check code; five wrong codes close the request", async () => {
+  test("approving needs the check code; wrong codes are refused and counted, and the request keeps waiting", async () => {
     const asked = await request();
-    for (let i = 0; i < 4; i++) {
-      const res = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: "AAAA-AAAA" } });
+    for (let i = 0; i < 8; i++) {
+      const res = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: i % 2 ? {} : { code: "AAAA-AAAA" } });
       expect(res.status).toBe(403);
+      expect(res.data.error).toBe("check_code_mismatch");
     }
-    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } })).status).toBe(200);
-    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: {} })).status).toBe(403);
-    const closed = await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } });
-    expect(closed.status).toBe(409);
-    expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("rejected");
+    expect((db.sqlite.query("SELECT code_failures, status FROM grants WHERE id = ?").get(asked.data.id) as any)).toEqual({ code_failures: 8, status: "pending" });
+    // The session's own code still approves it.
+    expect((await approve(asked.data.id, asked.data.code)).status).toBe(200);
+    expect((await call("GET", `/grants/${asked.data.id}`, { headers: { "x-grant-claim": asked.data.claim } })).data.status).toBe("issued");
   });
 
   test("wrong codes sent at the same moment each count", async () => {
     const asked = await request();
     const wrong = await Promise.all(Array.from({ length: 5 }, () => call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: "AAAA-AAAA" } })));
     expect(wrong.map((res) => res.status)).toEqual([403, 403, 403, 403, 403]);
-    expect((db.sqlite.query("SELECT code_failures, status FROM grants WHERE id = ?").get(asked.data.id) as any)).toEqual({ code_failures: 5, status: "rejected" });
-    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } })).status).toBe(409);
+    expect((db.sqlite.query("SELECT code_failures, status FROM grants WHERE id = ?").get(asked.data.id) as any)).toEqual({ code_failures: 5, status: "pending" });
+    expect((await call("POST", `/grants/${asked.data.id}/approve/options`, { body: { code: asked.data.code } })).status).toBe(200);
   });
 
   test("only the check code shows a request's details: reject and revoke options name nothing", async () => {
@@ -488,6 +488,26 @@ describe("grants", () => {
     expect(res.status).toBe(429);
     const elsewhere = await call("POST", "/grants", { body: { env: "env-9" }, headers: { "cf-connecting-ip": "198.51.100.1" } });
     expect(elsewhere.status).toBe(201);
+  });
+
+  test("an IPv6 /64 is one origin, however its addresses are written", async () => {
+    expect(originOf("203.0.113.7")).toBe("203.0.113.7");
+    expect(originOf("::ffff:203.0.113.7")).toBe("203.0.113.7");
+    expect(originOf("2001:db8:12:3400::1")).toBe("2001:db8:12:3400::/64");
+    expect(originOf("2001:0DB8:0012:3400:ffff:ffff:ffff:ffff")).toBe("2001:db8:12:3400::/64");
+    expect(originOf("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(originOf("::1")).toBe("0:0:0:0::/64");
+    expect(originOf("not:an:address")).toBe("not:an:address");
+    expect(originOf("fd7a:115c:a1e0::1234:5678")).toBe("fd7a:115c:a1e0::1234:5678");
+    expect(originOf("tag:ci,tag:dev on build-1")).toBe("tag:ci,tag:dev on build-1");
+    expect(originOf("2001:db8:1:2:3:4:5")).toBe("2001:db8:1:2:3:4:5");
+    expect(originOf("")).toBe("");
+    const from = (i: number, ip: string) => call("POST", "/grants", { body: { env: `v6-${i}` }, headers: { "cf-connecting-ip": ip } });
+    for (let i = 0; i < 5; i++) expect((await from(i, `2001:db8:12:3400::${i + 1}`)).status).toBe(201);
+    expect((await from(6, "2001:db8:12:3400:aaaa:bbbb:cccc:dddd")).status).toBe(429);
+    expect((await from(7, "2001:db8:12:3401::1")).status).toBe(201);
+    // The address itself is what the owner reads.
+    expect((db.sqlite.query("SELECT requested_from, origin FROM grants WHERE env = 'v6-0'").get() as any)).toEqual({ requested_from: "2001:db8:12:3400::1", origin: "2001:db8:12:3400::/64" });
   });
 
   test("the register page creates a passkey for the configured relying party", async () => {

@@ -19,8 +19,9 @@ environment                         issuer                                owner 
 ```
 
 - **Check code.** The requester prints an 8-character code (and a link that carries it); the approval page never lists
-  it, so approving means opening the code your own session shows. Five wrong codes close the request. Only a request
-  that proves its environment (environment key, grant token) gets it mailed.
+  it, so approving means opening the code your own session shows. A wrong code is refused and counted; it never
+  closes the request (a grant id is no secret), and guessing is throttled per client. Only a request that proves its
+  environment (environment key, grant token) gets it mailed.
 - **Passkey.** The challenge an approver signs is a hash of the action, the grant, its environment, the manifest's
   hash and a one-time nonce, so a signature cannot approve another request or another manifest, and is good once.
 - **Renewal.** Inside the approved window and while the manifest is unchanged, a request carrying the current grant's
@@ -36,7 +37,9 @@ environment                         issuer                                owner 
   per environment. Every new container of an environment asks once when the manifest changes: the owner is mailed
   once per environment, and approving one request approves the others that came with the same environment key.
 - **Strangers.** A request with neither is anonymous: it gets a free environment name, waits in its own, smaller
-  queue (per client IP and per hour) and lapses after 30 minutes.
+  queue (per client address, an IPv6 /64 counting as one, and per hour) and lapses after 30 minutes. The queue is
+  small and shared, so whoever can reach the issuer can keep it full for a while: an issuer on the open internet
+  hands new environments an enrolment code (below), or sets `ANONYMOUS_REQUESTS` to `false`.
 - **Revocation.** Revoking ends every live grant of the environment, its waiting requests and its environment key,
   and changes its per-environment seal keys.
   Grant tokens stop at once; the ids are published at `/revoked` until the grants expire (and written to the
@@ -200,6 +203,10 @@ the capability, its description and exactly what it gives. The claim carries onl
 
 - `standing`: the approval is remembered for that environment and that capability (`env_caps`) for `renewDays`; its other
   containers get it by themselves while the capability's manifest is unchanged.
+  The environment key (or an agent's workload authorization grant) asks as often as its containers need. A grant
+  token proves less: the environment's own grant gets each standing capability once while that one is live, and the
+  capability's grant renews once with its own token; a second ask answers `409 capability_already_given` (or
+  `already_renewed`) and is reported to the owner, like a second renewal.
 - `once` (default): only this request, collected within 30 minutes, never renewed.
 
 Approving a capability never touches the environment key, and changing or adding one capability never makes an
@@ -492,6 +499,11 @@ agent (its platform)                         issuer                             
   which agent asks. Each agent is an environment of its own, approved, renewed, given capabilities and revoked like
   any other. A fresh grant renews it inside the approved window the way the environment key does (no key is handed
   out for it); after the window, a manifest change or a revocation, it waits for the owner again.
+- **An agent's name is the agent's.** Names that start with `wag-` are reserved: a request without a workload
+  authorization grant that asks for one answers `400 env_name_reserved`, with or without `WAG_ISSUERS`. An agent is
+  only ever answered from an environment approved for an agent. If an environment of its name was approved another
+  way (by an issuer from before the names were reserved), the agent answers `409 env_not_agents` and the owner is
+  told: revoke that environment on the approval page, and the agent asks again as a new one.
 - **Where the access token works.** `Authorization: Bearer skwa1.…` (or `x-cloud-wag-token`) on the API (`/grants`,
   `/grants/<id>/…`) when the token was asked for `resource={base}`, and on `/mcp` when it was asked for
   `resource={base}/mcp`. A grant token then goes in `x-cloud-grant-token`, since a platform's proxy may own the
