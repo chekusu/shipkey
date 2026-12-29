@@ -503,9 +503,10 @@ agent (its platform)                         issuer                             
   out for it); after the window, a manifest change or a revocation, it waits for the owner again.
 - **An agent's name is the agent's.** Names that start with `wag-` are reserved: a request without a workload
   authorization grant that asks for one answers `400 env_name_reserved`, with or without `WAG_ISSUERS`. An agent is
-  only ever answered from an environment approved for an agent. If an environment of its name was approved another
-  way (by an issuer from before the names were reserved), the agent answers `409 env_not_agents` and the owner is
-  told: revoke that environment on the approval page, and the agent asks again as a new one.
+  only ever answered from an environment approved for an agent. An environment of such a name that was approved
+  another way (by an issuer from before the names were reserved) gets nothing more, neither for the agent nor for its
+  own key or tokens (`409 env_not_agents`), and the owner is told: revoke it on the approval page, and the agent asks
+  again as a new one. [UPGRADING.md](UPGRADING.md) says how to find them.
 - **Where the access token works.** `Authorization: Bearer skwa1.…` (or `x-cloud-wag-token`) on the API (`/grants`,
   `/grants/<id>/…`) when the token was asked for `resource={base}`, and on `/mcp` when it was asked for
   `resource={base}/mcp`. A grant token then goes in `x-cloud-grant-token`, since a platform's proxy may own the

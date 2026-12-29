@@ -303,17 +303,27 @@ describe("an agent's identity", () => {
     expect(refused.status).toBe(409);
     expect(refused.data.error).toBe("env_not_agents");
     expect((db.sqlite.query("SELECT COUNT(*) AS n FROM grants").get() as any).n).toBe(0);
-    // A request of that environment still waiting cannot be approved under the name either.
+    // Its key gets nothing more either.
     const old = await call("POST", "/cloud/grants", { body: { env: envName }, headers: { "x-cloud-env-key": "cek_old" } });
-    expect(old.data).toMatchObject({ status: "approved", env: envName });
-    db.sqlite.query("UPDATE grants SET status = 'pending', approved_by = NULL, approved_at = NULL, renew_until = NULL, renewed_from = NULL WHERE id = ?").run(old.data.id);
-    const options = await call("POST", `/cloud/grants/${old.data.id}/approve/options`, { body: { code: old.data.code } });
-    const stays = await call("POST", `/cloud/grants/${old.data.id}/approve`, { body: { code: old.data.code, credential: await approver.sign(options.data.publicKey.challenge) } });
+    expect(old.status).toBe(409);
+    expect(old.data.error).toBe("env_not_agents");
+    // Nor does a live grant token of it, and a request of it still waiting cannot be approved under the name.
+    const row = (id: string, status: string, tokenHash: string | null) => db.sqlite.query(
+      "INSERT INTO grants (id, env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, token_hash, expires_at, renew_until) VALUES (?, ?, '', ?, 0, ?, ?, 'ABCD-EFGH', '', ?, 'presented', '', ?, ?, ?)"
+    ).run(id, envName, status, hash, `claim-${id}`, Date.now(), tokenHash, Date.now() + 3_600_000, Date.now() + 86_400_000);
+    row("cg-00000000000000000001", "issued", await sha256b64("cg_old"));
+    row("cg-00000000000000000002", "pending", null);
+    const byToken = await call("POST", "/cloud/grants", { body: { env: envName }, headers: { "x-cloud-grant-token": "cg_old" } });
+    expect(byToken.data.error).toBe("env_not_agents");
+    const waiting = { data: { id: "cg-00000000000000000002", code: "ABCD-EFGH" } };
+    const options = await call("POST", `/cloud/grants/${waiting.data.id}/approve/options`, { body: { code: waiting.data.code } });
+    const stays = await call("POST", `/cloud/grants/${waiting.data.id}/approve`, { body: { code: waiting.data.code, credential: await approver.sign(options.data.publicKey.challenge) } });
     expect(stays.status).toBe(409);
     expect(stays.data.error).toBe("env_not_agents");
+    const old2 = waiting;
     // Revoked by its owner, the name is free, and the agent asks as a new environment that is its own.
-    const revokeOptions = await call("POST", `/cloud/grants/${old.data.id}/revoke/options`, { body: {} });
-    expect((await call("POST", `/cloud/grants/${old.data.id}/revoke`, { body: { credential: await approver.sign(revokeOptions.data.publicKey.challenge) } })).status).toBe(200);
+    const revokeOptions = await call("POST", `/cloud/grants/${old2.data.id}/revoke/options`, { body: {} });
+    expect((await call("POST", `/cloud/grants/${old2.data.id}/revoke`, { body: { credential: await approver.sign(revokeOptions.data.publicKey.challenge) } })).status).toBe(200);
     const asked = await ask();
     expect(asked.data).toMatchObject({ status: "pending", env: envName });
     expect((await approve(asked.data.id, asked.data.code)).status).toBe(200);
