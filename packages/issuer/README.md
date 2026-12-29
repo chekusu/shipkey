@@ -85,7 +85,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 |---|---|
 | `DB` | D1 database; apply `migrations/` with `wrangler d1 migrations apply`. |
 | `GRANT_MANIFEST` | What every grant gives (below). |
-| `APPROVERS` | `[{"id", "name", "publicKey"}]`: credential id and SPKI public key (base64url) from `/register`. ES256 and Ed25519. |
+| `APPROVERS` | `[{"id", "name", "publicKey"}]`: credential id and SPKI public key (base64url) from `/register`. ES256 and Ed25519. Optional `"person"` and `"role"` ("Several people" below). |
+| `MEMBER_PROFILES` | Optional: the manifest profiles a member may approve for their own environments ("Several people" below). Default none. |
 | `RP_ID`, `RP_ORIGIN` | The passkeys' relying party, and the approval page's origin (default `https://<RP_ID>`). |
 | `ISSUER_URL` | `iss` of the JWTs. |
 | `GRANT_SIGNING_KEY` | Secret: Ed25519 private key, PKCS#8 (PEM or base64). Signs gateway tokens, and everything else unless the next two are set. |
@@ -218,6 +219,47 @@ part of the hash: rewording them, or rating a capability, asks nobody again.
 A `green` standing capability is kept by use: each time the environment uses it (its own grant is collected, or the
 environment's grant that carries it), its window moves to a full `renewDays` from then, up to 90 days after the approval
 that gave it. Yellow and red capabilities keep the window they were approved with.
+
+#### Several people
+
+Without more, every entry in `APPROVERS` may approve everything. To let colleagues answer for their own environments and
+keep the rest for yourself, name whose each passkey is and give the colleagues the role `member`:
+
+```json
+"APPROVERS": [
+  { "id": "…", "name": "Ann", "publicKey": "…", "person": "ann" },
+  { "id": "…", "name": "Ben's phone", "publicKey": "…", "person": "ben", "role": "member" },
+  { "id": "…", "name": "Ben's laptop", "publicKey": "…", "person": "ben", "role": "member" }
+],
+"MEMBER_PROFILES": ["member"]
+```
+
+| Request of a member's environment | Who approves |
+|---|---|
+| Renewals inside an approved window | nobody, as before |
+| `green` and `yellow` capabilities, and a grant with a profile in `MEMBER_PROFILES` | the member |
+| `red` capabilities (asked for, or ticked on a grant), a capability request that declares a `spend`, any other profile | the member confirms, an owner approves |
+| Deploys, and everything at the provisioner | an owner |
+
+- **Confirming** (`POST /grants/<id>/confirm`) is a passkey signature over the same request. It gives nothing: it says
+  the request is the member's and wanted, and only then are the owners told. An owner may approve without waiting for it.
+  After it the agent can no longer change its reason.
+- **Whose an environment is** follows from a signature: the member who made its enrolment code, or who first confirmed or
+  approved its request with the check code. The `account` an agent sends is a label and decides nothing. Environments from
+  before belong to the owners. Each person needs environments (and environment keys) of their own: people who share one
+  cannot be told apart.
+- A member sees, rejects and revokes only their own environments, and pairs and removes only their own phones. Mail goes
+  to `NOTIFY_TO`, once an owner is needed; a member is told by push.
+- A new environment's key is shown to whoever approves it. Let members enrol with a profile of `MEMBER_PROFILES`, so they
+  approve and see it themselves; when an owner approves the first request, the owner has to hand the key over.
+- **Removing somebody**: take their entries out of `APPROVERS`. Their phones stop working at once, their environments
+  renew nothing any more, and the next scheduled run revokes them. Renaming a `person` does the same.
+- The list is configuration on purpose: whoever can write the database must not be able to add an approver. A role that
+  is neither `owner` nor `member`, or a list without an owner, is refused.
+- The shared `seal` keys and buckets of the base manifest reach every environment that gets it. Give members a profile
+  without what only the owners' environments should open.
+- The provisioner has its own `APPROVERS`; only the owners in it count. Give an owner the same `person` in both, or
+  their phone is not recognised there.
 
 #### Weekly digest
 

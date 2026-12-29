@@ -56,6 +56,8 @@ export function approvalLink(approveUrl: string, code: string): string {
 }
 
 export const ENROLLED_REASON = "it came with an enrolment code you made";
+// Followed by the member's name (people.ts).
+export const CONFIRMED_REASON = "it needs an owner; confirmed by ";
 
 const REASONS_ZH: Record<string, string> = {
   "its approval window is over or the manifest changed": "批准的有效期过了，或者授予的权限变了",
@@ -67,7 +69,7 @@ export function noticeMessage(notice: Notice, approveUrl: string | null, locale:
   const link = approveUrl ? approvalLink(approveUrl, notice.code) : null;
   const zh = locale === "zh";
   const capReason = /^it asks for the capability (.+)$/.exec(notice.reason);
-  const reason = zh ? REASONS_ZH[notice.reason] ?? (capReason ? `它申请能力 ${capReason[1]}` : notice.reason) : notice.reason;
+  const reason = zh ? REASONS_ZH[notice.reason] ?? (capReason ? `它申请能力 ${capReason[1]}` : notice.reason.startsWith(CONFIRMED_REASON) ? `需要负责人批准，${notice.reason.slice(CONFIRMED_REASON.length)} 已确认` : notice.reason) : notice.reason;
   // A new environment that came with an enrolment code was never approved before.
   const fresh = notice.reason === ENROLLED_REASON;
   const why = (notice.why ?? "").trim();

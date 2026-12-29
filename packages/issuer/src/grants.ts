@@ -31,9 +31,10 @@ import type { D1Database } from "./db";
 import { CAP_PREFIX, CAPABILITY_NAME, type CapabilityMode, type CapabilityTier, type Manifest, ManifestError, manifestHash, mergeManifests, PROFILE_NAME, ProfileError, sealSpecs } from "./manifest";
 import { type CloudflareIssuer, deleteCloudflareToken, deleteTailscaleKey, listCloudflareTokens, mintCloudflareToken, mintTailscaleKey, r2Credentials, type TailscaleIssuer } from "./minters";
 import type { PushNote } from "./devices";
-import { type Alert, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
+import { type Alert, CONFIRMED_REASON, ENROLLED_REASON, type Mailer, sendAlert, sendNotice } from "./notify";
 import { publishRevoked, type RevokedPublisher } from "./revoked-store";
 import { type PermissionItem, permissionItems } from "./permissions";
+import { membersOf, roleOf } from "./people";
 import { type Approver, AssertionError, type AssertionCredential, clientDataOf, verifyAssertion } from "./webauthn";
 import { ACCESS_PREFIX, accessToken, readAccessToken } from "./wag";
 
@@ -50,6 +51,7 @@ export interface IssuerConfig {
   capabilities?: () => string[];       // the manifest's capability names
   capability?: (name: string) => { name: string; mode: CapabilityMode; description: string; default?: boolean; effect?: string; worst?: string; tier?: CapabilityTier };   // throws like manifest()
   approvers: Approver[];
+  memberProfiles?: string[];           // manifest profiles a member may approve for their own environments (people.ts)
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
   issuer: string;                      // "iss" of the JWTs; their keys are at <issuer>/jwks.json
@@ -109,8 +111,8 @@ const GREEN_MAX_MS = 90 * DAY;
 const CAPABILITY_CLAIM_MS = 30 * 60_000;
 // The most standing capabilities one request may name, or one approval may tick.
 const MAX_CHOICES = 40;
-export type Action = "approve" | "reject" | "revoke" | "list" | "enroll";
-export const ACTIONS: Action[] = ["approve", "reject", "revoke"];
+export type Action = "approve" | "confirm" | "reject" | "revoke" | "list" | "enroll";
+export const ACTIONS: Action[] = ["approve", "confirm", "reject", "revoke"];
 // The list of grants is behind a passkey too: it names every environment. Its challenge is bound to no grant.
 const LIST = { id: "*", env: "*" };
 const ENROLL_HOURS = 24;
@@ -155,6 +157,10 @@ interface GrantRow {
   spend?: string | null;
   caps?: string | null;
   enrolled: number;
+  person?: string | null;          // whose request it is (people.ts); null: the owners', or nobody's yet
+  confirmed_by?: string | null;
+  confirmed_at?: number | null;
+  confirmed_caps?: string | null;
 }
 
 // What an agent writes about its request: plain text, control characters out, at most 500 characters.
@@ -366,6 +372,56 @@ export class Issuer {
     return choice ? { ...row, manifest_hash: `${row.manifest_hash}\ncapabilities:${choice.digest}` } : row;
   }
 
+  // ---- people (people.ts) ----
+
+  private get members(): string[] {
+    return membersOf(this.config.approvers);
+  }
+
+  private isMember(person: string | null | undefined): person is string {
+    return Boolean(person) && roleOf(this.config.approvers, person) === "member";
+  }
+
+  // Who must approve a request: "member" (its own person is enough) or "owner". The highest of everything it would
+  // give: red, spending and any profile not opened to members are the owners'. The manifest decides, not the asker; what
+  // the asker declares (spend) can only raise it.
+  private needs(row: GrantRow, caps: string[] = []): "member" | "owner" {
+    const red = (name: string) => !["green", "yellow"].includes(this.capabilityView(name).tier ?? "red");
+    if (row.profile.startsWith(CAP_PREFIX)) return row.spend || red(row.profile.slice(CAP_PREFIX.length)) ? "owner" : "member";
+    return !(this.config.memberProfiles ?? []).includes(row.profile) || caps.some(red) ? "owner" : "member";
+  }
+
+  // A stranger's request nobody has claimed: the first person to sign for it makes the environment theirs.
+  private unclaimed(row: GrantRow): boolean {
+    return Boolean(row.anonymous) && !row.enrolled && !row.person;
+  }
+
+  // Refuses what a member may not do to a request. An owner may do anything but confirm.
+  private permit(approver: Approver, action: Action, row: GrantRow, caps: string[]): void {
+    if (approver.role !== "member") {
+      if (action === "confirm") throw new HttpError(409, "confirm_not_needed", "An owner approves this request; there is nothing to confirm");
+      return;
+    }
+    if (row.person !== approver.person && !this.unclaimed(row)) throw new HttpError(403, "not_yours", "This environment is not yours; its own person or an owner decides");
+    const needs = this.needs(row, caps);
+    if (action === "approve" && needs === "owner") throw new HttpError(403, "needs_owner", "An owner has to approve this; confirm it, and it goes to them");
+    if (action === "confirm" && needs === "member") throw new HttpError(409, "confirm_not_needed", "You can approve this yourself");
+  }
+
+  private async envPerson(env: string): Promise<string | null> {
+    return (await this.db.prepare("SELECT person FROM env_owners WHERE env = ?").bind(env).first<{ person: string }>())?.person ?? null;
+  }
+
+  // Ends the environments of people who are no longer configured. Run by the schedule; until then they renew nothing
+  // (create()). Without any approver the configuration is broken rather than empty, so nothing is ended.
+  async revokeGone(): Promise<string[]> {
+    if (!this.config.approvers.length) return [];
+    const { results } = await this.db.prepare("SELECT env, person FROM env_owners").all<{ env: string; person: string }>();
+    const gone = results.filter((row) => roleOf(this.config.approvers, row.person) === null);
+    for (const row of gone) await this.revoke(row.env, `person-removed:${row.person}`);
+    return gone.map((row) => row.env);
+  }
+
   view(row: GrantRow) {
     const parts = row.parts ? JSON.parse(row.parts) : {};
     const now = this.now();
@@ -387,6 +443,11 @@ export class Issuer {
       spend: row.spend ? JSON.parse(row.spend) as Spend : null,
       requestedFrom: row.requested_from,
       createdAt: iso(row.created_at),
+      // Only where there are members: whose request it is, who must approve it (before any ticked red capability,
+      // which always makes it an owner's), and whether its member has confirmed it.
+      ...(this.members.length ? {
+        approval: { person: row.person ?? null, needs: this.needs(row), confirmedBy: row.confirmed_by ?? null, confirmedAt: iso(row.confirmed_at) }
+      } : {}),
       manifestHash: row.manifest_hash,
       renewedFrom: row.renewed_from,
       approvedBy: row.approved_by,
@@ -424,7 +485,7 @@ export class Issuer {
     await this.db.batch([
       this.db.prepare(
         `UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'timeout'
-         WHERE status = 'pending' AND ((anonymous = 1 AND enrolled = 0 AND created_at <= ?) OR ((anonymous = 0 OR enrolled = 1) AND created_at <= ?))`
+         WHERE status = 'pending' AND ((anonymous = 1 AND enrolled = 0 AND confirmed_at IS NULL AND created_at <= ?) OR ((anonymous = 0 OR enrolled = 1 OR confirmed_at IS NOT NULL) AND created_at <= ?))`
       ).bind(now, now - this.anonymousTtlMs, now - this.knownTtlMs),
       this.db.prepare(
         "UPDATE grants SET status = 'lapsed', ended_at = ?, ended_by = 'unclaimed' WHERE status = 'approved' AND renewed_from IS NOT NULL AND approved_at <= ?"
@@ -483,11 +544,11 @@ export class Issuer {
     return { env: claims.env, registration: claims.reg, nickname: claims.nick ?? null };
   }
 
-  private async takeEnrollCode(code: string, grantId: string): Promise<{ profile: string | null } | null> {
+  private async takeEnrollCode(code: string, grantId: string): Promise<{ profile: string | null; person: string | null } | null> {
     const now = this.now();
     return this.db.prepare(
-      "UPDATE enroll_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING profile"
-    ).bind(now, grantId, await sha256b64(code), now).first<{ profile: string | null }>();
+      "UPDATE enroll_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING profile, person"
+    ).bind(now, grantId, await sha256b64(code), now).first<{ profile: string | null; person: string | null }>();
   }
 
   // A name no environment holds: the requested one, else with -2, -3, ... (the agents that ask pick the names, and two
@@ -548,7 +609,7 @@ export class Issuer {
     // with the known environments (it is mailed, and the strangers' queue cannot crowd it out). The code is used up
     // by the first request that presents it; it approves nothing by itself.
     const enrollCode = anonymous ? request.headers.get("x-cloud-enroll-code") ?? "" : "";
-    let enrolled: { profile: string | null } | null = null;
+    let enrolled: { profile: string | null; person: string | null } | null = null;
     if (enrollCode) {
       enrolled = await this.takeEnrollCode(enrollCode, id);
       if (!enrolled) throw new HttpError(403, "enroll_code_invalid", "This enrolment code is unknown, used or expired; ask the owner for a new one");
@@ -574,6 +635,12 @@ export class Issuer {
     const done = async () => ({ grant: this.requesterView(await this.row(id)), claim });
     await this.lapse();
 
+    // Whose environment it is. One of a person no longer configured renews nothing by itself: an owner decides.
+    const envPerson = anonymous ? null : await this.envPerson(env);
+    const asker = enrolled?.person ?? envPerson;
+    const gone = roleOf(this.config.approvers, asker) === null;
+    const person = gone ? null : asker;
+
     // Approved by itself (the two cases below) only while the environment holds fewer live grants than its limit: a
     // loop, or a stolen credential, cannot mint without end. The count is part of each statement, so requests sent at
     // the same moment cannot all slip under it.
@@ -586,7 +653,7 @@ export class Issuer {
 
     // A standing capability this environment was approved for: approved again by itself inside its window, while the
     // capability's manifest is the approved one (a new container asks once, like for its grant).
-    if (capName !== null) {
+    if (capName !== null && !gone) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -597,7 +664,7 @@ export class Issuer {
       await tooManyLive();
     }
     // A new container of an approved environment: its key, inside the approved window, same manifest.
-    if (keyEnv && capName === null) {
+    if (keyEnv && capName === null && !gone) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -609,7 +676,7 @@ export class Issuer {
     }
     // An agent with a workload authorization grant: like the environment key, inside the approved window, same
     // manifest. Its platform vouches for who it is; the owner's approval of that environment is what grants.
-    if (wagEnv && capName === null) {
+    if (wagEnv && capName === null && !gone) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile, account)
@@ -625,7 +692,7 @@ export class Issuer {
     // A capability for this grant only ("once") is never renewed.
     // A standing capability renews only while the environment still holds it (env_caps): the owner may have unticked it
     // on the approval page, or approved the environment again without it.
-    if (tokenGrant && !anonymous && !(capName !== null && capMode === "once")) {
+    if (tokenGrant && !anonymous && !gone && !(capName !== null && capMode === "once")) {
       const { meta } = await this.db.prepare(
         `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at,
            env_key, renewed_from, approved_by, approved_at, renew_until, profile)
@@ -670,14 +737,16 @@ export class Issuer {
       throw new HttpError(429, "too_many_requests", "Too many grant requests are waiting");
     }
     await this.db.prepare(
-      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO grants (id, env, requested_env, note, status, anonymous, manifest_hash, claim_hash, code, requested_from, created_at, env_key, profile, enrolled, wanted_caps, why, account, title, spend, person)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(id, env, requested, note, anonymous ? 1 : 0, hash, claimHash, code, from, now, capName !== null ? null : keyEnv ? "presented" : wagEnv ? "wag" : null, profile, enrolled ? 1 : 0,
-      wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null).run();
+      wanted.length ? JSON.stringify(wanted) : null, why, account, title, spend ? JSON.stringify(spend) : null, person).run();
     // Only an environment approved before mails the owner; a stranger's request waits silently (its session tells the
     // owner the check code). One mail per environment while a mailed request of it still waits: approving that one
     // approves the others that came with the environment key (approve()).
-    let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : await sendNotice(this.config.mailer ?? null, {
+    // A member's request is that member's first: only their phones hear of it, and the owners once it is confirmed.
+    const member = this.isMember(person) ? person : null;
+    let notified = stranger ? "not_sent_anonymous" : (counts?.same_env_mailed ?? 0) > 0 ? "not_sent_duplicate" : member ? "off" : await sendNotice(this.config.mailer ?? null, {
       id, code, env, note, requestedFrom: from, why, account, title, spend, ...this.capabilityNotice(capName), items: this.noticeItems(profile),
       reason: capName !== null ? `it asks for the capability ${capName}${this.config.capability?.(capName).description ? ` (${this.config.capability!(capName).description})` : ""}`
         : enrolled ? ENROLLED_REASON : keyEnv || wagRow ? "its approval window is over or the manifest changed"
@@ -685,7 +754,7 @@ export class Issuer {
     }, this.config.approveUrl ?? null, this.fetchImpl);
     // Paired devices hear about exactly the requests that are mailed (devices.ts); "pushed" when only the push went out.
     if (this.config.push && !notified.startsWith("not_sent")) {
-      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: this.capabilityHeadline(capName) ?? why ?? note });
+      const pushed = await this.config.push({ kind: "grant", id, subject: env, detail: this.capabilityHeadline(capName) ?? why ?? note, ...(member ? { to: member } : {}) });
       if (pushed === "sent" && notified !== "sent") notified = "pushed";
     }
     await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, id).run();
@@ -980,6 +1049,8 @@ export class Issuer {
     const row = await this.row(id);
     if (!claim || !sameString(row.claim_hash, await sha256b64(claim))) throw new HttpError(403, "claim_invalid", "This claim does not match the grant");
     if (row.status !== "pending") throw new HttpError(409, "grant_not_pending", `This grant is already ${row.status}`);
+    // What a member confirmed is what an owner reads: the reason stays as it was then.
+    if (row.confirmed_at) throw new HttpError(409, "already_confirmed", "This request was already confirmed and waits for an owner");
     const why = whyText(body?.why);
     if (!why) throw new HttpError(400, "why_required", "Say why this environment needs the grant");
     // Only the call that gives the first reason may mail again: the conditional update decides it atomically, so two
@@ -992,7 +1063,8 @@ export class Issuer {
       const capName = row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null;
       let described: string | undefined;
       try { described = capName !== null ? this.config.capability?.(capName).description : undefined; } catch { described = undefined; }
-      let notified = await sendNotice(this.config.mailer ?? null, {
+      const member = this.isMember(row.person) ? row.person : null;
+      let notified = member ? "off" : await sendNotice(this.config.mailer ?? null, {
         id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why, account: row.account ?? null, title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) as Spend : null, again: true,
         items: this.noticeItems(row.profile),
         ...this.capabilityNotice(capName),
@@ -1000,7 +1072,7 @@ export class Issuer {
           : row.enrolled ? ENROLLED_REASON : row.env_key ? "its approval window is over or the manifest changed" : "its grant cannot be renewed without a new approval"
       }, this.config.approveUrl ?? null, this.fetchImpl);
       if (this.config.push) {
-        const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: this.capabilityHeadline(capName) ?? why });
+        const pushed = await this.config.push({ kind: "grant", id, subject: row.env, detail: this.capabilityHeadline(capName) ?? why, ...(member ? { to: member } : {}) });
         if (pushed === "sent" && notified !== "sent") notified = "pushed";
       }
       console.log(JSON.stringify({ event: "grant_explained", grant: id, env: row.env, notified }));
@@ -1124,6 +1196,8 @@ export class Issuer {
   private async choices(row: GrantRow) {
     const { held, changed } = await this.envCaps(row.env);
     const wanted: string[] = row.wanted_caps ? JSON.parse(row.wanted_caps) : [];
+    // What the member ticked when they confirmed is where the owner starts.
+    const confirmed: string[] | null = row.confirmed_caps ? JSON.parse(row.confirmed_caps) : null;
     const known = Boolean(await this.db.prepare("SELECT 1 AS k FROM env_keys WHERE env = ?").bind(row.env).first());
     return this.standingNames().map((name) => {
       const info = this.capabilityView(name);
@@ -1139,7 +1213,7 @@ export class Issuer {
         manifest,
         state,
         wanted: wanted.includes(name),
-        checked: state !== "none" || wanted.includes(name) || (!known && Boolean((info as { default?: boolean }).default))
+        checked: confirmed ? confirmed.includes(name) : state !== "none" || wanted.includes(name) || (!known && Boolean((info as { default?: boolean }).default))
       };
     });
   }
@@ -1153,7 +1227,7 @@ export class Issuer {
     const row = await this.row(id);
     if (action !== "revoke") this.pendingOnly(row);
     let choice: { caps: Record<string, string>; digest: string } | null = null;
-    if (action === "approve") {
+    if (action === "approve" || action === "confirm") {
       await this.requireCode(row, body?.code);
       if ((await manifestHash(this.manifest(row.profile), row.profile)) !== row.manifest_hash) {
         throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
@@ -1171,30 +1245,66 @@ export class Issuer {
     ]);
     // The request's details only where the check code was given: a grant id is no secret (the gateway answers with
     // it, /revoked lists it), and anyone may ask for reject and revoke options.
-    return { ...(action === "approve" ? { grant: this.view(row) } : {}), publicKey: this.assertionOptions(challenge) };
+    return { ...(action === "approve" || action === "confirm" ? { grant: this.view(row) } : {}), publicKey: this.assertionOptions(challenge) };
   }
 
   // Step 2: the signed assertion. The challenge is used up whether or not the signature verifies.
   async act(id: string, action: Action, body: { code?: unknown; credential?: AssertionCredential; capabilities?: unknown }) {
     const row = await this.row(id);
     if (action !== "revoke") this.pendingOnly(row);
-    if (action === "approve") await this.requireCode(row, body?.code);
+    const giving = action === "approve" || action === "confirm";
+    if (giving) await this.requireCode(row, body?.code);
     // The ticked capabilities are part of what was signed: another list (or a capability changed meanwhile) does not
     // verify.
-    const choice = action === "approve" ? await this.choice(row, body?.capabilities) : null;
+    const choice = giving ? await this.choice(row, body?.capabilities) : null;
     const credential = body?.credential ?? (body as AssertionCredential);
     const nonce = await this.takeChallenge(credential, action, id);
     const approver = await this.verify(credential, await actionChallenge(action, this.signed(row, choice), nonce));
     const by = `passkey:${approver.name || approver.id.slice(0, 12)}`;
+    if (action === "revoke") {
+      // By whose the environment is now: an old grant of a name says nothing about who holds the name today.
+      if (approver.role === "member" && (await this.envPerson(row.env)) !== approver.person) throw new HttpError(403, "not_yours", "This environment is not yours to revoke; an owner can");
+      return this.revoke(row.env, by);
+    }
+    // A stranger's request is found by its check code: a member who turns one away has to have it.
+    if (action === "reject" && approver.role === "member" && this.unclaimed(row)) await this.requireCode(row, body?.code);
+    this.permit(approver, action, row, choice ? Object.keys(choice.caps) : []);
+    if (action === "confirm") return this.confirm(row, by, approver.person!, choice);
     if (action === "reject") {
       await this.end(id, "pending", "rejected", by);
       return this.view(await this.row(id));
     }
-    if (action === "revoke") return this.revoke(row.env, by);
-    return this.approve(row, by, choice);
+    return this.approve(row, by, choice, row.person ?? approver.person ?? null);
   }
 
-  private async approve(row: GrantRow, by: string, choice: { caps: Record<string, string> } | null = null) {
+  // A member's signature that a request is theirs and wanted. It gives nothing: the request keeps waiting, now for an
+  // owner, who is told here and signs the same request. Signing again (another choice) replaces it and tells nobody.
+  private async confirm(row: GrantRow, by: string, person: string, choice: { caps: Record<string, string> } | null) {
+    if ((await manifestHash(this.manifest(row.profile), row.profile)) !== row.manifest_hash) {
+      throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
+    }
+    const { meta } = await this.db.prepare(
+      "UPDATE grants SET person = ?, confirmed_by = ?, confirmed_at = ?, confirmed_caps = ? WHERE id = ? AND status = 'pending' AND person IS ?"
+    ).bind(person, by, this.now(), choice ? JSON.stringify(Object.keys(choice.caps)) : null, row.id, row.person ?? null).run();
+    if (meta.changes !== 1) throw new HttpError(409, "grant_not_pending", "This grant is no longer waiting");
+    if (!row.confirmed_at) {
+      const capName = row.profile.startsWith(CAP_PREFIX) ? row.profile.slice(CAP_PREFIX.length) : null;
+      let notified = await sendNotice(this.config.mailer ?? null, {
+        id: row.id, code: row.code, env: row.env, note: row.note, requestedFrom: row.requested_from, why: row.why ?? null, account: row.account ?? null,
+        title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) as Spend : null, items: this.noticeItems(row.profile), ...this.capabilityNotice(capName),
+        reason: `${CONFIRMED_REASON}${person}`
+      }, this.config.approveUrl ?? null, this.fetchImpl);
+      if (this.config.push) {
+        const pushed = await this.config.push({ kind: "grant", id: row.id, subject: row.env, detail: this.capabilityHeadline(capName) ?? row.why ?? row.note });
+        if (pushed === "sent" && notified !== "sent") notified = "pushed";
+      }
+      await this.db.prepare("UPDATE grants SET notified = ? WHERE id = ?").bind(notified, row.id).run();
+      console.log(JSON.stringify({ event: "grant_confirmed", grant: row.id, env: row.env, by, notified }));
+    }
+    return this.view(await this.row(row.id));
+  }
+
+  private async approve(row: GrantRow, by: string, choice: { caps: Record<string, string> } | null, person: string | null) {
     const manifest = this.manifest(row.profile);
     if ((await manifestHash(manifest, row.profile)) !== row.manifest_hash) {
       throw new HttpError(409, "manifest_changed", "The grant manifest changed after this request");
@@ -1209,8 +1319,15 @@ export class Issuer {
     const envKey = (row.env_key === "presented" || row.env_key === "wag") && existing ? null : row.env_key === "wag" ? null : `cek_${randomB64(32)}`;
     const keyHash = envKey ? await sha256b64(envKey) : existing?.key_hash ?? await sha256b64(randomB64(32));
     const [updated] = await this.db.batch([
-      this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ? WHERE id = ? AND status = 'pending'")
-        .bind(by, now, renewUntil, envKey ? "issued" : row.env_key === "wag" ? "wag" : "presented", row.id),
+      this.db.prepare("UPDATE grants SET status = 'approved', approved_by = ?, approved_at = ?, renew_until = ?, env_key = ?, person = ? WHERE id = ? AND status = 'pending' AND person IS ?")
+        .bind(by, now, renewUntil, envKey ? "issued" : row.env_key === "wag" ? "wag" : "presented", person, row.id, row.person ?? null),
+      // Whose the environment is from now on (people.ts); no row is the owners'.
+      person
+        ? this.db.prepare(
+          `INSERT INTO env_owners (env, person, since) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
+           ON CONFLICT (env) DO UPDATE SET person = excluded.person, since = excluded.since WHERE person IS NOT excluded.person`
+        ).bind(row.env, person, now, row.id, now)
+        : this.db.prepare("DELETE FROM env_owners WHERE env = ? AND EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)").bind(row.env, row.id, now),
       this.db.prepare(
         `INSERT INTO env_keys (env, key_hash, renew_until, manifest_hash, approved_by, approved_at, profile)
          SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM grants WHERE id = ? AND status = 'approved' AND approved_at = ?)
@@ -1288,6 +1405,7 @@ export class Issuer {
       // before" on the approval page: they end too, so the environment starts over as a new one.
       this.db.prepare("UPDATE grants SET status = 'rejected', ended_at = ?, ended_by = ? WHERE env = ? AND status = 'pending'").bind(now, by, env),
       this.db.prepare("DELETE FROM env_keys WHERE env = ?").bind(env),
+      this.db.prepare("DELETE FROM env_owners WHERE env = ?").bind(env),
       this.db.prepare("DELETE FROM env_caps WHERE env = ?").bind(env),
       // Its own seal keys (scope "env") change: whatever held the old ones, or takes this name next, cannot derive
       // the new ones, and a grant being collected right now loses the race above before it is handed out.
@@ -1583,12 +1701,14 @@ export class Issuer {
   async list(body: { credential?: AssertionCredential }) {
     const credential = body?.credential ?? (body as AssertionCredential);
     const nonce = await this.takeChallenge(credential, "list", "*");
-    await this.verify(credential, await actionChallenge("list", { ...LIST, manifest_hash: "-" }, nonce));
+    const approver = await this.verify(credential, await actionChallenge("list", { ...LIST, manifest_hash: "-" }, nonce));
     await this.lapse();
     const now = this.now();
     const { results } = await this.db.prepare(
-      "SELECT * FROM grants WHERE created_at > ? OR (status = 'issued' AND expires_at > ?) OR status IN ('pending', 'approved') ORDER BY created_at DESC LIMIT 200"
-    ).bind(now - 30 * DAY, now).all<GrantRow>();
+      // A member sees their own environments and requests.
+      `SELECT * FROM grants WHERE (created_at > ? OR (status = 'issued' AND expires_at > ?) OR status IN ('pending', 'approved'))
+         AND (? IS NULL OR person = ? OR env IN (SELECT env FROM env_owners WHERE person = ?)) ORDER BY created_at DESC LIMIT 200`
+    ).bind(now - 30 * DAY, now, ...Array(3).fill(approver.role === "member" ? approver.person! : null)).all<GrantRow>();
     let manifest: Manifest | null = null;
     let hash: string | null = null;
     try {
@@ -1648,8 +1768,8 @@ export class Issuer {
     const code = `ce_${randomB64(24)}`;
     await this.db.batch([
       this.db.prepare("DELETE FROM enroll_codes WHERE expires_at <= ?").bind(now - 30 * DAY),
-      this.db.prepare("INSERT INTO enroll_codes (code_hash, profile, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(await sha256b64(code), profile || null, approver.name, now, now + hours * HOUR)
+      this.db.prepare("INSERT INTO enroll_codes (code_hash, profile, created_by, created_at, expires_at, person) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(await sha256b64(code), profile || null, approver.name, now, now + hours * HOUR, approver.person ?? null)
     ]);
     return { code, profile: profile || null, expiresAt: iso(now + hours * HOUR) };
   }

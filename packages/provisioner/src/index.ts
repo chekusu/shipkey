@@ -21,6 +21,7 @@ import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypt
 import type { D1Database } from "../../issuer/src/db";
 import { revokedPublisher } from "../../issuer/src/revoked-store";
 import { parseApprovers } from "../../issuer/src/webauthn";
+import { ownersOf } from "../../issuer/src/people";
 import { approvalPage } from "./page";
 import { HttpError, type Mailer, Provisioner } from "./provisioner";
 import { PoolKeeper, type PoolStoreWriter } from "./pools";
@@ -160,7 +161,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
       requesterKeys: list(env.REQUESTER_PUBLIC_KEYS),
       providers: list(env.PROVIDERS),
       protectedWorkers: list(env.PROTECTED_WORKERS),
-      approvers: parseApprovers(env.APPROVERS),
+      approvers: ownersOf(parseApprovers(env.APPROVERS)),
       maxDays: Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 730 ? maxDays : 365,
       mailer,
       appleTesters: list(env.APPLE_TESTERS)
@@ -213,7 +214,7 @@ export function vaultFor(env: Env, fetchImpl?: typeof fetch, now?: () => number)
   let approvers;
   try {
     keys = parseGatewayKeys(env.GATEWAY_KEYS);
-    approvers = parseApprovers(env.APPROVERS);
+    approvers = ownersOf(parseApprovers(env.APPROVERS));
   } catch (err) {
     console.error(`provisioner misconfigured: ${(err as Error).message}`);
     throw new HttpError(503, "misconfigured", "The provisioner is misconfigured");
@@ -243,7 +244,7 @@ export async function poolKeeperFor(env: Env, fetchImpl?: typeof fetch, now?: ()
     const providers = list(env.POOL_PROVIDERS);
     config = {
       requesterKeys: list(env.REQUESTER_PUBLIC_KEYS),
-      approvers: parseApprovers(env.APPROVERS),
+      approvers: ownersOf(parseApprovers(env.APPROVERS)),
       providers: providers.length ? providers : list(env.PROVIDERS),
       secrets: [...new Set([...parseGatewayKeys(env.GATEWAY_KEYS).map((k) => k.secret), ...list(env.POOL_SECRETS)])],
       mailer: env.NOTIFY_EMAIL_TOKEN && env.NOTIFY_FROM && env.CLOUDFLARE_ACCOUNT_ID && to.length
