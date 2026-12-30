@@ -163,7 +163,7 @@ class AppModel(
         focused = found.request.id
     }
 
-    fun link(gateway: Gateway, kind: ApprovalLink.Kind) = ApprovalLink("https://${gateway.host}", gateway.api, kind)
+    fun link(gateway: Gateway, kind: ApprovalLink.Kind) = ApprovalLink(gateway.origin, gateway.api, kind)
 
     /** The issuer's own page, in the browser: how a decision is signed where this build cannot. */
     fun browse(url: String) = Browser.open(signer.activity ?: app, url)
@@ -276,7 +276,7 @@ class AppModel(
     suspend fun pair(link: ApprovalLink, deployment: DeploymentInfo?) {
         val client = device(link.api)
         val name = deviceName
-        val credential = signer.sign(client.pairOptions(name), link.host, deployment)
+        val credential = signer.sign(client.pairOptions(name), link.origin, deployment)
         client.pair(name, credential)
         paired(link, deployment)
     }
@@ -284,7 +284,7 @@ class AppModel(
     // Decisions
 
     suspend fun sign(options: AssertionOptions, link: ApprovalLink): AssertionCredential =
-        signer.sign(options, link.host, runCatching { deployment(link.origin) }.getOrNull())
+        signer.sign(options, link.origin, runCatching { deployment(link.origin) }.getOrNull())
 
     suspend fun decide(grant: GrantRequest, decision: Decision, link: ApprovalLink, code: String): GrantRequest {
         val issuer = issuer(link)
@@ -303,10 +303,12 @@ class AppModel(
     }
 
     suspend fun decide(waiting: WaitingProductRequest, decision: Decision, gateway: Gateway) {
+        // Nothing is approved here that was not shown here: the provisioner's page shows the whole plan.
+        if (decision != Decision.REJECT && !waiting.request.isWholeHere) throw SignException.NotHere()
         val api = provisioner(gateway) ?: throw IssuerException.NotAnIssuer()
         val client = device(api)
         val options = client.productOptions(decision, waiting.code)
-        val credential = signer.sign(options, gateway.host, deployment(gateway.origin))
+        val credential = signer.sign(options, gateway.origin, deployment(gateway.origin))
         val answer = client.decideProduct(decision, waiting.code, credential)
         Record.of(waiting, answer, gateway.api, here = true)?.let(::record)
         scope.launch { refresh() }
@@ -375,10 +377,10 @@ class AppModel(
         try {
             val client = device(api)
             val known = inboxes[api]
-            var inbox = withContext(Dispatchers.IO) { client.inbox(registration(known)) }
+            var inbox = withContext(Dispatchers.IO) { client.inbox(registration(gateway, known)) }
             if (inbox.pushFcm == true && PushService.configured) {
                 if (pushToken == null) PushService.start(app)
-                else if (known == null) inbox = withContext(Dispatchers.IO) { client.inbox(registration(inbox)) }
+                else if (known == null) inbox = withContext(Dispatchers.IO) { client.inbox(registration(gateway, inbox)) }
             }
             details(gateway, inbox)
             if (gateway !in gateways) return        // disconnected while it was asked
@@ -408,8 +410,12 @@ class AppModel(
         }
     }
 
-    private fun registration(inbox: Inbox?): PushRegistration? =
-        pushToken?.takeIf { inbox?.pushFcm == true }?.let { PushRegistration(it, app.packageName) }
+    /** Only for an issuer that names this app: another one has no push for it, and refuses the whole inbox when asked. */
+    private suspend fun registration(gateway: Gateway, inbox: Inbox?): PushRegistration? {
+        val token = pushToken?.takeIf { inbox?.pushFcm == true } ?: return null
+        val named = runCatching { deployment(gateway.origin) }.getOrNull()?.androidApps.orEmpty().any { it.startsWith("${app.packageName}:") }
+        return if (named) PushRegistration(token, app.packageName) else null
+    }
 
     /** What the waiting cards show, read before they show; an issuer that takes longer than three seconds does not hold the list back. */
     private suspend fun details(gateway: Gateway, inbox: Inbox) {

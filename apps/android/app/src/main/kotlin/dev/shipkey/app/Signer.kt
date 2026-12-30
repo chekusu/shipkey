@@ -23,6 +23,7 @@ import dev.shipkey.kit.LocalAssertion
 import dev.shipkey.kit.PublicKeys
 import dev.shipkey.kit.ShipkeyJson
 import dev.shipkey.kit.sha256
+import java.net.URI
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -41,15 +42,16 @@ sealed class SignException(message: String) : Exception(message) {
 /** Asks for a signature: the only place a prompt is raised from, one at a time. */
 interface Signer {
     var activity: FragmentActivity?
-    /** Signs what the issuer at [host] asks. [deployment] is what it says about itself. */
-    suspend fun sign(options: AssertionOptions, host: String, deployment: DeploymentInfo?): AssertionCredential
+    /** Signs what the issuer at [origin] asks. [deployment] is what it says about itself. */
+    suspend fun sign(options: AssertionOptions, origin: String, deployment: DeploymentInfo?): AssertionCredential
 }
 
 class SystemSigner(private val context: Context, private val key: () -> PhoneKey?, private val demoHost: String) : Signer {
     override var activity: FragmentActivity? = null
     private val prompts = Mutex()
 
-    override suspend fun sign(options: AssertionOptions, host: String, deployment: DeploymentInfo?): AssertionCredential = prompts.withLock {
+    override suspend fun sign(options: AssertionOptions, origin: String, deployment: DeploymentInfo?): AssertionCredential = prompts.withLock {
+        val host = URI(origin).host
         val rpId = options.publicKey.rpId
         // A phone's own key signs only for the host the options came from: the system ties a passkey to its domain,
         // and nothing does that for a key the app holds, so an issuer that answered with another issuer's RP ID and
@@ -58,7 +60,7 @@ class SystemSigner(private val context: Context, private val key: () -> PhoneKey
         if (options.demo && demoHost.isNotEmpty() && host == demoHost && rpId == demoHost) return@withLock placeholder
         val own = key()?.takeIf { key -> options.publicKey.allowCredentials.any { it.id == Base64Url.encode(PublicKeys.credentialId(key.spki)) } }
         when {
-            own != null -> signWithPhoneKey(own, options, host)
+            own != null -> signWithPhoneKey(own, options, origin)
             deployment != null && identity in deployment.androidApps -> signWithPasskey(options)
             else -> throw SignException.NotHere()
         }
@@ -73,8 +75,8 @@ class SystemSigner(private val context: Context, private val key: () -> PhoneKey
 
     private fun front(): FragmentActivity = activity?.takeIf { !it.isFinishing } ?: throw SignException.Cancelled()
 
-    private suspend fun signWithPhoneKey(key: PhoneKey, options: AssertionOptions, host: String): AssertionCredential {
-        val assertion = LocalAssertion(options, "https://$host", PublicKeys.credentialId(key.spki))
+    private suspend fun signWithPhoneKey(key: PhoneKey, options: AssertionOptions, origin: String): AssertionCredential {
+        val assertion = LocalAssertion(options, origin, PublicKeys.credentialId(key.spki))
         val signature = try { key.signature() } catch (_: KeyPermanentlyInvalidatedException) { throw SignException.KeyGone() }
         val activity = front()
         val authenticators = key.authenticators
@@ -95,7 +97,7 @@ class SystemSigner(private val context: Context, private val key: () -> PhoneKey
             })
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle(activity.getString(R.string.sign_title))
-                .setSubtitle(host)
+                .setSubtitle(origin.removePrefix("https://"))
                 .setAllowedAuthenticators(authenticators)
                 .apply { if (authenticators and DEVICE_CREDENTIAL == 0) setNegativeButtonText(activity.getString(R.string.cancel)) }
                 .build()

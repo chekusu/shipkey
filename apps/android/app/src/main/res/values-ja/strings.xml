@@ -81,6 +81,7 @@
     <string name="spend_declared">申請で宣言された上限</string>
     <string name="spend_from_reason">理由から読み取った金額で、強制力はありません</string>
     <string name="paid_on_approval">承認すると支払われます</string>
+    <string name="plan_on_page">ここに表示されているのは計画の一部です。「承認」を押すと、全体を確認できるページが開きます。</string>
     <string name="hours">%1$d 時間</string>
     <string name="days">%1$d 日間</string>
     <string name="for_days">%1$d 日間自動更新</string>

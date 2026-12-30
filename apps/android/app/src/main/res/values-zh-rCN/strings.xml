@@ -81,6 +81,7 @@
     <string name="spend_declared">申请里声明的上限</string>
     <string name="spend_from_reason">从理由里读出来的，没有强制限额</string>
     <string name="paid_on_approval">批准后付款</string>
+    <string name="plan_on_page">这里只显示了计划的一部分。点「批准」会打开网页，看完整计划后再批准。</string>
     <string name="hours">%1$d 小时</string>
     <string name="days">%1$d 天</string>
     <string name="for_days">%1$d 天内自动续期</string>

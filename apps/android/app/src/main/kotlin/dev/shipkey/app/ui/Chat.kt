@@ -203,9 +203,11 @@ fun ProductPlan(request: ProductRequest) {
         request.worker?.let { Chip(listOfNotNull(it, request.secretName).joinToString(" → ")) }
         request.providers?.takeIf { it.isNotEmpty() }?.let { Chip(it.joinToString(", ")) }
         request.days?.let { Chip(stringResource(R.string.days, it)) }
+        request.audience?.let { Chip(it) }
         (request.apple?.name ?: request.apple?.bundleId)?.let { Chip("iOS · $it") }
         if (price == null) request.domain?.name?.let { Chip(listOfNotNull(it, request.domain?.total).joinToString(" · ")) }
         request.email?.name?.let { Chip("✉ $it") }
+        request.other.forEach { Chip(it) }
     }
 }
 
@@ -265,11 +267,14 @@ private fun DeployMessage(model: AppModel, gateway: Gateway, item: FeedItem.Depl
 
 @Composable
 private fun ProductMessage(model: AppModel, gateway: Gateway, item: FeedItem.Product) {
-    val decider = rememberDecider(model, item.waiting.approveUrl?.takeIf { it.startsWith("https://${gateway.host}/") })
+    val page = item.waiting.approveUrl?.takeIf { it.startsWith("${gateway.origin}/") }
+    val decider = rememberDecider(model, page)
+    val whole = item.waiting.request.isWholeHere
     Message(item.who) {
         Eyebrow(stringResource(R.string.product_request) + " · " + ago(item.at), Look.warn)
         ProductGlance(item.waiting.request)
-        Decide(decider, Decision.APPROVE, true) { decision -> decider.run(decision) { model.decide(item.waiting, decision, gateway) } }
+        if (!whole) Text(stringResource(R.string.plan_on_page), style = Look.small)
+        Decide(decider, Decision.APPROVE, whole || page != null) { decision -> decider.run(decision) { model.decide(item.waiting, decision, gateway) } }
     }
 }
 
