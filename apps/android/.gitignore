@@ -1,0 +1,12 @@
+.gradle/
+build/
+.kotlin/
+.idea/
+*.iml
+local.properties
+# What a build owns (its application id, its issuer's domain, its signing key): never committed.
+shipkey.properties
+*.jks
+*.keystore
+google-services.json
+.DS_Store

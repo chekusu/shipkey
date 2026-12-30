@@ -126,6 +126,7 @@ export interface VaultConfig {
   approvers: Approver[];
   rpId: string;
   origin: string;
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   sealRoot: string | null;        // the secret the configuration key is derived from
   keys: GatewayKey[];
   gatewayWorker: string | null;   // the one Worker a sync writes to
@@ -286,7 +287,7 @@ export class Vault {
     // The challenge must be the one for exactly this request, not merely one that was handed out.
     if (!sameString(signed, await challengeOf(action, target, hash, pending.nonce))) throw new HttpError(400, "challenge_invalid", "The request changed; ask again");
     try {
-      const approver = await verifyAssertion({ credential: credential!, challenge: signed, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
+      const approver = await verifyAssertion({ credential: credential!, challenge: signed, rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers });
       return `passkey:${approver.name ?? approver.id.slice(0, 8)}`;
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);

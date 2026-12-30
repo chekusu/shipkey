@@ -1,7 +1,7 @@
 // The two well-known documents a native app reads (src/app.ts).
 import { describe, expect, test } from "bun:test";
 import worker, { type Env } from "../src/index";
-import { sqliteD1 } from "./helpers";
+import { passkey, sqliteD1 } from "./helpers";
 
 const env = (over: Partial<Env> = {}): Env => ({
   DB: sqliteD1(),
@@ -50,13 +50,58 @@ describe("apple-app-site-association", () => {
   });
 });
 
+const CERTIFICATE = "0f".repeat(31) + "a0";
+const COLONS = CERTIFICATE.toUpperCase().match(/../g)!.join(":");
+
+describe("assetlinks.json", () => {
+  test("names no app unless the deployment lists one", async () => {
+    expect((await get("/.well-known/assetlinks.json")).status).toBe(404);
+  });
+
+  test("gives each listed build this domain's passkeys and links, however its certificate is written", async () => {
+    for (const written of [CERTIFICATE, COLONS]) {
+      const over = { ANDROID_APPS: [`com.example.shipkey:${written}`] };
+      const res = await get("/.well-known/assetlinks.json", over);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      expect(res.data).toEqual([{
+        relation: ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
+        target: { namespace: "android_app", package_name: "com.example.shipkey", sha256_cert_fingerprints: [COLONS] }
+      }]);
+      expect((await get("/.well-known/shipkey.json", over)).data.androidApps).toEqual([`com.example.shipkey:${CERTIFICATE}`]);
+    }
+  });
+
+  test("a malformed entry names nobody", async () => {
+    for (const bad of ["com.example.shipkey", `shipkey:${CERTIFICATE}`, "com.example.shipkey:0f0f", `com.example.shipkey:${CERTIFICATE}00`]) {
+      expect((await get("/.well-known/assetlinks.json", { ANDROID_APPS: [bad] })).status).toBe(503);
+    }
+  });
+
+  test("a passkey signature made in a listed build counts, and one from another app does not", async () => {
+    const approver = await passkey("ES256", "keys.test", "https://keys.test");
+    const deployment = env({ APPROVERS: [{ id: approver.id, publicKey: approver.publicKey }], ANDROID_APPS: [`com.example.shipkey:${CERTIFICATE}`] });
+    const post = async (path: string, body: unknown) => {
+      const res = await worker.fetch(new Request(`https://keys.test${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), deployment);
+      return { status: res.status, data: (await res.json()) as any };
+    };
+    const publicKey = (await passkey("ES256", "keys.test", "")).publicKey;
+    const pair = async (certificate: string) => {
+      const options = await post("/devices/pair/options", { publicKey, name: "Pixel" });
+      const origin = `android:apk-key-hash:${Buffer.from(certificate, "hex").toString("base64url")}`;
+      return post("/devices/pair", { publicKey, name: "Pixel", credential: await approver.sign(options.data.publicKey.challenge, { origin }) });
+    };
+    expect((await pair("ab".repeat(32))).data).toEqual({ error: "passkey_invalid", message: "passkey: wrong origin" });
+    expect((await pair(CERTIFICATE)).data.device.name).toBe("Pixel");
+  });
+});
+
 describe("shipkey.json", () => {
   test("says what the deployment is", async () => {
     const res = await get("/.well-known/shipkey.json", { BASE_PATH: "/keys/", APPLE_APP_IDS: ["ABCDE12345.com.example.shipkey"] });
     expect(res.status).toBe(200);
     expect(res.data).toEqual({
       version: 1, name: "Test keys", rpId: "keys.test", origin: "https://keys.test", issuer: "https://keys.test",
-      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"], provisioner: null,
+      api: "https://keys.test/keys", gatewayAudience: "gw.test", deployApprovals: false, apps: ["ABCDE12345.com.example.shipkey"], androidApps: [], provisioner: null,
       gateway: null, pushRelay: null, kind: "workers"
     });
     expect(res.headers.get("access-control-allow-origin")).toBe("*");

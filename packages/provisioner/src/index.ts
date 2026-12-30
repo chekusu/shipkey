@@ -16,6 +16,7 @@
 //   GET  {base}/pools, POST {base}/pools/changes, GET {base}/pools/changes/<id>   key pools (pools.ts); approved on the
 //                                     same page and endpoints as requests, by check code
 
+import { androidApps, androidOrigins } from "../../issuer/src/app";
 import { PAGE_CSP } from "../../issuer/src/brand";
 import { importSigningKey, jwkOf, type SigningKey } from "../../issuer/src/crypto";
 import type { D1Database } from "../../issuer/src/db";
@@ -36,6 +37,7 @@ export interface Env {
   ORIGIN?: string;                       // default https://<RP_ID>
   APPROVE_URL?: string;                  // default <origin><base>/
   APPROVERS?: unknown;
+  ANDROID_APPS?: unknown;                // the Android builds whose passkey signatures count, as the issuer's (issuer/src/app.ts)
   PROVISION_SIGNING_KEY?: string;        // secret: Ed25519 PKCS#8, this provisioner's own
   REQUESTER_PUBLIC_KEYS?: unknown;       // the issuer's gateway-token keys: who may ask
   REQUESTER_AUDIENCE?: string;
@@ -95,6 +97,16 @@ export interface Env {
 }
 
 const MAX_BODY = 64 * 1024;
+
+// The Android app signs with its own origin; a broken setting names no app.
+function appOrigins(env: Env): string[] {
+  try {
+    return androidOrigins(androidApps(list(env.ANDROID_APPS)));
+  } catch (err) {
+    console.error(`provisioner: ${(err as Error).message}`);
+    return [];
+  }
+}
 
 function list(value: unknown): string[] {
   if (Array.isArray(value)) return value.map(String).filter(Boolean);
@@ -180,6 +192,7 @@ export async function provisionerFor(env: Env, fetchImpl?: typeof fetch, now?: (
       : null,
     rpId: env.RP_ID,
     origin,
+    appOrigins: appOrigins(env),
     revoked: revokedPublisher(env.REVOCATIONS, env.REVOCATION_STORE_KEY),
     approveUrl: env.APPROVE_URL || `${origin}${base}/`,
     asc: env.ASC_KEY_ID && env.ASC_ISSUER_ID && env.ASC_PRIVATE_KEY ? { keyId: env.ASC_KEY_ID, issuerId: env.ASC_ISSUER_ID, privateKey: env.ASC_PRIVATE_KEY } : null,
@@ -225,6 +238,7 @@ export function vaultFor(env: Env, fetchImpl?: typeof fetch, now?: () => number)
     approvers,
     rpId: env.RP_ID,
     origin: (env.ORIGIN || `https://${env.RP_ID}`).replace(/\/$/, ""),
+    appOrigins: appOrigins(env),
     sealRoot: env.VAULT_SEAL_KEY || env.PROVISION_SIGNING_KEY || null,
     keys,
     gatewayWorker: env.GATEWAY_WORKER || null,
@@ -262,6 +276,7 @@ export async function poolKeeperFor(env: Env, fetchImpl?: typeof fetch, now?: ()
     requesterAudience: env.REQUESTER_AUDIENCE,
     rpId: env.RP_ID,
     origin,
+    appOrigins: appOrigins(env),
     approveUrl: env.APPROVE_URL || `${origin}${basePath(env)}/`,
     store: env.POOL_STORE && typeof env.POOL_STORE.put === "function" ? env.POOL_STORE : null,
     storeKey: env.POOL_STORE_KEY || "pools",

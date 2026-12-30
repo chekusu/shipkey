@@ -25,15 +25,16 @@
 //   GET  {base}/config-key.json                 the key secrets are sealed to for <NAME>_SEALED settings (sealed.ts)
 //   GET  {base}/pair                            the pairing page; POST {base}/devices/..., {base}/app/...: paired devices (devices.ts)
 //   GET  /.well-known/apple-app-site-association           the apps that may use this domain's passkeys and links (app.ts)
+//   GET  /.well-known/assetlinks.json                      the same for the Android apps
 //   GET  /.well-known/shipkey.json                         what this deployment is, for an app that pairs with it
 //   POST {base}/mcp                             a remote MCP server: ask, explain, wait, check; never a credential (mcp.ts)
 //   POST {base}/oauth/token                     a workload authorization grant -> an access token naming the agent (wag.ts)
 //   GET  /.well-known/oauth-authorization-server{base}, /.well-known/oauth-protected-resource{base}[/mcp]   (wag.ts)
 
-import { appleAppIds, appLinkPaths, appSiteAssociation, type DeploymentInfo } from "./app";
+import { androidApps, androidOrigins, appleAppIds, appLinkPaths, appSiteAssociation, assetLinks, type DeploymentInfo } from "./app";
 import { Ci, type CiRule, parseCiRules } from "./ci";
 import { type DeployRuleStore, mergeRules, provisionedRules } from "./provisioned";
-import { Devices } from "./devices";
+import { Devices, serviceAccount } from "./devices";
 import { DEPLOY_ACTIONS, type DeployAction, Deploys } from "./deploys";
 import { deployPage } from "./deploy-page";
 import { importSigningKey, type SigningKey } from "./crypto";
@@ -88,6 +89,9 @@ export interface Env {
   DEPLOY_APPROVE_URL?: string;             // where deploys are approved; default ISSUER_URL + /deploy
   CI_AUDIENCE?: string;                    // the OIDC token's audience; default ISSUER_URL
   APPLE_APP_IDS?: unknown;                 // "<team id>.<bundle id>" of the apps that may approve here (app.ts); default none
+  ANDROID_APPS?: unknown;                  // "<application id>:<certificate SHA-256>" of the Android builds that may approve here (app.ts); default none
+  FCM_SERVICE_ACCOUNT?: string;            // secret: a Google service account (its JSON key) that may send Firebase messages: Android pushes
+  FCM_SERVICE_ACCOUNT_SEALED?: string;     // the same sealed to this deployment (sealed.ts)
   APNS_KEY?: string;                       // secret: Apple's .p8 push key (PKCS#8 PEM); with APNS_KEY_ID, paired devices get pushes
   APNS_KEY_SEALED?: string;                // the same key sealed to this deployment (sealed.ts), instead of the secret
   APNS_KEY_ID?: string;                    // that key's id (10 characters)
@@ -227,18 +231,27 @@ function httpsUrl(value: string | undefined): string | null {
   return /^https:\/\/[^\s"<>]+$/.test(value ?? "") ? value!.replace(/\/$/, "") : null;
 }
 
+// The Android builds this deployment names; none where the setting is broken, which the well-known documents report.
+function androidOf(env: Env): string[] {
+  try { return androidApps(list(env.ANDROID_APPS)); } catch { return []; }
+}
+
 // Paired devices (devices.ts). Without a push key (APNS_KEY or APNS_KEY_SEALED, and APNS_KEY_ID) they still pair and
 // read their inbox; nothing is pushed.
 export async function devicesFor(env: Env): Promise<Devices> {
   let apps: string[] = [];
   try { apps = appleAppIds(list(env.APPLE_APP_IDS)); } catch { /* reported by the well-known documents */ }
   const pushKey = env.APNS_KEY_ID ? await secretOrSealed(env, "APNS_KEY") : null;
+  const android = androidOf(env);
   return new Devices({
     db: env.DB,
     approvers: parseApprovers(env.APPROVERS),
     rpId: env.RP_ID,
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
     apps,
+    appOrigins: androidOrigins(android),
+    androidApps: android,
+    fcm: android.length ? serviceAccount(await secretOrSealed(env, "FCM_SERVICE_ACCOUNT")) : null,
     push: pushKey && env.APNS_KEY_ID ? { key: pushKey, keyId: env.APNS_KEY_ID } : null,
     relay: httpsUrl(env.PUSH_RELAY_URL),
     capability: (name) => capabilityInfo(env.GRANT_MANIFEST, name),
@@ -256,6 +269,7 @@ export async function deploysFor(env: Env, given?: CiRule[]): Promise<Deploys> {
     approvers: ownersOf(parseApprovers(env.APPROVERS)),   // a member approves no deploy (people.ts)
     rpId: env.RP_ID,
     origin: env.RP_ORIGIN || `https://${env.RP_ID}`,
+    appOrigins: androidOrigins(androidOf(env)),
     approveUrl: env.DEPLOY_APPROVE_URL || (issuer ? `${issuer}/deploy` : undefined),
     mailer: mailerOf(env),
     push: async (note) => (await devicesFor(env)).push(note)
@@ -312,6 +326,7 @@ export async function issuerFor(env: Env): Promise<Issuer> {
     memberProfiles: list(env.MEMBER_PROFILES),
     rpId: env.RP_ID,
     origin,
+    appOrigins: androidOrigins(androidOf(env)),
     issuer: String(env.ISSUER_URL || "").replace(/\/$/, ""),
     signingKey: await signingKey(env.GRANT_SIGNING_KEY),
     jwtKey: env.JWT_SIGNING_KEY ? await signingKey(env.JWT_SIGNING_KEY) : undefined,
@@ -400,8 +415,10 @@ function decode(segment: string): string {
 function wellKnown(pathname: string, base: string, env: Env): Response {
   if (pathname.startsWith("/.well-known/oauth-")) return oauthWellKnown(pathname, base, env);
   let apps: string[];
+  let android: string[];
   let paths: string[];
   try {
+    android = androidApps(list(env.ANDROID_APPS));
     apps = appleAppIds(list(env.APPLE_APP_IDS));
     paths = appLinkPaths(base, list(env.APPLE_APP_LINK_PATHS));
   } catch (err) {
@@ -409,7 +426,7 @@ function wellKnown(pathname: string, base: string, env: Env): Response {
     console.error(`issuer: ${(err as Error).message}`);
     return json(503, { error: "app_configuration_invalid" });
   }
-  return appWellKnown(pathname, base, env, apps, paths);
+  return appWellKnown(pathname, base, env, apps, android, paths);
 }
 
 function oauthWellKnown(pathname: string, base: string, env: Env): Response {
@@ -427,10 +444,14 @@ function oauthWellKnown(pathname: string, base: string, env: Env): Response {
   return json(404, { error: "not_found" });
 }
 
-function appWellKnown(pathname: string, base: string, env: Env, apps: string[], paths: string[]): Response {
+function appWellKnown(pathname: string, base: string, env: Env, apps: string[], android: string[], paths: string[]): Response {
   if (pathname === "/.well-known/apple-app-site-association") {
     if (!apps.length) return json(404, { error: "not_found" });
     return json(200, appSiteAssociation(apps, paths), { "cache-control": "public, max-age=300" });
+  }
+  if (pathname === "/.well-known/assetlinks.json") {
+    if (!android.length) return json(404, { error: "not_found" });
+    return json(200, assetLinks(android), { "cache-control": "public, max-age=300" });
   }
   if (pathname === "/.well-known/shipkey.json") {
     const origin = env.RP_ORIGIN || `https://${env.RP_ID}`;
@@ -447,6 +468,7 @@ function appWellKnown(pathname: string, base: string, env: Env, apps: string[], 
       gatewayAudience: env.GATEWAY_AUDIENCE || null,
       deployApprovals,
       apps,
+      androidApps: android,
       provisioner: httpsUrl(env.PROVISIONER_URL),
       gateway: httpsUrl(env.GATEWAY_URL),
       pushRelay: httpsUrl(env.PUSH_RELAY_URL),

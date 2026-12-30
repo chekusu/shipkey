@@ -110,7 +110,7 @@ export async function verifyAssertion(args: {
   credential: AssertionCredential;
   challenge: string;
   rpId: string;
-  origin: string;
+  origin: string | string[];    // the page's; and those of the Android apps the deployment names (app.ts androidOrigins)
   approvers: Approver[];
 }): Promise<Approver> {
   const { credential, challenge, rpId, origin, approvers } = args;
@@ -119,7 +119,7 @@ export async function verifyAssertion(args: {
   })();
   const clientData = clientDataOf(credential);
   if (clientData.type !== "webauthn.get") fail("not an assertion");
-  if (clientData.origin !== origin) fail("wrong origin");
+  if (![origin].flat().includes(String(clientData.origin ?? ""))) fail("wrong origin");
   // The approval page is never framed (frame-ancestors 'none'), so an assertion made inside another site's frame is
   // not one its owner made on the page.
   if (clientData.crossOrigin === true) fail("made in a cross-origin frame");

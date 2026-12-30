@@ -155,7 +155,8 @@ plays a key turning in the lock.
 <a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-en.svg" alt="Download on the App Store" height="48"></a>
 
 The approval page in any browser does the same with a passkey from your password manager. The app's source is at
-[chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios).
+[chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios). An Android app is in [`apps/android`](apps/android/README.md);
+build it yourself for now.
 
 ## Works with
 
@@ -178,6 +179,7 @@ Browser Use, App Store Connect. Any SDK that takes a base URL works.
 | [`packages/issuer`](packages/issuer/README.md) | Grants, passkey approval, renewal, revocation, minted credentials |
 | [`packages/provisioner`](packages/provisioner/README.md) | Optional: gateway tokens for your own products, after one approval |
 | [`packages/demo`](packages/demo/README.md) | Optional: a demo issuer for trying the app |
+| [`apps/android`](apps/android/README.md) | The approval app for Android |
 | [`packages/core`](packages/core) | Shared code (`@shipkey/core`) |
 | [`brand/`](brand/logo/shipkey/README.md) | Logo files and usage |
 

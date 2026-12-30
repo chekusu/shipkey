@@ -54,6 +54,7 @@ export interface IssuerConfig {
   memberProfiles?: string[];           // manifest profiles a member may approve for their own environments (people.ts)
   rpId: string;
   origin: string;                      // the approval page's origin, as the browser reports it
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   issuer: string;                      // "iss" of the JWTs; their keys are at <issuer>/jwks.json
   signingKey: SigningKey | null;       // signs gateway tokens (and the JWTs, unless jwtKey is set)
   jwtKey?: SigningKey | null;          // signs the JWTs, when they have a key of their own (JWT_SIGNING_KEY)
@@ -1884,7 +1885,7 @@ export class Issuer {
 
   private async verify(credential: AssertionCredential, challenge: string): Promise<Approver> {
     try {
-      return await verifyAssertion({ credential, challenge, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
+      return await verifyAssertion({ credential, challenge, rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers });
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
       throw err;

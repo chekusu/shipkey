@@ -70,6 +70,7 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `POST /admin/list/options`, `POST /admin/list` | Every grant of the last 30 days and every live one, behind a passkey assertion. |
 | `GET /register` | A page that creates an approver passkey and shows what to add to `APPROVERS`. |
 | `GET /.well-known/apple-app-site-association` | At the domain's root: the apps in `APPLE_APP_IDS`, for passkeys (`webcredentials`) and approval links (`applinks`). `404` when none is configured. |
+| `GET /.well-known/assetlinks.json` | The same for the Android builds in `ANDROID_APPS`. `404` when none is configured. |
 | `GET /config-key.json` | The public key secrets are sealed to for `<NAME>_SEALED` settings ("Sealed settings" below). `404` without `SEAL_ROOT_KEY`. |
 | `GET /pair` | The pairing page: says how to pair the app, and pairs a device key with a passkey when the app opens it. |
 | `POST /devices/pair/options`, `POST /devices/pair` | `{"publicKey", "name"[, "credential"]}`: an approver's passkey pairs a device (its P-256 key, SPKI base64url). |
@@ -112,6 +113,8 @@ Paths are relative to `BASE_PATH` (default: the root).
 | `DEPLOY_RULES_STORE`, `DEPLOY_RULES_STORE_KEY`, `DEPLOY_RULES_KEYS`, `DEPLOY_RULES_ISSUER` | Optional: the KV binding the provisioner writes its signed Hayabuild deploy rules into, the key (default `deploy-rules`), the provisioner's public keys they must be signed with, and the Hayabuild API they take tokens from (default `https://api.haya.build`). "Provisioned deploy rules" below. |
 | `APNS_KEY` (secret) or `APNS_KEY_SEALED`, `APNS_KEY_ID` | Optional. Apple's push key (`.p8`), as a Worker secret or sealed ("Sealed settings" below), and its id: paired devices get a push where a mail is sent ("Paired devices" below). |
 | `APPLE_APP_IDS`, `APPLE_APP_LINK_PATHS` | Optional. `["<team id>.<bundle id>"]`: the native apps that may use this domain's passkeys and open its approval links ("A native app" below); more link paths, e.g. `"/provision/*"`. |
+| `ANDROID_APPS` | Optional. `["<application id>:<SHA-256 of the signing certificate>"]`: the Android builds that may use this domain's passkeys and open its approval links ("A native app" below). |
+| `FCM_SERVICE_ACCOUNT` (secret) or `FCM_SERVICE_ACCOUNT_SEALED` | Optional. The JSON key of a Google service account that may send Firebase messages: paired Android phones get a push ("Paired devices" below). |
 | `PUSH_RELAY_URL` | Optional. A [push relay](../push-relay/README.md) for devices of an app whose push key this deployment does not hold (a [node](../node/README.md) with the published app): the app hands in a relay ticket (`pushTicket` on `/app/inbox`) instead of its token, and a push carries only the ticket and the kind. |
 | `PUSH_RELAY_HOST` | Optional. A host name routed to this Worker (e.g. `push.example.com`) on which it serves the [push relay](../push-relay/README.md) with its own push key (`APNS_KEY` or `APNS_KEY_SEALED`, `APNS_KEY_ID`) for the apps in `APPLE_APP_IDS` (one team). Only the relay answers there. The ticket key is derived from `SEAL_ROOT_KEY`, so replacing that key voids the tickets and the apps register again. |
 | `GATEWAY_URL`, `DEPLOYMENT_KIND` | Optional. Named in `/.well-known/shipkey.json` (`gateway`, `kind`: `workers` or `node`) for apps and plugins. |
@@ -564,6 +567,18 @@ The issuer then serves `/.well-known/apple-app-site-association` (at the root of
 is). Naming an app lets it *ask* for an approver's passkey on a device where the approver uses it, as a page on the
 domain can; it approves nothing by itself. List only apps you built or trust as you trust the approval page.
 
+**Android** ([apps/android](../../apps/android/README.md)) differs in one thing: an assertion made in an app carries
+the app's own origin, `android:apk-key-hash:<SHA-256 of its signing certificate>`, not the domain's. The issuer takes
+it only from the builds you list, and serves them in `/.well-known/assetlinks.json`, without which Android gives the
+app no passkey of this domain:
+
+```jsonc
+"ANDROID_APPS": ["com.example.shipkey:3f0a…c2"]          // <application id>:<certificate SHA-256, hex>
+```
+
+The certificate is what names the app, so list only one whose signing key you hold: never a debug key others have. The
+provisioner takes the same setting.
+
 ### Paired devices
 
 The app pairs with the deployment so that it is told when a request waits and can list what is waiting:
@@ -587,6 +602,11 @@ bundle id. A push names the request and carries no check code; its words are loc
 (`push.grant.title`, `push.deploy.title`, …), so the phone shows them in its own language. Deploy approvals are
 sent as time sensitive. Without the key, devices still pair and read their inbox.
 
+An Android phone registers a Firebase token (`fcmToken`, and its application id as `androidApp`, on `/app/inbox`, once the answer says
+`pushFcm: true`), and `FCM_SERVICE_ACCOUNT` sends to it. Such a message holds only the kind and the request's id; the
+app reads its inbox and writes the notification itself. The service account needs one permission,
+`cloudmessaging.messages.create`. Without it the app looks at its inbox about every 15 minutes.
+
 ### Sealed settings
 
 A secret that comes from outside (Apple's push key) can be a Worker secret, or a *sealed* setting: encrypted to the
@@ -601,7 +621,7 @@ bun scripts/seal.ts https://issuer.example.com APNS_KEY < AuthKey_XXXXXXXXXX.p8
 
 The key pair (X25519) is derived from `SEAL_ROOT_KEY`; `GET /config-key.json` publishes the public half. A value is
 bound to its name, so one sealed as `APNS_KEY` opens under no other name. Replacing `SEAL_ROOT_KEY` makes sealed
-values unreadable: seal them again from their originals. `APNS_KEY` is the only sealed setting today.
+values unreadable: seal them again from their originals. `APNS_KEY` and `FCM_SERVICE_ACCOUNT` can be sealed.
 
 ## CI: GitHub Actions OIDC
 
