@@ -23,7 +23,7 @@ android {
         minSdk = 28
         targetSdk = 36
         versionCode = setting("SHIPKEY_VERSION_CODE", "1").toInt()
-        versionName = "0.1.1"
+        versionName = "1.0.0"
         // The one domain whose approval links open in this build (it has to name the app in /.well-known/assetlinks.json).
         val domain = setting("SHIPKEY_DOMAIN", "issuer.example.com")
         manifestPlaceholders["shipkeyDomain"] = domain
