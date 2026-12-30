@@ -3,10 +3,12 @@ package dev.shipkey.app
 import android.app.Application
 import android.content.Context
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -47,8 +49,10 @@ class ScreensTest {
 
     private val signer = object : Signer {
         var refuse: SignException? = null
+        val origins = mutableListOf<String>()
         override var activity: FragmentActivity? = null
-        override suspend fun sign(options: AssertionOptions, host: String, deployment: DeploymentInfo?): AssertionCredential {
+        override suspend fun sign(options: AssertionOptions, origin: String, deployment: DeploymentInfo?): AssertionCredential {
+            origins += origin
             refuse?.let { throw it }
             return AssertionCredential(byteArrayOf(1), byteArrayOf(2), byteArrayOf(3), byteArrayOf(4))
         }
@@ -128,6 +132,61 @@ class ScreensTest {
         assertEquals("https://$HOST/#${CannedIssuer.PAID}", org.robolectric.Shadows.shadowOf(app).nextStartedActivity?.dataString)
     }
 
+    @Test fun `a plan with parts the app does not show is approved on the page`() {
+        issuer.product = ""","deploy":{"repo":"https://git.example.com/acme"}"""
+        val model = start()
+        screen.onNodeWithText(words(R.string.plan_on_page)).performScrollTo().assertIsDisplayed()
+        picture("product-page")
+        screen.onAllNodesWithText(words(R.string.approve)).onLast().performScrollTo().performClick()
+        settle()
+        assertTrue(issuer.decided.isEmpty())
+        assertTrue(signer.origins.isEmpty())
+        assertTrue(model.records.isEmpty())
+        assertEquals("https://$HOST/provision/#WXYZ", org.robolectric.Shadows.shadowOf(app).nextStartedActivity?.dataString)
+    }
+
+    @Test fun `a plan that is a token alone is approved here`() {
+        issuer.product = ""
+        start()
+        screen.onAllNodesWithText(words(R.string.plan_on_page)).assertCountEquals(0)
+        screen.onAllNodesWithText(words(R.string.approve)).onLast().performScrollTo().performClick()
+        settle()
+        assertEquals(listOf("https://$HOST"), signer.origins)
+        assertEquals(listOf("product approve"), issuer.decided)
+    }
+
+    @Test fun `signs for the issuer's own port`() {
+        val model = start(paired = false)
+        model.open("https://$HOST:8443/pair")
+        settle()
+        screen.onNodeWithText(words(R.string.pair)).performClick()
+        settle()
+        assertEquals(listOf("https://$HOST:8443"), signer.origins)
+        assertEquals("https://$HOST:8443", model.link(model.gateways.single(), dev.shipkey.kit.ApprovalLink.Kind.Pair).origin)
+    }
+
+    @Test fun `registers for push only where the issuer names this app`() {
+        issuer.push = true
+        issuer.apps = "\"com.example.other:00\""
+        val model = start()
+        model.tookPushToken("a-token")
+        settle()
+        model.cameToFront()
+        settle()
+        assertTrue(issuer.inboxes.size > 1 && issuer.inboxes.none { "a-token" in it })
+    }
+
+    @Test fun `registers for push where the issuer names it`() {
+        issuer.push = true
+        issuer.apps = "\"${app.packageName}:00\""
+        val model = start()
+        model.tookPushToken("a-token")
+        settle()
+        model.cameToFront()
+        settle()
+        assertTrue(issuer.inboxes.any { "a-token" in it })
+    }
+
     @Test fun `shows a deploy`() {
         start().open("https://$HOST/deploy#ca-0123456789abcdef01234567")
         settle()
@@ -177,6 +236,12 @@ class ScreensTest {
 /** An issuer's answers, with three requests that wait. */
 class CannedIssuer : Transport {
     val decided = mutableListOf<String>()
+    val inboxes = mutableListOf<String>()
+    var push = false
+    var apps = ""
+    /** Null: no provisioner. Otherwise one product request waits, with this at the end of its JSON. */
+    var product: String? = null
+    private fun plan(status: String) = """{"id":"pr-1","status":"$status","product":"acme","worker":"acme-api","secretName":"GATEWAY_TOKEN","providers":["openai"],"days":90,"note":"The new product.","requestedBy":"claude-code-web","createdAt":"${ago(0)}"$product}"""
     private fun ago(minutes: Long) = Instant.now().minusSeconds(minutes * 60).toString()
 
     private val known = """"id":"cg-1","env":"claude-code-web","title":"Publish the docs site","why":"The docs build is ready; I need to upload it and point docs.example.com at it.",
@@ -191,12 +256,14 @@ class CannedIssuer : Transport {
         "workflow":"deploy.yml","runId":"123456","actor":"octocat","createdAt":"${ago(1)}""""
 
     override suspend fun send(url: String, body: ByteArray?, headers: Map<String, String>): HttpAnswer {
-        val path = url.removePrefix("https://keys.example.com")
+        val path = url.removePrefix("https://keys.example.com").removePrefix(":8443")
         val sent = body?.decodeToString().orEmpty()
         val action = path.substringAfterLast('/')
         return HttpAnswer(200, when {
-            path == "/.well-known/shipkey.json" -> """{"version":1,"name":"Example keys","rpId":"keys.example.com","origin":"https://keys.example.com","issuer":"https://keys.example.com","api":"https://keys.example.com","kind":"workers"}"""
-            path == "/app/inbox" -> """{"device":{"id":"dv-1"},"grants":[{$known,"code":"$KNOWN"},{$paid,"code":"$PAID","profile":"cap:spend.paid"}],"deploys":[{$deploy}]}"""
+            path == "/.well-known/shipkey.json" -> """{"version":1,"name":"Example keys","rpId":"keys.example.com","origin":"https://keys.example.com","issuer":"https://keys.example.com","api":"https://keys.example.com","kind":"workers","androidApps":[$apps]${if (product != null) ""","provisioner":"https://keys.example.com/provision"""" else ""}}"""
+            path == "/provision/app/requests" -> """{"requests":[{"code":"WXYZ","approveUrl":"https://keys.example.com/provision/#WXYZ","request":${plan("pending")}}]}"""
+            path == "/provision/actions/act" -> { decided += "product approve"; """{"request":${plan("approved")}}""" }
+            path == "/app/inbox" -> { inboxes += sent; """{"device":{"id":"dv-1"},"pushFcm":$push,"grants":[{$known,"code":"$KNOWN"},{$paid,"code":"$PAID","profile":"cap:spend.paid"}],"deploys":[{$deploy}]}""" }
             path == "/approvals/find" -> if (PAID in sent) """{$paid,"status":"pending",$paidRest}""" else """{$known,"status":"pending",$manifest}"""
             path.endsWith("/options") -> """{"publicKey":{"challenge":"AAAA","rpId":"keys.example.com"}}"""
             path == "/devices/pair" -> """{"device":{"id":"dv-1","name":"Phone"}}"""

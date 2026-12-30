@@ -82,6 +82,7 @@
     <string name="spend_declared">Limit declared with the request</string>
     <string name="spend_from_reason">Read from the reason; nothing enforces it</string>
     <string name="paid_on_approval">Paid when you approve</string>
+    <string name="plan_on_page">Only part of this plan is shown here. Approve opens the page with all of it.</string>
     <string name="hours">%1$d hours</string>
     <string name="days">%1$d days</string>
     <string name="for_days">by itself for %1$d days</string>

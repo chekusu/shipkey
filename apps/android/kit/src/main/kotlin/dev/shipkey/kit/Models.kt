@@ -3,8 +3,14 @@ package dev.shipkey.kit
 import java.time.Instant
 import java.time.OffsetDateTime
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 
 /** The issuer's answers, as packages/issuer in the shipkey repository sends them. Unknown fields are ignored, so a newer issuer still decodes. */
 val ShipkeyJson = Json {
@@ -348,6 +354,7 @@ data class ProductRequest(
     val secretName: String? = null,
     val providers: List<String>? = null,
     val days: Int? = null,
+    val audience: String? = null,
     val note: String? = null,
     val requestedBy: String? = null,
     val createdAt: String? = null,
@@ -358,7 +365,26 @@ data class ProductRequest(
     val apple: Apple? = null,
     val domain: Domain? = null,
     val email: Email? = null,
+    /** The parts of the plan this app has no words for (backend, deploy, and any a newer provisioner adds), by name. */
+    val other: List<String> = emptyList(),
 ) {
+    /**
+     * Whether the app shows everything an approval would do: only for a plan that is a token and nothing more. The other
+     * blocks are shown in short (an iOS app, a domain, email) or not at all, so those are approved on the provisioner's page.
+     */
+    val isWholeHere: Boolean get() = apple == null && domain == null && email == null && other.isEmpty()
+
+    /** Reads a request and notes which of its fields the app does not know, instead of dropping them unseen. */
+    internal object Reader : JsonTransformingSerializer<ProductRequest>(serializer()) {
+        private val known = serializer().descriptor.elementNames.toSet() - "other"
+
+        override fun transformDeserialize(element: JsonElement): JsonElement {
+            val request = element as? JsonObject ?: return element
+            val other = request.filter { (name, value) -> name !in known && value !is JsonNull }.keys
+            return JsonObject(request + ("other" to JsonArray(other.map(::JsonPrimitive))))
+        }
+    }
+
     @Serializable data class Apple(val bundleId: String? = null, val name: String? = null)
     @Serializable data class Domain(val name: String? = null, val total: String? = null, val currency: String? = null)
     @Serializable data class Email(val name: String? = null, val domain: String? = null)
@@ -377,6 +403,6 @@ data class ProductRequest(
     }
 }
 
-@Serializable data class WaitingProductRequest(val code: String, val approveUrl: String? = null, val request: ProductRequest)
+@Serializable data class WaitingProductRequest(val code: String, val approveUrl: String? = null, @Serializable(with = ProductRequest.Reader::class) val request: ProductRequest)
 @Serializable data class ProductRequests(val requests: List<WaitingProductRequest> = emptyList())
 @Serializable data class ProductRequestAnswer(val request: ProductRequest)
