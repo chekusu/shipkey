@@ -350,6 +350,7 @@ revocation whose write to the store fails answers `storePending`; the next sched
 | `BASE_PATH` | Where it is mounted (default `/provision`). |
 | `RP_ID`, `ORIGIN`, `APPROVE_URL` | The passkey relying party (share the issuer's), the page origin and the link in notices. |
 | `APPROVERS` | Passkeys that may approve: `[{id, name, publicKey}]`, as the issuer's `/register` shows them. |
+| `ANDROID_APPS` | Optional. The Android builds whose passkey signatures count, as in the issuer's setting of the same name. |
 | `REQUESTER_PUBLIC_KEYS`, `REQUESTER_AUDIENCE` | Whose gateway tokens may ask. |
 | `GATEWAY_AUDIENCE` | `aud` of product tokens (the gateway's `GRANT_AUDIENCE`). |
 | `PROVIDERS` | Gateway routes a product may be given. |

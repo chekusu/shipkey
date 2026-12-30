@@ -1,7 +1,7 @@
 // Paired devices: pairing with a passkey, the signed inbox, pushes (src/devices.ts).
 import { describe, expect, test } from "bun:test";
 import { b64urlEncode, sha256b64 } from "../src/crypto";
-import { Devices, deviceId, pushPayload } from "../src/devices";
+import { Devices, deviceId, pushPayload, serviceAccount } from "../src/devices";
 import worker, { type Env } from "../src/index";
 import { passkey, rawToDer, sqliteD1 } from "./helpers";
 
@@ -207,6 +207,46 @@ describe("pushes", () => {
     expect(calls[0].body.shipkey).toEqual({ kind: "deploy", id: "ca-000000000000000000000001" });
     expect(calls[0].body.aps["interruption-level"]).toBe("time-sensitive");
     expect(JSON.stringify(calls[0].body)).not.toContain("code");
+  });
+
+  test("go to an Android phone through Firebase, with nothing but the kind and the id", async () => {
+    const ctx = await setup();
+    const dev = await paired(ctx);
+    const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    const key = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----\n`;
+    const app = `com.example.shipkey:${"0f".repeat(32)}`;
+    const token = `fcm-token:${"Ab_-".repeat(30)}`;
+    ctx.env.ANDROID_APPS = [app];
+    expect((await dev.inbox()).data.pushFcm).toBe(false);
+    ctx.env.FCM_SERVICE_ACCOUNT = JSON.stringify({ project_id: "example-project", client_email: "push@example-project.iam.gserviceaccount.com", private_key: key });
+    expect((await dev.inbox({ fcmToken: token, androidApp: "com.example" })).data.error).toBe("app_not_named");
+    expect((await dev.inbox({ fcmToken: "short", androidApp: "com.example.shipkey" })).data.error).toBe("push_token_invalid");
+    expect((await dev.inbox({ fcmToken: token, androidApp: "com.example.shipkey" })).data).toMatchObject({ pushFcm: true, device: { push: true } });
+
+    const calls: { url: string; init: any }[] = [];
+    let known = true;
+    const devices = new Devices({
+      db: ctx.env.DB, approvers: [], rpId: "keys.test", origin: "https://keys.test", apps: [], androidApps: [app], fcm: serviceAccount(ctx.env.FCM_SERVICE_ACCOUNT),
+      fetchImpl: (async (url: any, init: any) => {
+        calls.push({ url: String(url), init });
+        if (String(url).startsWith("https://oauth2.googleapis.com/")) return Response.json({ access_token: "at-1", expires_in: 3600 });
+        return known ? Response.json({ name: "sent" }) : Response.json({ error: { status: "NOT_FOUND", details: [{ errorCode: "UNREGISTERED" }] } }, { status: 404 });
+      }) as typeof fetch
+    });
+    const note = { kind: "grant" as const, id: "cg-1", subject: "secret-laptop", detail: "a private note" };
+    expect(await devices.push(note)).toBe("sent");
+    const [head, claims, signature] = new URLSearchParams(calls[0].init.body).get("assertion")!.split(".");
+    expect(JSON.parse(Buffer.from(claims, "base64url").toString())).toMatchObject({ iss: "push@example-project.iam.gserviceaccount.com", aud: "https://oauth2.googleapis.com/token", scope: "https://www.googleapis.com/auth/firebase.messaging" });
+    expect(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pair.publicKey, Buffer.from(signature, "base64url"), new TextEncoder().encode(`${head}.${claims}`))).toBe(true);
+    expect(calls[1].url).toBe("https://fcm.googleapis.com/v1/projects/example-project/messages:send");
+    expect(calls[1].init.headers.authorization).toBe("Bearer at-1");
+    expect(JSON.parse(calls[1].init.body)).toEqual({ message: { token, data: { kind: "grant", id: "cg-1" }, android: { priority: "HIGH", ttl: "86400s", collapse_key: "grant" } } });
+
+    known = false;
+    expect(await devices.push(note)).toBe("failed");
+    expect(calls).toHaveLength(3);                    // the access token is kept
+    expect((await dev.inbox()).data.device.push).toBe(false);
   });
 
   test("a token Apple no longer knows is dropped", async () => {

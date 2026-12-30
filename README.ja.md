@@ -145,7 +145,7 @@ shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイ
 
 <a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-ja.svg" alt="App Store からダウンロード" height="48"></a>
 
-アプリがなくても、どのブラウザでも承認ページからパスワードマネージャーのパスキーで承認できます。アプリのソースは [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios) にあります。
+アプリがなくても、どのブラウザでも承認ページからパスワードマネージャーのパスキーで承認できます。アプリのソースは [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios) にあります。Android アプリは [`apps/android`](apps/android/README.md) にあり、今のところ自分でビルドします。
 
 ## 対応環境
 
@@ -167,6 +167,7 @@ shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイ
 | [`packages/issuer`](packages/issuer/README.md) | grant、パスキー承認、更新、失効、認証情報の発行 |
 | [`packages/provisioner`](packages/provisioner/README.md) | 任意：一度の承認で自分のプロダクトにゲートウェイトークンを |
 | [`packages/demo`](packages/demo/README.md) | 任意：アプリを試すためのデモ issuer |
+| [`apps/android`](apps/android/README.md) | Android 版の承認アプリ |
 | [`packages/core`](packages/core) | 共有コード（`@shipkey/core`） |
 | [`brand/`](brand/logo/shipkey/README.md) | ロゴファイルと使い方 |
 

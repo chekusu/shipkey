@@ -59,6 +59,7 @@ export interface ProvisionerConfig {
   cloudflare: { api: string; accountId: string; token: string } | null;
   rpId: string;
   origin: string;
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   approveUrl: string;
   approvers: Approver[];
   mailer: Mailer | null;
@@ -542,7 +543,7 @@ export class Provisioner {
     // The challenge must be the one for this action, target and plan, not merely one that was handed out.
     if (!sameString(signed, await actionChallenge(action, target, hash, pending.nonce))) throw new HttpError(400, "challenge_invalid", "The request changed; ask again");
     try {
-      const approver = await verifyAssertion({ credential, challenge: signed, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
+      const approver = await verifyAssertion({ credential, challenge: signed, rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers });
       return { approver: `passkey:${approver.name ?? approver.id.slice(0, 8)}`, nonce: pending.nonce };
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);

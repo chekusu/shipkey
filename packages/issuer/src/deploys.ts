@@ -64,6 +64,7 @@ export interface DeploysConfig {
   approvers: Approver[];
   rpId: string;
   origin: string;
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   approveUrl?: string;                 // the deploy approval page ({issuer}/deploy), mailed and shown to the run
   mailer?: Mailer | null;
   push?: (note: PushNote) => Promise<string>;   // tells the paired devices (devices.ts)
@@ -321,7 +322,7 @@ export class Deploys {
     let approver: Approver;
     try {
       approver = await verifyAssertion({
-        credential, challenge: await deployChallenge(action, row, pending.nonce), rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers
+        credential, challenge: await deployChallenge(action, row, pending.nonce), rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers
       });
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);

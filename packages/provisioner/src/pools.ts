@@ -38,6 +38,7 @@ export interface PoolKeeperConfig {
   approvers: Approver[];
   rpId: string;
   origin: string;
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   approveUrl: string;
   mailer: Mailer | null;
   store: PoolStoreWriter | null;      // the KV namespace the gateway reads (its POOL_STORE)
@@ -315,7 +316,7 @@ export class PoolKeeper {
     if (!pending) throw new HttpError(400, "challenge_invalid", "Ask for a new passkey challenge");
     if (!sameString(signed, await changeChallenge(action as "pool-approve", target, hash, pending.nonce))) throw new HttpError(400, "challenge_invalid", "The change changed; ask again");
     try {
-      const approver = await verifyAssertion({ credential, challenge: signed, rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers });
+      const approver = await verifyAssertion({ credential, challenge: signed, rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers });
       return `passkey:${approver.name ?? approver.id.slice(0, 8)}`;
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);

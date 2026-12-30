@@ -1,4 +1,4 @@
-// Paired devices: the approval app on the owner's phone (chekusu/shipkey-ios).
+// Paired devices: the approval app on the owner's phone (chekusu/shipkey-ios, and apps/android in this repository).
 //
 //   POST {base}/devices/pair/options     {"publicKey", "name"}: WebAuthn options whose challenge names the device's key
 //   POST {base}/devices/pair             {"publicKey", "name", "credential"}: an approver's passkey pairs the device
@@ -19,6 +19,10 @@
 // Pushes go to APNs with a provider token (APNS_KEY, APNS_KEY_ID; the team is the app id's prefix). A push names
 // the request and holds no check code and no secret; the app reads the inbox to show it.
 //
+// The Android app (apps/android) registers a Firebase token instead, and its pushes go through FCM with a Google
+// service account (FCM_SERVICE_ACCOUNT). They are data only: the kind and the request's id, and no word of what it is.
+// The app reads its inbox with its own key and writes the notification itself, so Google learns no more than that.
+//
 // A deployment that holds no push key of the app's team (a self-hosted node using the published app) sends through a
 // push relay instead (PUSH_RELAY_URL): the app registers its APNs token with the relay and hands this deployment an
 // opaque ticket in its place, and a push carries only the ticket, the kind and a hash of the request's id. The relay
@@ -34,6 +38,7 @@ const CHALLENGE_TTL_MS = 5 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
 const MAX_DEVICES = 20;
 const DAY = 86_400_000;
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DECIDED_DAYS = 14;        // how far back a member's phone hears how their requests ended
 
 export interface PushKey {
@@ -42,13 +47,33 @@ export interface PushKey {
   host?: string;    // tests
 }
 
+// What a Google service account's JSON key says, as far as sending needs it.
+export interface FcmAccount {
+  project: string;
+  email: string;
+  key: string;      // PKCS#8 PEM
+}
+
+export function serviceAccount(json: string | null): FcmAccount | null {
+  if (!json) return null;
+  try {
+    const { project_id: project, client_email: email, private_key: key } = JSON.parse(json);
+    if (/^[a-z0-9-]{1,64}$/.test(project) && typeof email === "string" && typeof key === "string") return { project, email, key };
+  } catch { /* said below */ }
+  console.error("issuer: FCM_SERVICE_ACCOUNT is not a service account's JSON key");
+  return null;
+}
+
 export interface DevicesConfig {
   db: D1Database;
   approvers: Approver[];
   rpId: string;
   origin: string;
+  appOrigins?: string[];               // the origins of the Android apps the deployment names (app.ts)
   apps: string[];                 // "<team id>.<bundle id>": the apps whose devices may register a push token
   push?: PushKey | null;
+  androidApps?: string[];         // "<application id>:<certificate SHA-256>": the Android builds that may register one
+  fcm?: FcmAccount | null;
   // A capability in the manifest's words, for what was decided; throws for one the manifest no longer has.
   capability?: (name: string) => { name: string; description?: string; effect?: string; worst?: string; tier?: string };
   relay?: string | null;          // a push relay's URL (PUSH_RELAY_URL): devices hand in a ticket instead of a token
@@ -121,6 +146,31 @@ async function providerToken(push: PushKey, team: string, now: number): Promise<
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(head));
   const token = `${head}.${b64urlEncode(signature)}`;
   providerTokens.set(cacheKey, { token, at: now });
+  return token;
+}
+
+const accessTokens = new Map<string, { token: string; until: number }>();
+
+// Google's access token for the service account: an RS256 JWT exchanged for it, kept until shortly before it ends.
+async function fcmToken(account: FcmAccount, now: number, fetchImpl: typeof fetch): Promise<string> {
+  const cached = accessTokens.get(account.email);
+  if (cached && now < cached.until) return cached.token;
+  const der = Uint8Array.from(atob(account.key.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  const key = await crypto.subtle.importKey("pkcs8", der, algorithm, false, ["sign"]);
+  const part = (value: unknown) => b64urlEncode(new TextEncoder().encode(JSON.stringify(value)));
+  const iat = Math.floor(now / 1000);
+  const head = `${part({ alg: "RS256", typ: "JWT" })}.${part({ iss: account.email, scope: "https://www.googleapis.com/auth/firebase.messaging", aud: GOOGLE_TOKEN_URL, iat, exp: iat + 3600 })}`;
+  const signature = await crypto.subtle.sign(algorithm, key, new TextEncoder().encode(head));
+  const res = await fetchImpl(GOOGLE_TOKEN_URL, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: `${head}.${b64urlEncode(signature)}` }).toString(),
+    signal: AbortSignal.timeout(10_000)
+  });
+  if (!res.ok) throw new Error(`Google's token endpoint answered ${res.status}`);
+  const { access_token: token, expires_in: seconds } = (await res.json()) as { access_token: string; expires_in: number };
+  accessTokens.set(account.email, { token, until: now + (Number(seconds) - 300) * 1000 });
   return token;
 }
 
@@ -202,7 +252,7 @@ export class Devices {
       return await verifyAssertion({
         credential,
         challenge: await deviceChallenge(action, await sha256b64(b64urlDecode(publicKey)), name, pending.nonce),
-        rpId: this.config.rpId, origin: this.config.origin, approvers: this.config.approvers
+        rpId: this.config.rpId, origin: [this.config.origin, ...(this.config.appOrigins ?? [])], approvers: this.config.approvers
       });
     } catch (err) {
       if (err instanceof AssertionError) throw new HttpError(401, "passkey_invalid", err.message);
@@ -281,11 +331,20 @@ export class Devices {
   // their check codes, and the deploy approvals. The call also keeps the device's push token current.
   // With members (people.ts): a member's phone lists that member's requests and phones, and no deploy; an owner's
   // leaves out a member's request until the member has confirmed it.
-  async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown; pushTicket?: unknown }) {
+  async inbox(device: DeviceRow, body: { pushToken?: unknown; pushEnvironment?: unknown; bundleId?: unknown; pushTicket?: unknown; fcmToken?: unknown; androidApp?: unknown }) {
     const now = this.now();
     const sets = ["last_seen_at = ?"];
     const values: unknown[] = [now];
-    if (body?.pushTicket !== undefined && this.config.relay) {
+    if (body?.fcmToken !== undefined && this.config.fcm) {
+      const token = body.fcmToken === null ? null : String(body.fcmToken);
+      if (token !== null) {
+        if (!/^[A-Za-z0-9:_-]{20,4096}$/.test(token)) throw new HttpError(400, "push_token_invalid", "The push token must be a Firebase registration token");
+        const app = String(body?.androidApp ?? "");
+        if (!(this.config.androidApps ?? []).some((item) => item.startsWith(`${app}:`))) throw new HttpError(403, "app_not_named", "This deployment does not name that app (ANDROID_APPS)");
+        sets.push("push_token = ?", "push_environment = 'fcm'", "bundle_id = ?");
+        values.push(token, app);
+      } else sets.push("push_token = NULL", "push_environment = NULL", "bundle_id = NULL");
+    } else if (body?.pushTicket !== undefined && this.config.relay) {
       const ticket = body.pushTicket === null ? null : String(body.pushTicket);
       if (ticket !== null && !/^[A-Za-z0-9._-]{20,1024}$/.test(ticket)) throw new HttpError(400, "push_ticket_invalid", "The push ticket is not one a relay hands out");
       if (ticket !== null) {
@@ -326,6 +385,7 @@ export class Devices {
       ...(membersOf(this.config.approvers).length ? { person: device.person ?? null, role: member !== null ? "member" : "owner" } : {}),
       pushConfigured: Boolean(this.config.push || this.config.relay),
       pushRelay: this.config.relay ?? null,
+      pushFcm: Boolean(this.config.fcm),
       grants: grants.results.map((row) => ({
         id: row.id, env: row.env, note: row.note, why: row.why ?? null, account: row.account ?? null, title: row.title ?? null, spend: row.spend ? JSON.parse(row.spend) : null, code: row.code, profile: row.profile || null, enrolled: Boolean(row.enrolled),
         requestedFrom: row.requested_from, createdAt: iso(row.created_at),
@@ -381,7 +441,8 @@ export class Devices {
   async push(note: PushNote): Promise<string> {
     const push = this.config.push;
     const relay = this.config.relay;
-    if (!push && !relay) return "off";
+    const fcm = this.config.fcm;
+    if (!push && !relay && !fcm) return "off";
     try {
       const all = await this.db.prepare("SELECT * FROM devices WHERE push_token IS NOT NULL").all<DeviceRow>();
       const results = all.results.filter((device) => note.to !== undefined ? device.person === note.to : roleOf(this.config.approvers, device.person) === "owner");
@@ -390,6 +451,7 @@ export class Devices {
       const payload = JSON.stringify(pushPayload(note));
       const outcomes = await Promise.all(results.map(async (device) => {
         if (device.push_environment === "relay") return relay ? this.relayPush(relay, device, note) : false;
+        if (device.push_environment === "fcm") return fcm ? this.fcmPush(fcm, device, note) : false;
         if (!push) return false;
         const app = this.config.apps.find((item) => item.slice(item.indexOf(".") + 1) === device.bundle_id);
         if (!app) return false;
@@ -423,6 +485,31 @@ export class Devices {
     } catch (err) {
       console.error(`issuer: push: ${(err as Error).message}`);
       return "failed";
+    }
+  }
+
+  // To an Android phone: the kind and the id, for the app to look up. A token Firebase no longer knows is dropped.
+  private async fcmPush(account: FcmAccount, device: DeviceRow, note: PushNote): Promise<boolean> {
+    try {
+      const res = await this.fetchImpl(`https://fcm.googleapis.com/v1/projects/${account.project}/messages:send`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${await fcmToken(account, this.now(), this.fetchImpl)}`, "content-type": "application/json" },
+        body: JSON.stringify({ message: {
+          token: device.push_token,
+          data: { kind: note.kind, id: note.id },
+          // High priority wakes a sleeping phone: each of these messages becomes a notification.
+          android: { priority: "HIGH", ttl: `${note.urgent ? 3600 : 86_400}s`, collapse_key: note.kind }
+        } }),
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (res.status === 404 && /UNREGISTERED/.test(await res.clone().text())) {
+        await this.db.prepare("UPDATE devices SET push_token = NULL, push_environment = NULL WHERE id = ? AND push_token = ?").bind(device.id, device.push_token).run();
+      }
+      if (!res.ok) console.error(`issuer: push to ${device.id}: HTTP ${res.status}`);
+      return res.ok;
+    } catch (err) {
+      console.error(`issuer: push to ${device.id}: ${(err as Error).message}`);
+      return false;
     }
   }
 

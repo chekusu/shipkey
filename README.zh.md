@@ -145,7 +145,7 @@ shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Wor
 
 <a href="https://apps.apple.com/app/id6842984376"><img src=".github/assets/app-store-zh.svg" alt="在 App Store 下载" height="48"></a>
 
-没有 App 也行：任何浏览器里的审批页都能用密码管理器里的 passkey 批准。App 源码在 [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios)。
+没有 App 也行：任何浏览器里的审批页都能用密码管理器里的 passkey 批准。App 源码在 [chekusu/shipkey-ios](https://github.com/chekusu/shipkey-ios)。安卓 App 在 [`apps/android`](apps/android/README.md)，目前需要自己构建。
 
 ## 支持的环境
 
@@ -167,6 +167,7 @@ shipkey sync cloudflare       # 把 key 送到该去的地方，比如网关 Wor
 | [`packages/issuer`](packages/issuer/README.md) | 授权、passkey 审批、续期、吊销、签发凭据 |
 | [`packages/provisioner`](packages/provisioner/README.md) | 可选：批准一次，给你自己的产品发网关令牌 |
 | [`packages/demo`](packages/demo/README.md) | 可选：用来试用 App 的演示 issuer |
+| [`apps/android`](apps/android/README.md) | 审批 App 安卓版 |
 | [`packages/core`](packages/core) | 共享代码（`@shipkey/core`） |
 | [`brand/`](brand/logo/shipkey/README.md) | Logo 文件和用法 |
 
