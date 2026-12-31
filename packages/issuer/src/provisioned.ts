@@ -4,13 +4,14 @@
 //
 // The provisioner signs the list with its own key and writes it into a KV namespace this Worker reads
 // (DEPLOY_RULES_STORE); only a list signed by a key in DEPLOY_RULES_KEYS counts. An entry names only what the
-// approval resolved (the repository, its server, the Workers' and zones' ids, whether D1 is needed): the rule around it
+// approval resolved (the repository, its server, the Workers' and zones' ids, whether D1 or Containers are needed): the rule around it
 // is fixed here, so a signed list can never ask for more. Every such rule:
 //   - takes a Hayabuild token of that repository, server, branch and check, from a push;
 //   - waits for the owner's passkey on each commit ("approval": "passkey"), on any runner, shared ones included, until
 //     the owner decides otherwise in CI_RULES;
 //   - gives a 30-minute Cloudflare token for those Workers (by id), routes and zone reads on those zones, and D1 Write
-//     (which Cloudflare gives for the whole account only) when the deploy applies migrations.
+//     (which Cloudflare gives for the whole account only) when the deploy applies migrations, and Containers and
+//     Cloudchamber Write (account-wide too) when it pushes container images.
 // A rule of CI_RULES with the same name wins.
 
 import { b64urlDecode } from "./crypto";
@@ -37,6 +38,7 @@ export interface ProvisionedEntry {
   workerId: string;
   zones: string[];
   d1: boolean;
+  containers?: boolean;
 }
 
 const enc = new TextEncoder();
@@ -86,6 +88,7 @@ export function provisionedRule(raw: unknown, issuer = "https://api.haya.build")
       cloudflare.push({ scope: "custom", permissions: ["Workers Routes Write", "Zone Read"], resources: Object.fromEntries(e.zones.map((z) => [`com.cloudflare.api.account.zone.${z}`, "*"])) });
     }
     if (e.d1 === true) cloudflare.push({ scope: "account", permissions: ["D1 Write"] });
+    if (e.containers === true) cloudflare.push({ scope: "account", permissions: ["Containers Write", "Cloudchamber Write"] });
     const [rule] = parseCiRules([{
       name: e.name, source: "hayabuild", issuer, repository: e.repository, gitServer: e.gitServer, ref: e.ref, check: e.check,
       events: ["push"], isolation: ["vm", "slot-user", "none"], minutes: 30, approval: "passkey", cloudflare

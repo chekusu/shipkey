@@ -543,6 +543,11 @@ describe("deploy rules the provisioner signed", () => {
       ]
     });
     expect(provisionedRule(entry({ d1: false, zones: [] }))!.cloudflare).toEqual([{ scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] }]);
+    expect(provisionedRule(entry({ d1: false, zones: [], containers: true }))!.cloudflare).toEqual([
+      { scope: "worker", workers: [WORKER], permissions: ["Individual Workers Editor"] },
+      { scope: "account", permissions: ["Containers Write", "Cloudchamber Write"] }
+    ]);
+    expect(provisionedRule(entry({ containers: "yes" }))!.cloudflare).toHaveLength(3);
     // Nothing else can be asked for.
     for (const bad of [{ name: "app" }, { workerId: "app" }, { zones: ["*"] }, { ref: "refs/heads/feature" }, { check: "" }, { repository: "x" }]) {
       expect(provisionedRule(entry(bad))).toBeNull();

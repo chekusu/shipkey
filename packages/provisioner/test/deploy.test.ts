@@ -155,6 +155,7 @@ describe("deploy spec", () => {
     bad({ repo: "https://github.com/chekusu/acme", secrets: ["GATEWAY_TOKEN"] });
     bad({ repo: "https://github.com/chekusu/acme", secrets: ["lower"] });
     bad({ repo: "https://github.com/chekusu/acme", d1: "yes" });
+    bad({ repo: "https://github.com/chekusu/acme", containers: "yes" });
     bad({ repo: "https://github.com/chekusu/acme", production: "a".repeat(62) });
     expect(parseDeploySpec({ repo: "https://github.com/chekusu/acme", production: "a".repeat(61), stage: null }, "acme")!.production).toHaveLength(61);
   });
@@ -167,6 +168,18 @@ describe("deploy spec", () => {
 });
 
 describe("deploy from Hayabuild", () => {
+  test("containers reach the plan, its hash, the mail and the signed rules; a plan without them is as before", async () => {
+    const plain = parseDeploySpec({ ...deploy, containers: false }, "acme")!;
+    expect("containers" in plain).toBe(false);
+    expect(deployCanonical(plain)).not.toContain("containers");
+    expect(deployCanonical(parseDeploySpec({ ...deploy, containers: true }, "acme")!)).toContain('"containers":true');
+    const asked = await call("POST", "/requests", { product: "acme", deploy: { ...deploy, containers: true } }, await asker());
+    expect(asked.data.request.deploy).toMatchObject({ containers: true });
+    expect(calls.find((c) => c.path.endsWith("/email/sending/send"))!.body.text).toContain("容器（整个账户");
+    await approve(asked.data.code);
+    expect((await storedRules()).doc.rules.map((r: any) => r.containers)).toEqual([true, true]);
+  });
+
   test("creates the Workers, adds the generated secrets, finds the zone and signs the rules into the store", async () => {
     const asked = await call("POST", "/requests", { product: "acme", providers: ["deepseek"], deploy }, await asker());
     expect(asked.status).toBe(200);

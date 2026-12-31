@@ -708,7 +708,8 @@ what the approval resolved; the rule is fixed here (`src/provisioned.ts`), so a 
   server, ref (`refs/heads/main` or `refs/heads/stage` only) and check, push only;
 - `"approval": "passkey"` on every commit, on any runner (`isolation` vm, slot-user and none);
 - a 30-minute token: Individual Workers Editor on the entry's Worker id, Workers Routes Write and Zone Read on its
-  zones, and D1 Write (account-wide: Cloudflare offers nothing narrower) when the entry says `d1`.
+  zones, D1 Write (account-wide: Cloudflare offers nothing narrower) when the entry says `d1`, and Containers Write
+  and Cloudchamber Write (account-wide too) when it says `containers`.
 
 Its name starts with `p-`; a rule of `CI_RULES` with the same name wins. The list is read at most once a minute.
 
