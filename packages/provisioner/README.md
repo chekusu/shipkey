@@ -186,7 +186,7 @@ GET  /provision/requests/<id>   -> {..., "deploy": {"state": "waiting" | "done" 
 Hayabuild source id is `forgejo`: the job token's `repository` is then `forgejo:chekusu/acme-app`). `production`
 defaults to the request's `worker`, `stage` to `<production>-stage` (`null` for none); neither may be a protected
 Worker. `zones` are the zones the Workers' routes and custom domains are on, `d1` says the deploy applies D1
-migrations, and `secrets` (up to 10 names, never the gateway token) are generated once per Worker. `databases` and
+migrations, `containers` (default false) that it pushes container images, and `secrets` (up to 10 names, never the gateway token) are generated once per Worker. `databases` and
 `buckets` (up to 4 names each) are the D1 databases and R2 buckets the Workers bind: each name is production's, and
 stage gets `<name>-stage`; naming a database sets `d1`. After the approval, before the gateway token is written and
 before the backend plan is handed to the TYO runner:
@@ -203,7 +203,7 @@ before the backend plan is handed to the TYO runner:
    `DEPLOY_RULES_STORE` under `DEPLOY_RULES_STORE_KEY` (default `deploy-rules`), in the pools' envelope:
    `{"doc": base64url(JSON {v: 1, at, rules}), "sig": Ed25519("shipkey-deploy-rules:v1." + doc)}`. An entry names the
    repository, its server, the branch and check (`refs/heads/main` + `deploy`, `refs/heads/stage` + `deploy-stage`),
-   the Worker's id, the zones' ids and `d1`. The issuer reads it (`DEPLOY_RULES_KEYS`, its README "Provisioned deploy
+   the Worker's id, the zones' ids, `d1` and `containers`. The issuer reads it (`DEPLOY_RULES_KEYS`, its README "Provisioned deploy
    rules") and makes each entry a CI rule that always waits for the owner's passkey on each commit. It is written
    again on every cron run.
 

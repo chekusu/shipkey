@@ -11,7 +11,7 @@
 //   5. signs the list of every approved deploy (the Workers' ids, the zones' ids) with this provisioner's key and
 //      writes it into DEPLOY_RULES_STORE, a KV namespace the issuer reads. The issuer turns each entry into a CI rule
 //      for a Hayabuild job token of that repository, branch and check (packages/issuer/src/provisioned.ts): a
-//      Cloudflare token for those Workers and zones (and D1, which Cloudflare grants only for the whole account),
+//      Cloudflare token for those Workers and zones (and D1 and Containers, which Cloudflare grants only for the whole account),
 //      always after the owner's passkey approves the commit.
 // Each step looks first and only adds what is missing; what waits (a zone whose domain is still registering) is tried
 // again by the cron.
@@ -28,6 +28,7 @@ export interface DeploySpec {
   stage: string | null;    // the Worker a push to stage deploys (check "deploy-stage"); null: none
   zones: string[];         // zones the Workers' routes and custom domains are on
   d1: boolean;             // the deploy applies D1 migrations: D1 Write, which Cloudflare gives for the whole account only
+  containers?: true;       // the deploy pushes container images: Containers Write, for the whole account only (absent: no)
   secrets: string[];       // secrets each Worker gets once, as a random value no one sees
   databases?: string[];    // D1 databases to create: each name for production, <name>-stage for stage (absent: none)
   buckets?: string[];      // R2 buckets to create, named the same way (absent: none)
@@ -67,6 +68,7 @@ export interface DeployRuleEntry {
   workerId: string;        // its id (script tag): what the token is limited to
   zones: string[];         // zone ids
   d1: boolean;
+  containers?: true;       // absent: no
 }
 
 export const DEPLOY_SIGNING_CONTEXT = "shipkey-deploy-rules:v1.";
@@ -107,6 +109,7 @@ export function parseDeploySpec(raw: unknown, worker: string, opts: { sources?: 
   const zones = [...new Set((Array.isArray(r.zones) ? r.zones : []).map((z) => String(z).trim().toLowerCase().replace(/\.$/, "")))].sort();
   if (zones.length > 5 || zones.some((z) => !HOST.test(z))) throw new DeploySpecError("deploy.zones: up to 5 zones (the domains the Workers' routes are on)");
   if (r.d1 !== undefined && typeof r.d1 !== "boolean") throw new DeploySpecError("deploy.d1: true or false");
+  if (r.containers !== undefined && typeof r.containers !== "boolean") throw new DeploySpecError("deploy.containers: true or false");
   const secrets = [...new Set((Array.isArray(r.secrets) ? r.secrets : []).map(String))].sort();
   if (secrets.length > 10 || secrets.some((s) => !SECRET_NAME.test(s))) throw new DeploySpecError("deploy.secrets: up to 10 secret names (A-Z, 0-9, _)");
   if (secrets.some((s) => s.endsWith("GATEWAY_TOKEN"))) throw new DeploySpecError("deploy.secrets: the gateway token is written by the plan itself, not generated");
@@ -124,14 +127,16 @@ export function parseDeploySpec(raw: unknown, worker: string, opts: { sources?: 
   const d1 = r.d1 === true || databases.length > 0;
   return {
     repo: `${gitServer}/${path}`, repository: source ? `${source}:${path}` : path, gitServer, production, stage, zones, d1, secrets,
+    ...(r.containers === true ? { containers: true as const } : {}),
     ...(databases.length ? { databases } : {}), ...(buckets.length ? { buckets } : {})
   };
 }
 
-// The form the plan hash covers. databases and buckets only when there are any, so earlier plans hash as before.
+// The form the plan hash covers. containers, databases and buckets only when there are any, so earlier plans hash as before.
 export const deployCanonical = (d: DeploySpec) =>
   JSON.stringify({
     repo: d.repo, repository: d.repository, gitServer: d.gitServer, production: d.production, stage: d.stage, zones: d.zones, d1: d.d1, secrets: d.secrets,
+    ...(d.containers ? { containers: true } : {}),
     ...(d.databases?.length ? { databases: d.databases } : {}), ...(d.buckets?.length ? { buckets: d.buckets } : {})
   });
 
@@ -311,7 +316,8 @@ export function deployEntries(request: string, product: string, spec: DeploySpec
   if (zones.length !== spec.zones.length) return [];
   return deployWorkers(spec).filter(({ worker }) => resolved.workers[worker]).map(({ worker, ref, check }) => ({
     name: `p-${worker}`, request, product, repository: spec.repository, gitServer: spec.gitServer, ref, check, worker,
-    workerId: resolved.workers[worker], zones, d1: spec.d1
+    workerId: resolved.workers[worker], zones, d1: spec.d1,
+    ...(spec.containers ? { containers: true as const } : {})
   }));
 }
 
@@ -335,6 +341,7 @@ export function deployRows(d: DeploySpec | null, zh: boolean): [string, string][
     zh ? "只这些 Worker" : "these Workers only",
     ...(d.zones.length ? [zh ? `${d.zones.join("、")} 的路由` : `routes on ${d.zones.join(", ")}`] : []),
     ...(d.d1 ? [zh ? "D1（整个账户，Cloudflare 只能这样给）" : "D1 (the whole account: Cloudflare grants it no narrower)"] : []),
+    ...(d.containers ? [zh ? "容器（整个账户，Cloudflare 只能这样给）" : "Containers (the whole account: Cloudflare grants it no narrower)"] : []),
     zh ? "每次部署都要你的 passkey 批准" : "each deploy waits for your passkey"
   ].join(zh ? "；" : "; ")]);
   const stores = deployStores(d);
