@@ -167,8 +167,8 @@ build it yourself for now.
 | Cursor Cloud Agents | [shipkey.dev/agents/cursor-cloud-agents](https://shipkey.dev/agents/cursor-cloud-agents) |
 | Gemini CLI (in CI) | [shipkey.dev/agents/gemini-cli](https://shipkey.dev/agents/gemini-cli) |
 
-Model gateway: OpenAI, Anthropic, Gemini, DeepSeek, xAI, OpenRouter, Ark, ElevenLabs, Fish Audio, fal, RunPod,
-Browser Use, App Store Connect. Any SDK that takes a base URL works.
+Model gateway: OpenAI, Anthropic, Gemini, DeepSeek, xAI, OpenRouter, TrustedRouter, Ark, ElevenLabs, Fish Audio,
+fal, RunPod, Browser Use, App Store Connect. Any SDK that takes a base URL works.
 
 ## Repository
 

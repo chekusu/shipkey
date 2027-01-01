@@ -9,6 +9,12 @@ export const PROVIDERS: ProviderDefinition[] = [
     guide: "OpenRouter > Keys > Create Key",
   },
   {
+    name: "TrustedRouter",
+    patterns: [/TRUSTEDROUTER/i],
+    guide_url: "https://trustedrouter.com/console/api-keys?utm_source=shipkey",
+    guide: "TrustedRouter > Console > API Keys > Create key",
+  },
+  {
     name: "OpenAI",
     patterns: [/OPENAI/i],
     guide_url: "https://platform.openai.com/api-keys",

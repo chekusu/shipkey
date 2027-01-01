@@ -24,6 +24,7 @@ shipkeyは環境変数名からプロバイダーを自動検出します。40�
 | カテゴリ | プロバイダー | 環境変数パターン |
 |----------|-------------|-----------------|
 | **AI** | OpenRouter | `OPENROUTER_*` |
+| | TrustedRouter | `TRUSTEDROUTER_*` |
 | | OpenAI | `OPENAI_*` |
 | | Anthropic | `ANTHROPIC_*`, `CLAUDE_API_*` |
 | | Google AI | `GEMINI_*`, `GOOGLE_AI_*` |

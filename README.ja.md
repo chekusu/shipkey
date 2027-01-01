@@ -156,7 +156,7 @@ shipkey sync cloudflare       # キーを必要な場所へ（ゲートウェイ
 | Cursor Cloud Agents | [shipkey.dev/ja/agents/cursor-cloud-agents](https://shipkey.dev/ja/agents/cursor-cloud-agents) |
 | Gemini CLI（CI 上） | [shipkey.dev/ja/agents/gemini-cli](https://shipkey.dev/ja/agents/gemini-cli) |
 
-モデルゲートウェイ：OpenAI、Anthropic、Gemini、DeepSeek、xAI、OpenRouter、Ark、ElevenLabs、Fish Audio、fal、RunPod、Browser Use、App Store Connect。base URL を設定できる SDK ならどれでも使えます。
+モデルゲートウェイ：OpenAI、Anthropic、Gemini、DeepSeek、xAI、OpenRouter、TrustedRouter、Ark、ElevenLabs、Fish Audio、fal、RunPod、Browser Use、App Store Connect。base URL を設定できる SDK ならどれでも使えます。
 
 ## リポジトリ構成
 

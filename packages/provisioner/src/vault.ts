@@ -77,6 +77,7 @@ const KNOWN: Record<string, { name: string; secret: string; console: string }> =
   xai: { name: "xAI", secret: "XAI_API_KEY", console: "https://console.x.ai/" },
   deepseek: { name: "DeepSeek", secret: "DEEPSEEK_API_KEY", console: "https://platform.deepseek.com/api_keys" },
   openrouter: { name: "OpenRouter", secret: "OPENROUTER_API_KEY", console: "https://openrouter.ai/settings/keys" },
+  trustedrouter: { name: "TrustedRouter", secret: "TRUSTEDROUTER_API_KEY", console: "https://trustedrouter.com/console/api-keys?utm_source=shipkey" },
   ark: { name: "Volcengine Ark", secret: "ARK_API_KEY", console: "https://console.volcengine.com/ark" },
   gemini: { name: "Google Gemini", secret: "GEMINI_API_KEY", console: "https://aistudio.google.com/apikey" },
   elevenlabs: { name: "ElevenLabs", secret: "ELEVENLABS_API_KEY", console: "https://elevenlabs.io/app/settings/api-keys" },

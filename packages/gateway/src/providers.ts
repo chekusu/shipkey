@@ -65,6 +65,7 @@ export const PRESETS: Record<string, Provider> = {
   xai: { base: "https://api.x.ai", key: "XAI_API_KEY", inject: [{ type: "bearer" }] },
   deepseek: { base: "https://api.deepseek.com", key: "DEEPSEEK_API_KEY", inject: [{ type: "bearer" }] },
   openrouter: { base: "https://openrouter.ai/api", key: "OPENROUTER_API_KEY", inject: [{ type: "bearer" }] },
+  trustedrouter: { base: "https://api.trustedrouter.com", key: "TRUSTEDROUTER_API_KEY", inject: [{ type: "bearer" }] },
   // Volcano Engine Ark. Other regions use the same paths on another host: override `base` in PROVIDERS.
   ark: { base: "https://ark.cn-beijing.volces.com", key: "ARK_API_KEY", inject: [{ type: "bearer" }] },
   gemini: { base: "https://generativelanguage.googleapis.com", key: "GEMINI_API_KEY", inject: [{ type: "header", name: "x-goog-api-key" }], queryToken: true },

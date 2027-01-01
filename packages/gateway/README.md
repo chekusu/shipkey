@@ -27,6 +27,7 @@ Point the SDK's base URL at the gateway and use the grant token as the API key. 
 | xAI | `https://gateway.example.com/xai/v1` | `XAI_API_KEY` |
 | DeepSeek | `https://gateway.example.com/deepseek` | `DEEPSEEK_API_KEY` |
 | OpenRouter | `https://gateway.example.com/openrouter/v1` | `OPENROUTER_API_KEY` |
+| TrustedRouter | `https://gateway.example.com/trustedrouter/v1` | `TRUSTEDROUTER_API_KEY` |
 | Gemini | `https://gateway.example.com/gemini` | `GEMINI_API_KEY` (header `x-goog-api-key` or `?key=`) |
 | ElevenLabs | `https://gateway.example.com/elevenlabs` | `ELEVENLABS_API_KEY` (`xi-api-key`) |
 | fal | `https://gateway.example.com/fal`, `/fal-queue`, `/fal-rest` | `FAL_KEY` (`Authorization: Key …`) |
